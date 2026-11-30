@@ -797,8 +797,42 @@ static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
   free(o.p);
 }
 
+/* The language server reports a failed check as a line: path TAB line TAB message. The
+ * regeneration child writes it to a pipe (POSIX); an in-process build (Windows) keeps it in
+ * g_diag_buf. */
+static int g_diag_fd = -1;
+static Buf g_diag_buf;
+static void record_diag(const char *path, int line, const char *msg) {
+  Buf b = {0};
+  char num[32];
+  snprintf(num, sizeof num, "%d", line);
+  bputs(&b, path);
+  bputc(&b, '\t');
+  bputs(&b, num);
+  bputc(&b, '\t');
+  bputs(&b, msg);
+  bputc(&b, '\n');
+#if !defined(_WIN32)
+  if (g_diag_fd >= 0) {
+    size_t off = 0;
+    while (off < b.n) {
+      ssize_t w = write(g_diag_fd, b.p + off, b.n - off);
+      if (w <= 0)
+        break;
+      off += (size_t)w;
+    }
+    free(b.p);
+    return;
+  }
+#endif
+  bput(&g_diag_buf, b.p, b.n);
+  free(b.p);
+}
+
 static void fail_path(const char *path, int line, const char *msg) {
   fprintf(stderr, "automod: %s:%d: %s\n", path, line, msg);
+  if (g_lsp)
+    record_diag(path, line, msg);
   if (g_fail_armed)
     longjmp(g_fail_jb, 1);
   exit(1);
@@ -939,20 +973,33 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
   free(o.p);
 }
 
+/* Skips whitespace in a directive's text, from r up to e. A backslash at the end of a line
+ * continues the directive, so it counts as a space; with comma, so does a comma. */
+static const char *dir_skip(const char *r, const char *e, int comma) {
+  for (;;) {
+    if (r + 1 < e && r[0] == '\\' && r[1] == '\n')
+      r += 2;
+    else if (r + 2 < e && r[0] == '\\' && r[1] == '\r' && r[2] == '\n')
+      r += 3;
+    else if (r < e && (isspace((unsigned char)*r) || (comma && *r == ',')))
+      r++;
+    else
+      return r;
+  }
+}
+
 /* "#define module vec, (T, U)": the parameter names, from r just past the '(' */
 /* After "#define module name": the parameters, "(t: type, O: Ordered)", then the
  * signatures the module asserts, ": Sig, Sig". A parameter's kind is type for a type,
  * or a signature for a module. */
 static void module_head(Mod *m, const Tok *k, const char *r, const char *e) {
   const char *bad = "a parameter is a name and a kind: vec, (t: type) or Set, (O: Ordered)";
-  while (r < e && isspace((unsigned char)*r))
-    r++;
+  r = dir_skip(r, e, 0);
   /* the comma form, #define module vec, (T: type), is what an editor's preprocessor reads
    * (see CMOD_THIS in the header); the call form, vec(T: type), is the same */
   if (r < e && *r == ',') {
     r++;
-    while (r < e && isspace((unsigned char)*r))
-      r++;
+    r = dir_skip(r, e, 0);
     if (r >= e || *r != '(')
       fail_at(m, k->line, bad);
   }
@@ -961,8 +1008,7 @@ static void module_head(Mod *m, const Tok *k, const char *r, const char *e) {
     m->aline = k->line;
     for (;;) {
       const char *n0, *kd;
-      while (r < e && (isspace((unsigned char)*r) || *r == ','))
-        r++;
+      r = dir_skip(r, e, 1);
       if (r >= e)
         fail_at(m, k->line, "missing ')' in the parameter list");
       if (*r == ')')
@@ -973,13 +1019,11 @@ static void module_head(Mod *m, const Tok *k, const char *r, const char *e) {
       if (r == n0)
         fail_at(m, k->line, bad);
       PUSH(m->par, m->npar, m->cpar, xstrndup(n0, (size_t)(r - n0)));
-      while (r < e && isspace((unsigned char)*r))
-        r++;
+      r = dir_skip(r, e, 0);
       if (r >= e || *r != ':')
         fail_at(m, k->line, bad);
       r++;
-      while (r < e && isspace((unsigned char)*r))
-        r++;
+      r = dir_skip(r, e, 0);
       kd = r;
       while (r < e && idchar((unsigned char)*r))
         r++;
@@ -993,16 +1037,14 @@ static void module_head(Mod *m, const Tok *k, const char *r, const char *e) {
     r++;
     if (!m->npar)
       fail_at(m, k->line, "a template needs at least one parameter");
-    while (r < e && isspace((unsigned char)*r))
-      r++;
+    r = dir_skip(r, e, 0);
   }
   if (r < e && *r == ':') {
     r++;
     m->sigline = k->line;
     for (;;) {
       const char *s3;
-      while (r < e && (isspace((unsigned char)*r) || *r == ','))
-        r++;
+      r = dir_skip(r, e, 1);
       s3 = r;
       while (r < e && idchar((unsigned char)*r))
         r++;
@@ -1073,8 +1115,7 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
     if (nl == 9 && !memcmp(q, "signature", 9)) {
       const char *s2;
       r = ne;
-      while (r < e && isspace((unsigned char)*r))
-        r++;
+      r = dir_skip(r, e, 0);
       s2 = r;
       while (r < e && idchar((unsigned char)*r))
         r++;
@@ -1088,8 +1129,7 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
     } else if (nl == strlen(g_mname) && !memcmp(q, g_mname, nl)) {
       const char *s2;
       r = ne;
-      while (r < e && isspace((unsigned char)*r))
-        r++;
+      r = dir_skip(r, e, 0);
       s2 = r;
       while (r < e && idchar((unsigned char)*r))
         r++;
@@ -1105,8 +1145,7 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         r++;
       while (r < e && *r != ')') {
         const char *s2;
-        while (r < e && (isspace((unsigned char)*r) || *r == ','))
-          r++;
+        r = dir_skip(r, e, 1);
         s2 = r;
         while (r < e && idchar((unsigned char)*r))
           r++;
@@ -1126,8 +1165,7 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
     } else if (nl == 6 && !memcmp(q, "fileid", 6)) {
       const char *s2;
       r = ne;
-      while (r < e && isspace((unsigned char)*r))
-        r++;
+      r = dir_skip(r, e, 0);
       s2 = r;
       while (r < e && idchar((unsigned char)*r))
         r++;
@@ -3392,6 +3430,66 @@ static char *mod_macro(const char *name) {
  * never emitted. Each type body is emitted in every TU of the module except the
  * one that defines it (it has #define fileid <name> before the include), and only
  * after the types it uses by value. */
+/* A copy of text with the identifiers that start with from_ renamed to to_: a signature's
+ * Ordered_compare becomes O_compare for a parameter O. */
+static void bput_renamed(Buf *b, const char *text, const char *from, const char *to) {
+  size_t fl = strlen(from), i = 0, n = strlen(text);
+  while (i < n) {
+    if (idstart((unsigned char)text[i])) {
+      size_t e = i;
+      while (e < n && idchar((unsigned char)text[e]))
+        e++;
+      if (e - i > fl && !memcmp(text + i, from, fl) && text[i + fl] == '_') {
+        bputs(b, to);
+        bput(b, text + i + fl, e - i - fl);
+      } else
+        bput(b, text + i, e - i);
+      i = e;
+    } else
+      bputc(b, text[i++]);
+  }
+}
+
+/* For a functor, the module's own file (and only that: the test is CMOD_THIS, which an
+ * instance's file never equals) gets its parameters' names, as declarations: a parameter O
+ * of signature Ordered gets O_t and O_compare, so the body reads without a placeholder of
+ * the author's. A type the signature leaves incomplete gets a complete placeholder body,
+ * since the body stores it by value. Nothing here is compiled into an instance. */
+static void emit_param_names(Buf *pub, const Mod *m, const Mod *ms, size_t n) {
+  size_t k, j;
+  int open = 0;
+  for (k = 0; k < m->npar; k++) {
+    const Mod *sg;
+    if (!m->parsig || !m->parsig[k])
+      continue;
+    sg = find_sig(ms, n, m->parsig[k]);
+    if (!sg)
+      continue;
+    if (!open) {
+      bfmt(pub, "#if CMOD_EQ(CMOD_THIS, %s)\n", m->modname);
+      open = 1;
+    }
+    for (j = 0; j < sg->nit; j++) {
+      Buf line = {0};
+      const char *t;
+      bput_renamed(&line, sg->it[j].text, m->parsig[k], m->par[k]);
+      bputs(pub, line.p ? line.p : "");
+      bputc(pub, '\n');
+      t = strstr(line.p ? line.p : "", "struct ");
+      if (t && !strchr(line.p, '{')) {
+        const char *tag = t + 7;
+        size_t tl = 0;
+        while (tag[tl] && idchar((unsigned char)tag[tl]))
+          tl++;
+        bfmt(pub, "struct %.*s { int automod_placeholder; };\n", (int)tl, tag);
+      }
+      free(line.p);
+    }
+  }
+  if (open)
+    bputs(pub, "#endif\n");
+}
+
 static void build_module(const Mod *ms, size_t lo, size_t hi,
                          const char *hdir, Buf *pub) {
   char **seen = NULL;
@@ -4971,6 +5069,8 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
     }
     bfmt(&h, "#define CMOD_EQ__%s_%s 1\n", ms[lo].modname, ms[lo].modname);
   }
+  for (k = 0; k < g_nfs; k++)
+    bfmt(&h, "#define CMOD_EQ__%s_%s 1\n", g_fshadow[k]->modname, g_fshadow[k]->modname);
   for (i = first; i < n; i++)
     if (ms[i].fid)
       bfmt(&h, "#define CMOD_EQ__%s_%s 1\n", ms[i].fid, ms[i].fid);
@@ -5043,6 +5143,9 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
     free(ord);
     free(state);
   }
+  /* a functor's own file reads its parameters' names from the header (see emit_param_names) */
+  for (k = 0; k < g_nfs; k++)
+    emit_param_names(&h, g_fshadow[k], ms, n);
   emit_dispatch(&h, ms, n, first);
   bfmt(&h,
        "#undef %s\n#undef %s\n#undef instance\n#ifdef CMOD_AUTO_IMPORT\n#undef "
@@ -5552,6 +5655,8 @@ typedef struct {
   char *root, *out;
   char **files;
   size_t nfiles, cfiles;
+  char **diag; /* the files the last build reported an error in */
+  size_t ndiag, cdiag;
 } Proj;
 typedef struct {
   Doc *docs;
@@ -5738,10 +5843,132 @@ static int lsp_build(Lsp *L, Proj *p) {
   return 0;
 }
 
+/* The line of text that number line (1-based) is, and its length in bytes (without the line
+ * break). An editor's column is a UTF-16 unit; for ASCII that's the same. */
+static size_t line_length(const char *text, size_t len, int line) {
+  size_t i = 0, l = 1, e;
+  while ((int)l < line && i < len) {
+    if (text[i] == '\n')
+      l++;
+    i++;
+  }
+  e = i;
+  while (e < len && text[e] != '\n' && text[e] != '\r')
+    e++;
+  return e - i;
+}
+
+/* Publishes a project's failed check as the editor's diagnostics: each recorded line is an
+ * error, at its line, from "automod". A file the last build flagged and this one doesn't
+ * gets an empty list, which clears it. */
+static void lsp_publish(Lsp *L, Proj *p, const char *rec, size_t n) {
+  struct Hit {
+    char *path, *msg;
+    int line;
+  } *hits = NULL;
+  size_t nh = 0, ch = 0, i, k;
+  char **now = NULL;
+  size_t nnow = 0, cnow = 0;
+  size_t off = 0;
+  while (off < n) {
+    const char *nl = memchr(rec + off, '\n', n - off), *t1, *t2;
+    size_t e = nl ? (size_t)(nl - rec) : n;
+    struct Hit h;
+    t1 = memchr(rec + off, '\t', e - off);
+    t2 = t1 ? memchr(t1 + 1, '\t', e - (size_t)(t1 - rec) - 1) : NULL;
+    if (t1 && t2) {
+      h.path = xstrndup(rec + off, (size_t)(t1 - (rec + off)));
+      h.line = atoi(t1 + 1);
+      h.msg = xstrndup(t2 + 1, e - (size_t)(t2 + 1 - rec));
+      PUSH(hits, nh, ch, h);
+    }
+    off = e + 1;
+  }
+  for (i = 0; i < nh; i++) {
+    int seen = 0;
+    size_t j;
+    for (j = 0; j < nnow; j++)
+      if (!strcmp(now[j], hits[i].path))
+        seen = 1;
+    if (seen)
+      continue;
+    PUSH(now, nnow, cnow, xstrdup(hits[i].path));
+    {
+      Buf b = {0};
+      size_t tl = 0, lnlen;
+      char *text, *uri;
+      char num[32];
+      int first = 1;
+      text = lsp_text(L, hits[i].path, &tl);
+      bputs(&b, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+      uri = path_to_uri(hits[i].path);
+      jw_str(&b, uri);
+      free(uri);
+      bputs(&b, ",\"diagnostics\":[");
+      for (k = 0; k < nh; k++) {
+        int ln;
+        if (strcmp(hits[k].path, hits[i].path))
+          continue;
+        ln = hits[k].line > 0 ? hits[k].line - 1 : 0;
+        lnlen = text ? line_length(text, tl, ln + 1) : 0;
+        if (!first)
+          bputc(&b, ',');
+        first = 0;
+        bputs(&b, "{\"range\":{\"start\":{\"line\":");
+        snprintf(num, sizeof num, "%d", ln);
+        bputs(&b, num);
+        bputs(&b, ",\"character\":0},\"end\":{\"line\":");
+        bputs(&b, num);
+        snprintf(num, sizeof num, "%lu", (unsigned long)lnlen);
+        bputs(&b, ",\"character\":");
+        bputs(&b, num);
+        bputs(&b, "}},\"severity\":1,\"source\":\"automod\",\"message\":");
+        jw_str(&b, hits[k].msg);
+        bputc(&b, '}');
+      }
+      bputs(&b, "]}}");
+      lsp_send(b.p, b.n);
+      free(b.p);
+      free(text);
+    }
+  }
+  for (i = 0; i < p->ndiag; i++) {
+    int still = 0;
+    size_t j;
+    for (j = 0; j < nnow; j++)
+      if (!strcmp(now[j], p->diag[i]))
+        still = 1;
+    if (still)
+      continue;
+    {
+      Buf b = {0};
+      char *uri = path_to_uri(p->diag[i]);
+      bputs(&b, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+      jw_str(&b, uri);
+      free(uri);
+      bputs(&b, ",\"diagnostics\":[]}}");
+      lsp_send(b.p, b.n);
+      free(b.p);
+    }
+  }
+  for (i = 0; i < p->ndiag; i++)
+    free(p->diag[i]);
+  free(p->diag);
+  p->diag = now;
+  p->ndiag = nnow;
+  p->cdiag = cnow;
+  for (i = 0; i < nh; i++) {
+    free(hits[i].path);
+    free(hits[i].msg);
+  }
+  free(hits);
+}
+
 #if defined(_WIN32)
 /* No fork here: this memory is not freed until the server exits. */
 static void lsp_regenerate(Lsp *L, Proj *p) {
   volatile int ok = 0;
+  g_diag_buf.n = 0;
   if (setjmp(g_fail_jb) == 0) {
     g_fail_armed = 1;
     lsp_build(L, p);
@@ -5750,20 +5977,42 @@ static void lsp_regenerate(Lsp *L, Proj *p) {
   g_fail_armed = 0;
   if (!ok)
     fprintf(stderr, "automod: header generation failed\n");
+  lsp_publish(L, p, g_diag_buf.p ? g_diag_buf.p : "", g_diag_buf.n);
+  g_diag_buf.n = 0;
 }
 #else
 static void lsp_regenerate(Lsp *L, Proj *p) {
   pid_t pid;
-  int status = 0;
+  int status = 0, fds[2];
+  Buf rec = {0};
+  if (pipe(fds) != 0) {
+    fprintf(stderr, "automod: pipe failed\n");
+    return;
+  }
   pid = fork();
   if (pid < 0) {
     fprintf(stderr, "automod: fork failed\n");
+    close(fds[0]);
+    close(fds[1]);
     return;
   }
-  if (pid == 0)
+  if (pid == 0) {
+    close(fds[0]);
+    g_diag_fd = fds[1];
     _exit(lsp_build(L, p));
+  }
+  close(fds[1]);
+  {
+    char chunk[1024];
+    ssize_t r;
+    while ((r = read(fds[0], chunk, sizeof chunk)) > 0)
+      bput(&rec, chunk, (size_t)r);
+  }
+  close(fds[0]);
   if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
     fprintf(stderr, "automod: header generation failed\n");
+  lsp_publish(L, p, rec.p ? rec.p : "", rec.n);
+  free(rec.p);
 }
 #endif
 

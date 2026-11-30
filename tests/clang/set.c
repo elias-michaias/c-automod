@@ -1,13 +1,12 @@
-#define module Set, (O: Ordered): SetS
+#define module Set, (O : Ordered) : SetS
 #include "mod.h" // IWYU pragma: keep
 #include <stdlib.h>
 
-// -- private begin
-#define O_t int
-#define O_compare(a, b) (*(a) < *(b) ? -1 : *(a) > *(b))
-// -- private end
+struct Set_node {
+  struct Set_node *next;
+  O_t key;
+};
 
-struct Set_node { struct Set_node *next; O_t key; };
 typedef struct Set_node *Set_t;
 typedef O_t Set_elem;
 

@@ -1,8 +1,11 @@
-#define module Set, (O: Ordered): SetS
+#define module Set, (O : Ordered) : SetS
 #include "mod.h" // IWYU pragma: keep
 #include <stdlib.h>
 
-struct Set_node { struct Set_node *next; O_t key; };
+struct Set_node {
+  struct Set_node *next;
+  O_t key;
+};
 typedef struct Set_node *Set_t;
 typedef O_t Set_elem;
 

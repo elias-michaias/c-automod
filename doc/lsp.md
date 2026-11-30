@@ -39,7 +39,17 @@ clangd needs the same `-std` and `-I` flags as your build, for example in `compi
 
 Write a template's module line in the comma form, `#define module vec, (T: type)`, and a functor's as `#define module Set, (O: Ordered): SetS`. Clangd and clang read the header the same way as the compiler, and the call form, `vec(T: type)`, breaks the header's `#if` gates when a file is read on its own. `tests/clang.sh` checks that the comma form parses and that dispatch leaves a template's own definitions alone.
 
-A template's placeholder types go in a `// -- private` region, as `vec` does with `T`. A functor's parameter names (`O_t`, `O_compare`) need placeholders in a `// -- private begin` / `// -- private end` region too.
+A template's placeholder types go in a `// -- private` region, as `vec` does with `T`. A functor's parameter names (`O_t`, `O_compare`) are declared by the header for the functor's own file, so its body reads with nothing extra.
+
+## Diagnostics
+
+The module system's errors appear in the editor as diagnostics from `automod`, on the line that's wrong:
+
+- **A signature assertion that doesn't match** (`#define module IntOrd: Ordered`): the error is on the assertion line, for example "IntOrd does not define 'IntOrd_compare' (required by Ordered)", or "'IntOrd_compare' does not match Ordered" with the two declarations.
+- **A functor applied to a module that doesn't satisfy its signature** (`Set(Other)`): the error is on the application line, for example "Other does not define 'Other_compare' (required by Ordered)".
+- **A functor whose output doesn't match its result signature** (`#define module Set2, (O: Ordered): SetS`): the error is on the functor's own assertion line, for example "Set2 does not define the type 'Set2_t' (required by SetS)".
+
+Diagnostics come from the same build that writes the header, so they update on every change, and they clear when the error is fixed. A project's build stops at its first error, so one error at a time is shown per project: fix it and the next one appears. Failing builds write no header, so the files of that project show `mod.h` not found until the error is fixed.
 
 ## Go-to-definition
 
