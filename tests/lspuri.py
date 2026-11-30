@@ -2,8 +2,7 @@
 (file:///D%3A/...), and Path.as_uri() doesn't, so the tests compare paths, not strings."""
 import os
 from pathlib import Path
-from urllib.parse import urlparse
-from urllib.request import url2pathname
+from urllib.parse import unquote, urlparse
 
 
 def to_uri(path):
@@ -11,7 +10,10 @@ def to_uri(path):
 
 
 def from_uri(uri):
-    return os.path.normpath(url2pathname(urlparse(uri).path))
+    path = unquote(urlparse(uri).path)
+    if os.name == 'nt' and len(path) > 2 and path[0] == '/' and path[2] == ':':
+        path = path[1:]
+    return os.path.normpath(path)
 
 
 def same_file(a, b):
