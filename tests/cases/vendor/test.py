@@ -56,6 +56,7 @@ def run(p):
     # an edit to the package reaches the next run
     p.write('vendor/foo/util.c', p.read('vendor/foo/util.c').replace(
         'int twice(int x) { return add_int(x, x); }', 'int twice(int x) { return add_int(x, x) + x; }'))
+    util = p.path('vendor/foo/util.c')
     p.hub('app.c', 'run.c')
     p.check(build_and_run(p) == '19', 'an upstream edit should print 19')
     p.note('vendor: upstream edit reached the copy ok')
