@@ -12,9 +12,11 @@ Declarations, types, and macros are visible to importers. `// -- private` above 
 
 ## Typedefs
 
-Structs, unions, and enums don't need a typedef. Write `struct Vec2 { int x, y; };` and automod adds `typedef struct Vec2 Vec2;` to `mod.h`, so `Vec2` works in every file that imports the module. Don't write that typedef yourself: `typedef struct X { ... } X;` is an error, and so is repeating the generated `typedef struct X X;`.
+C keeps struct names in their own namespace. After `struct Vec2 { int x, y; };`, the bare name `Vec2` is an error until you add `typedef struct Vec2 Vec2;`, and every file that uses the type needs that line. Most projects write it by hand, once per type, in each header. automod writes it for you: each `struct`, `union`, and `enum` in a module gets a generated typedef of its own name in `mod.h`, so `Vec2` works in any file that includes the header. Which files can use the type by value is a separate question, covered in [Ownership and `fileid`](#ownership-and-fileid).
 
-Every other typedef (scalar, function-pointer, array) is handled by the mode set with `--typedefs=` or `typedefs=` in `automod.conf`.
+Don't write that typedef yourself. `typedef struct X { ... } X;` is an error, and so is repeating the generated `typedef struct X X;`.
+
+Other typedefs (scalar, function-pointer, array) are not generated. You write them as usual, and the mode set with `--typedefs=` or `typedefs=` in `automod.conf` decides how the header carries them.
 
 ### `expand` (default)
 
