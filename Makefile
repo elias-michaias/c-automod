@@ -35,6 +35,10 @@ test-cpp: automod
 	$(CC) -o /tmp/automod-cpp/app $(addprefix /tmp/automod-cpp/,$(EX_FILES:.c=.o))
 	/tmp/automod-cpp/app
 
+# `automod lsp` driven by a scripted client: definitions skip module.h, and unsaved buffers count.
+test-lsp: automod
+	python3 tests/lsp_check.py
+
 # These must be rejected.
 test-negative: automod
 	./automod hub -o example/c99/module.h $(C99_SRCS)
@@ -50,9 +54,9 @@ test-negative: automod
 	./automod hub -o /tmp/automod-priv/module.h $(addprefix /tmp/automod-priv/,$(EX_FILES))
 	! $(CC) -std=c99 -I/tmp/automod-priv -c /tmp/automod-priv/app.c -o /dev/null 2>/dev/null
 
-check: test test-c11 test-cpp test-negative
+check: test test-c11 test-cpp test-negative test-lsp
 
 clean:
-	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/module.h example/c11/module.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk
+	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv /tmp/automod-lsp example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/module.h example/c11/module.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk
 
-.PHONY: all test test-c11 test-cpp test-negative check clean
+.PHONY: all test test-c11 test-cpp test-lsp test-negative check clean

@@ -13,12 +13,12 @@ typedef struct Vec2 Vec2;
 struct Vec2 { int x; int y; };
 #endif
 /* example/c11/vec.c */
-#line 22 "example/c11/vec.c"
+#line 20 "example/c11/vec.c"
 /// Squared length of v.
 int vec2_norm2(Vec2 v);
-#line 27 "example/c11/vec.c"
+#line 23 "example/c11/vec.c"
 int vec2_dot(Vec2 a, Vec2 b);
-#line 32 "example/c11/vec.c"
+#line 26 "example/c11/vec.c"
 Vec2 vec2_make(int x, int y);
 #ifdef __cplusplus
 }

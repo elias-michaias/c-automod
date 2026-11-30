@@ -16,6 +16,7 @@ make check    # all of: test, test-c11, test-cpp, test-negative
 make test     # example/c99: --typedefs=expand (default), strict C99 -Wpedantic
 make test-c11 # example/c11: the same sources with --typedefs=c11, built as C99 without -Wpedantic
 make test-cpp # the example scanned with --cpp=cc, using the system preprocessor
+make test-lsp # drives automod lsp with a scripted client
 ```
 
 ## Commands
@@ -76,6 +77,18 @@ void counter_tick(Counter *c) {
 ```
 
 The union gives the public type the alignment of the private one. C99 has no `_Alignas`. `counter_fits` fails to compile if the private type ever outgrows the public one.
+
+## Language server
+
+`automod lsp [-o module.h] [files...]` speaks LSP over stdio. Without file arguments it scans the workspace for `.c` files.
+
+- It keeps unsaved buffers. Every edit regenerates the header from them, so importers see new declarations before anything is saved.
+- `textDocument/definition` answers with the source location of the symbol (function, type, macro, or variable) and never with `module.h`. The answer comes from the `<module.h>.symbols` file written with the header.
+- Identifiers declared only inside one file, such as locals, get no answer. Other servers handle those.
+- It does not run other features (diagnostics, completion, hover), and it doesn't proxy to clangd. Two servers answering the same request still depend on the editor.
+- It forks a child to regenerate, so memory is freed each time. It uses POSIX calls (`fork`, `waitpid`, `opendir`).
+
+`make test-lsp` drives the server with a scripted client (`tests/lsp_check.py`).
 
 ## Preprocessing
 

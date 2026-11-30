@@ -54,19 +54,38 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
+#include <stdint.h>
 #if defined(_WIN32)
 #include <direct.h>
+#include <fcntl.h>
+#include <io.h>
 #define MKDIR(p) _mkdir(p)
+#define AUTOMOD_POPEN _popen
+#define AUTOMOD_PCLOSE _pclose
+#define AUTOMOD_QUOTE "\""
 #else
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <sys/wait.h>
 #define MKDIR(p) mkdir((p), 0777)
+#define AUTOMOD_POPEN popen
+#define AUTOMOD_PCLOSE pclose
+#define AUTOMOD_QUOTE "'"
 #endif
 
 /* ---------- small utilities ---------- */
 
+/* With the server regenerating in-process (Windows), errors jump back to it. */
+static jmp_buf g_fail_jb;
+static int g_fail_armed = 0;
+
 static void die(const char *m, const char *a) {
   fprintf(stderr, "automod: %s%s%s\n", m, a ? ": " : "", a ? a : "");
+  if (g_fail_armed)
+    longjmp(g_fail_jb, 1);
   exit(1);
 }
 static void *xrealloc(void *p, size_t n) {
@@ -155,11 +174,19 @@ static void write_if_changed(const char *path, const char *data, size_t n) {
 
 /* ---------- paths ---------- */
 
-static char *normpath(const char *p) {
+static char *normpath(const char *in) {
+  char *p = xstrdup(in);
   size_t L = strlen(p), nseg = 0, base,
          *st = xrealloc(NULL, (L + 1) * sizeof *st);
   char *out = xrealloc(NULL, L + 2), *w = out;
-  const char *s = p;
+  const char *s;
+#if defined(_WIN32)
+  size_t k;
+  for (k = 0; k < L; k++)
+    if (p[k] == '\\')
+      p[k] = '/';
+#endif
+  s = p;
   if (*s == '/') {
     *w++ = '/';
     s++;
@@ -409,6 +436,9 @@ typedef struct {
   char *tag;  /* "struct X" / "union X" / "enum X" when this item defines it */
   char *def1; /* tag name X, if any */
   char *def2; /* typedef name, if any */
+  char *name; /* declared function or variable name, if any */
+  const char *ofile; /* origin file and line, for the language server */
+  int oline;
 } Item;
 typedef struct {
   char *name;
@@ -442,6 +472,7 @@ static const char *g_mname = "module", *g_iname = "import", *g_hub = "module.h";
 
 enum { TD_EXPAND, TD_C11, TD_FORBID };
 static int g_typedefs = TD_EXPAND;
+static int g_lsp = 0; /* set by `automod lsp`: no deps.mk or sig files, errors don't exit */
 
 enum { CPP_LOCAL, CPP_CC };
 static int g_cpp = CPP_LOCAL;
@@ -524,6 +555,9 @@ static void add_item(Mod *m, int kind, const CS *cs, const char *s, size_t n,
   it.tag = NULL;
   it.def1 = NULL;
   it.def2 = NULL;
+  it.name = NULL;
+  it.ofile = m->path;
+  it.oline = at ? at->line : 0;
   it.text = o.p;
   it.inc = NULL;
   PUSH(m->it, m->nit, m->cit, it);
@@ -620,6 +654,19 @@ static void collect_tags(Mod *m, const Tok *t, size_t a, size_t b) {
   }
 }
 
+/* last identifier of a declarator, before any '[' or '=' */
+static char *decl_name(const Tok *t, size_t a, size_t b) {
+  size_t i;
+  long last = -1;
+  for (i = a; i < b; i++) {
+    if (tp(&t[i], '[') || tp(&t[i], '='))
+      break;
+    if (t[i].kind == T_ID)
+      last = (long)i;
+  }
+  return last < 0 ? NULL : xstrndup(t[last].s, t[last].len);
+}
+
 static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
                         int taint) {
   long p;
@@ -638,11 +685,15 @@ static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
     collect_tags(m, t, a, b);
   add_item(m, I_BODY, cs, o.p, o.n, &t[a]);
   m->it[m->nit - 1].priv = t[a].flag == F_PRIV;
+  if (p > (long)a && t[p - 1].kind == T_ID)
+    m->it[m->nit - 1].name = xstrndup(t[p - 1].s, t[p - 1].len);
   free(o.p);
 }
 
 static void fail_at(const Mod *m, int line, const char *msg) {
   fprintf(stderr, "automod: %s:%d: %s\n", m->path, line, msg);
+  if (g_fail_armed)
+    longjmp(g_fail_jb, 1);
   exit(1);
 }
 
@@ -762,6 +813,7 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
     collect_tags(m, t, a, b);
   add_item(m, I_BODY, cs, o.p, o.n, &t[a]);
   m->it[m->nit - 1].priv = t[a].flag == F_PRIV;
+  m->it[m->nit - 1].name = decl_name(t, a, b);
   free(o.p);
 }
 
@@ -1602,15 +1654,20 @@ static void preprocess_cc(Mod *ms, size_t n, const char *hubdir) {
   size_t **dlen;
   int curm = -1, curline = 0;
 
-  bfmt(&cmd, "cc -E -x c -DAUTOMOD_SCAN -I'%s' %s", hubdir, g_cppflags);
-  for (k = 0; k < n; k++)
-    bfmt(&cmd, " '%s'", ms[k].path);
-  f = popen(cmd.p, "r");
+  {
+    const char *cc = getenv("AUTOMOD_CC");
+    const char *q = AUTOMOD_QUOTE;
+    bfmt(&cmd, "%s -E -x c -DAUTOMOD_SCAN -I%s%s%s %s", cc ? cc : "cc", q, hubdir, q,
+         g_cppflags);
+    for (k = 0; k < n; k++)
+      bfmt(&cmd, " %s%s%s", q, ms[k].path, q);
+  }
+  f = AUTOMOD_POPEN(cmd.p, "r");
   if (!f)
     die("cannot run the system preprocessor", NULL);
   while ((nr = fread(buf, 1, sizeof buf, f)) > 0)
     bput(&ob, buf, nr);
-  if (pclose(f) != 0)
+  if (AUTOMOD_PCLOSE(f) != 0)
     die("system preprocessor failed", cmd.p);
 
   tvs = calloc(n ? n : 1, sizeof *tvs);
@@ -1695,13 +1752,11 @@ static void scan_directives(Mod *m) {
     cs_pop(&cs);
 }
 
-static Mod load(const char *file, const char *root) {
+/* src is owned by the module from here on */
+static Mod load_text(const char *file, char *src, size_t n, const char *root) {
   Mod m;
-  size_t n, rl = strlen(root);
-  char *src = slurp(file, &n);
+  size_t rl = strlen(root);
   memset(&m, 0, sizeof m);
-  if (!src)
-    die("cannot read", file);
   m.path = normpath(file);
   m.src = src;
   m.srclen = n;
@@ -1712,6 +1767,14 @@ static Mod load(const char *file, const char *root) {
   m.tok = lex(src, n, &m.ntok);
   scan_directives(&m);
   return m;
+}
+
+static Mod load(const char *file, const char *root) {
+  size_t n = 0;
+  char *src = slurp(file, &n);
+  if (!src)
+    die("cannot read", file);
+  return load_text(file, src, n, root);
 }
 
 static int find_mod(const Mod *ms, size_t n, const Mod *from, const char *inc) {
@@ -2295,7 +2358,8 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
       bputs(&h, pub.p);
       bputs(&h, "#endif\n#endif\n");
       bfmt(&sp, "%s/mods/%s.pub.sig", dir, M);
-      write_str(sp.p, &pub);
+      if (!g_lsp)
+        write_str(sp.p, &pub);
       free(sp.p);
       free(pub.p);
     }
@@ -2334,7 +2398,7 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
     }
     bfmt(&d, " | %s\n", out);
   }
-  {
+  if (!g_lsp) {
     Buf pp = {0};
     FILE *f;
     bfmt(&pp, "%s/deps.mk", dir);
@@ -2345,6 +2409,846 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
     fwrite(d.p, 1, d.n, f);
     fclose(f);
   }
+}
+
+/* ---------- language server (automod lsp) ----------
+ * Speaks LSP over stdio. It keeps unsaved buffers, regenerates the header from
+ * them, and answers textDocument/definition with source locations instead of
+ * module.h. Regeneration runs in a forked child, so its memory goes away with it. */
+
+static void usage(void);
+
+enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ };
+typedef struct JV JV;
+struct JV {
+  int type, b;
+  double num;
+  char *str;
+  char **keys;
+  JV **items;
+  size_t n, c;
+};
+typedef struct {
+  const char *p, *end;
+  int err;
+} JP;
+
+static JV *jv_new(int type) {
+  JV *v = calloc(1, sizeof *v);
+  if (!v)
+    die("out of memory", NULL);
+  v->type = type;
+  return v;
+}
+static void jv_add(JV *o, char *key, JV *val) {
+  if (o->n >= o->c) {
+    o->c = o->c ? o->c * 2 : 8;
+    o->keys = xrealloc(o->keys, o->c * sizeof *o->keys);
+    o->items = xrealloc(o->items, o->c * sizeof *o->items);
+  }
+  o->keys[o->n] = key;
+  o->items[o->n] = val;
+  o->n++;
+}
+static void jv_free(JV *v) {
+  size_t i;
+  if (!v)
+    return;
+  free(v->str);
+  for (i = 0; i < v->n; i++) {
+    free(v->keys[i]);
+    jv_free(v->items[i]);
+  }
+  free(v->keys);
+  free(v->items);
+  free(v);
+}
+static JV *jv_get(const JV *o, const char *key) {
+  size_t i;
+  if (!o || o->type != J_OBJ)
+    return NULL;
+  for (i = 0; i < o->n; i++)
+    if (!strcmp(o->keys[i], key))
+      return o->items[i];
+  return NULL;
+}
+static const char *jv_strv(const JV *v) {
+  return v && v->type == J_STR ? v->str : NULL;
+}
+
+static int hexval(int c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+static void jp_skip(JP *j) {
+  while (j->p < j->end && isspace((unsigned char)*j->p))
+    j->p++;
+}
+static int jp_hex4(JP *j, unsigned long *out) {
+  unsigned long v = 0;
+  int k;
+  for (k = 0; k < 4; k++) {
+    int h;
+    if (j->p >= j->end)
+      return 0;
+    h = hexval((unsigned char)*j->p++);
+    if (h < 0)
+      return 0;
+    v = v * 16 + (unsigned long)h;
+  }
+  *out = v;
+  return 1;
+}
+static void put_utf8(Buf *b, unsigned long cp) {
+  if (cp < 0x80) {
+    bputc(b, (char)cp);
+  } else if (cp < 0x800) {
+    bputc(b, (char)(0xC0 | (cp >> 6)));
+    bputc(b, (char)(0x80 | (cp & 0x3F)));
+  } else if (cp < 0x10000) {
+    bputc(b, (char)(0xE0 | (cp >> 12)));
+    bputc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
+    bputc(b, (char)(0x80 | (cp & 0x3F)));
+  } else {
+    bputc(b, (char)(0xF0 | (cp >> 18)));
+    bputc(b, (char)(0x80 | ((cp >> 12) & 0x3F)));
+    bputc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
+    bputc(b, (char)(0x80 | (cp & 0x3F)));
+  }
+}
+static char *jp_string(JP *j) {
+  Buf b = {0};
+  if (j->p >= j->end || *j->p != '"') {
+    j->err = 1;
+    return NULL;
+  }
+  j->p++;
+  while (j->p < j->end && *j->p != '"') {
+    unsigned char c = (unsigned char)*j->p++;
+    if (c != '\\') {
+      bputc(&b, (char)c);
+      continue;
+    }
+    if (j->p >= j->end) {
+      j->err = 1;
+      free(b.p);
+      return NULL;
+    }
+    c = (unsigned char)*j->p++;
+    switch (c) {
+    case '"': case '\\': case '/': bputc(&b, (char)c); break;
+    case 'b': bputc(&b, '\b'); break;
+    case 'f': bputc(&b, '\f'); break;
+    case 'n': bputc(&b, '\n'); break;
+    case 'r': bputc(&b, '\r'); break;
+    case 't': bputc(&b, '\t'); break;
+    case 'u': {
+      unsigned long cp = 0, lo = 0;
+      if (!jp_hex4(j, &cp)) {
+        j->err = 1;
+        free(b.p);
+        return NULL;
+      }
+      if (cp >= 0xD800 && cp < 0xDC00 && j->end - j->p >= 6 && j->p[0] == '\\' &&
+          j->p[1] == 'u') {
+        j->p += 2;
+        if (!jp_hex4(j, &lo)) {
+          j->err = 1;
+          free(b.p);
+          return NULL;
+        }
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+      }
+      put_utf8(&b, cp);
+      break;
+    }
+    default:
+      j->err = 1;
+      free(b.p);
+      return NULL;
+    }
+  }
+  if (j->p >= j->end) {
+    j->err = 1;
+    free(b.p);
+    return NULL;
+  }
+  j->p++;
+  return b.p ? b.p : xstrdup("");
+}
+
+static JV *jp_value(JP *j, int depth) {
+  JV *v;
+  jp_skip(j);
+  if (depth > 64 || j->p >= j->end) {
+    j->err = 1;
+    return NULL;
+  }
+  if (*j->p == '{' || *j->p == '[') {
+    int obj = *j->p == '{';
+    char close = obj ? '}' : ']';
+    j->p++;
+    v = jv_new(obj ? J_OBJ : J_ARR);
+    jp_skip(j);
+    if (j->p < j->end && *j->p == close) {
+      j->p++;
+      return v;
+    }
+    for (;;) {
+      char *key = NULL;
+      JV *val;
+      jp_skip(j);
+      if (obj) {
+        key = jp_string(j);
+        if (!key) {
+          jv_free(v);
+          return NULL;
+        }
+        jp_skip(j);
+        if (j->p >= j->end || *j->p != ':') {
+          free(key);
+          jv_free(v);
+          j->err = 1;
+          return NULL;
+        }
+        j->p++;
+      }
+      val = jp_value(j, depth + 1);
+      if (!val) {
+        free(key);
+        jv_free(v);
+        return NULL;
+      }
+      jv_add(v, key, val);
+      jp_skip(j);
+      if (j->p < j->end && *j->p == ',') {
+        j->p++;
+        continue;
+      }
+      if (j->p < j->end && *j->p == close) {
+        j->p++;
+        return v;
+      }
+      jv_free(v);
+      j->err = 1;
+      return NULL;
+    }
+  }
+  if (*j->p == '"') {
+    char *s = jp_string(j);
+    if (!s)
+      return NULL;
+    v = jv_new(J_STR);
+    v->str = s;
+    return v;
+  }
+  if (j->end - j->p >= 4 && !memcmp(j->p, "true", 4)) {
+    j->p += 4;
+    v = jv_new(J_BOOL);
+    v->b = 1;
+    return v;
+  }
+  if (j->end - j->p >= 5 && !memcmp(j->p, "false", 5)) {
+    j->p += 5;
+    return jv_new(J_BOOL);
+  }
+  if (j->end - j->p >= 4 && !memcmp(j->p, "null", 4)) {
+    j->p += 4;
+    return jv_new(J_NULL);
+  }
+  {
+    const char *st = j->p;
+    char buf[64];
+    size_t L;
+    while (j->p < j->end && *j->p && strchr("+-0123456789.eE", *j->p))
+      j->p++;
+    L = (size_t)(j->p - st);
+    if (L == 0 || L >= sizeof buf) {
+      j->err = 1;
+      return NULL;
+    }
+    memcpy(buf, st, L);
+    buf[L] = '\0';
+    v = jv_new(J_NUM);
+    v->num = strtod(buf, NULL);
+    return v;
+  }
+}
+static JV *jp_parse(const char *s, size_t n) {
+  JP j;
+  JV *v;
+  j.p = s;
+  j.end = s + n;
+  j.err = 0;
+  v = jp_value(&j, 0);
+  if (j.err) {
+    jv_free(v);
+    return NULL;
+  }
+  return v;
+}
+
+static void jw_str(Buf *b, const char *s) {
+  bputc(b, '"');
+  for (; *s; s++) {
+    unsigned char c = (unsigned char)*s;
+    if (c == '"' || c == '\\') {
+      bputc(b, '\\');
+      bputc(b, (char)c);
+    } else if (c == '\n') {
+      bputs(b, "\\n");
+    } else if (c == '\r') {
+      bputs(b, "\\r");
+    } else if (c == '\t') {
+      bputs(b, "\\t");
+    } else if (c < 0x20) {
+      bfmt(b, "\\u%04x", (unsigned)c);
+    } else {
+      bputc(b, (char)c);
+    }
+  }
+  bputc(b, '"');
+}
+static void jw_id(Buf *b, const JV *id) {
+  if (id && id->type == J_NUM)
+    bfmt(b, "%.0f", id->num);
+  else if (id && id->type == J_STR)
+    jw_str(b, id->str);
+  else
+    bputs(b, "null");
+}
+
+static void lsp_send(const char *body, size_t n) {
+  fprintf(stdout, "Content-Length: %lu\r\n\r\n", (unsigned long)n);
+  fwrite(body, 1, n, stdout);
+  fflush(stdout);
+}
+static void lsp_reply(const JV *id, const char *result) {
+  Buf b = {0};
+  bputs(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
+  jw_id(&b, id);
+  bputs(&b, ",\"result\":");
+  bputs(&b, result);
+  bputc(&b, '}');
+  lsp_send(b.p, b.n);
+  free(b.p);
+}
+static void lsp_error(const JV *id, int code, const char *msg) {
+  Buf b = {0};
+  bputs(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
+  jw_id(&b, id);
+  bfmt(&b, ",\"error\":{\"code\":%d,\"message\":", code);
+  jw_str(&b, msg);
+  bputs(&b, "}}");
+  lsp_send(b.p, b.n);
+  free(b.p);
+}
+
+static int ci_prefix(const char *s, const char *pre) {
+  for (; *pre; pre++, s++)
+    if (tolower((unsigned char)*s) != *pre)
+      return 0;
+  return 1;
+}
+/* one message: headers, a blank line, then Content-Length bytes */
+static char *lsp_recv(size_t *len) {
+  char line[256];
+  size_t clen = 0, k;
+  int c, any = 0;
+  char *body;
+  for (;;) {
+    k = 0;
+    while ((c = getchar()) != EOF && c != '\n') {
+      any = 1;
+      if (k < sizeof line - 1)
+        line[k++] = (char)c;
+    }
+    if (c == EOF && !any)
+      return NULL;
+    any = 0;
+    if (k > 0 && line[k - 1] == '\r')
+      k--;
+    line[k] = '\0';
+    if (k == 0)
+      break;
+    if (k > 15 && ci_prefix(line, "content-length:"))
+      clen = (size_t)strtoul(line + 15, NULL, 10);
+  }
+  body = xrealloc(NULL, clen + 1);
+  if (fread(body, 1, clen, stdin) != clen) {
+    free(body);
+    return NULL;
+  }
+  body[clen] = '\0';
+  *len = clen;
+  return body;
+}
+
+/* file:// URIs with percent-encoding */
+static char *uri_to_path(const char *uri) {
+  Buf b = {0};
+  const char *p = uri;
+  if (!strncmp(p, "file://", 7))
+    p += 7;
+  while (*p) {
+    if (p[0] == '%' && p[1] && p[2] && hexval((unsigned char)p[1]) >= 0 &&
+        hexval((unsigned char)p[2]) >= 0) {
+      bputc(&b, (char)(hexval((unsigned char)p[1]) * 16 + hexval((unsigned char)p[2])));
+      p += 3;
+    } else {
+      bputc(&b, *p++);
+    }
+  }
+  if (!b.p)
+    return xstrdup("");
+  /* file:///C:/x decodes to /C:/x, which is C:/x */
+  if (b.p[0] == '/' && isalpha((unsigned char)b.p[1]) && b.p[2] == ':')
+    memmove(b.p, b.p + 1, strlen(b.p));
+  return b.p;
+}
+static char *path_to_uri(const char *path) {
+  Buf b = {0};
+  const char *p;
+  bputs(&b, "file://");
+  if (isalpha((unsigned char)path[0]) && path[1] == ':')
+    bputc(&b, '/');
+  for (p = path; *p; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (isalnum(c) || strchr("-._~/", c))
+      bputc(&b, (char)c);
+    else
+      bfmt(&b, "%%%02X", (unsigned)c);
+  }
+  return b.p ? b.p : xstrdup("file://");
+}
+
+typedef struct {
+  char *path;
+  char *text;
+  size_t len;
+} Doc;
+typedef struct {
+  Doc *docs;
+  size_t ndocs, cdocs;
+  char *root, *out;
+  char **files;
+  size_t nfiles, cfiles;
+  int shutdown;
+} Lsp;
+
+static Doc *lsp_doc(const Lsp *L, const char *path) {
+  size_t i;
+  for (i = 0; i < L->ndocs; i++)
+    if (!strcmp(L->docs[i].path, path))
+      return &L->docs[i];
+  return NULL;
+}
+static int has_c_suffix(const char *p) {
+  size_t n = strlen(p);
+  return n > 2 && !strcmp(p + n - 2, ".c");
+}
+static int lsp_has_file(const Lsp *L, const char *path) {
+  size_t i;
+  for (i = 0; i < L->nfiles; i++)
+    if (!strcmp(L->files[i], path))
+      return 1;
+  return 0;
+}
+/* text of a file as the editor has it: the unsaved buffer if open, else the disk */
+static char *lsp_text(const Lsp *L, const char *path, size_t *len) {
+  Doc *d = lsp_doc(L, path);
+  *len = 0;
+  if (d) {
+    *len = d->len;
+    return xstrndup(d->text, d->len);
+  }
+  return slurp(path, len);
+}
+static void lsp_set_doc(Lsp *L, const char *path, const char *text, size_t len) {
+  Doc *d = lsp_doc(L, path);
+  if (!d) {
+    if (L->ndocs >= L->cdocs) {
+      L->cdocs = L->cdocs ? L->cdocs * 2 : 8;
+      L->docs = xrealloc(L->docs, L->cdocs * sizeof *L->docs);
+    }
+    d = &L->docs[L->ndocs++];
+    d->path = xstrdup(path);
+    d->text = NULL;
+  }
+  free(d->text);
+  d->text = xstrndup(text, len);
+  d->len = len;
+  if (has_c_suffix(path) && !lsp_has_file(L, path))
+    PUSH(L->files, L->nfiles, L->cfiles, xstrdup(path));
+}
+static void lsp_drop_doc(Lsp *L, const char *path) {
+  size_t i;
+  for (i = 0; i < L->ndocs; i++)
+    if (!strcmp(L->docs[i].path, path)) {
+      free(L->docs[i].path);
+      free(L->docs[i].text);
+      L->docs[i] = L->docs[--L->ndocs];
+      return;
+    }
+}
+
+/* the header and its symbol table, from the unsaved buffers */
+static void write_symbols(const Mod *ms, size_t n, const char *out) {
+  Buf b = {0};
+  size_t i, k;
+  char *path = xrealloc(NULL, strlen(out) + 9);
+  FILE *f;
+  for (i = 0; i < n; i++)
+    for (k = 0; k < ms[i].nit; k++) {
+      const Item *it = &ms[i].it[k];
+      if (it->priv || it->oline <= 0 || (it->kind != I_BODY && it->kind != I_MACRO))
+        continue;
+      if (it->def1)
+        bfmt(&b, "%s\t%s\t%d\n", it->def1, it->ofile, it->oline);
+      if (it->def2 && (!it->def1 || strcmp(it->def1, it->def2)))
+        bfmt(&b, "%s\t%s\t%d\n", it->def2, it->ofile, it->oline);
+      if (it->name)
+        bfmt(&b, "%s\t%s\t%d\n", it->name, it->ofile, it->oline);
+    }
+  snprintf(path, strlen(out) + 9, "%s.symbols", out);
+  f = fopen(path, "wb");
+  if (f) {
+    if (b.n)
+      fwrite(b.p, 1, b.n, f);
+    fclose(f);
+  }
+  free(path);
+  free(b.p);
+}
+
+static int lsp_build(Lsp *L) {
+  Mod *ms = NULL;
+  size_t n = 0, c = 0, i;
+  for (i = 0; i < L->nfiles; i++) {
+    size_t len = 0;
+    char *text = lsp_text(L, L->files[i], &len);
+    Mod m;
+    if (!text)
+      die("cannot read", L->files[i]);
+    m = load_text(L->files[i], text, len, L->root);
+    PUSH(ms, n, c, m);
+  }
+  for (i = 0; i < n; i++)
+    preprocess_local(&ms[i]);
+  for (i = 0; i < n; i++)
+    parse(&ms[i]);
+  run_hub(ms, n, L->out);
+  write_symbols(ms, n, L->out);
+  return 0;
+}
+
+#if defined(_WIN32)
+/* No fork here: this memory is not freed until the server exits. */
+static void lsp_regenerate(Lsp *L) {
+  volatile int ok = 0;
+  if (setjmp(g_fail_jb) == 0) {
+    g_fail_armed = 1;
+    lsp_build(L);
+    ok = 1;
+  }
+  g_fail_armed = 0;
+  if (!ok)
+    fprintf(stderr, "automod: header generation failed\n");
+}
+#else
+static void lsp_regenerate(Lsp *L) {
+  pid_t pid;
+  int status = 0;
+  pid = fork();
+  if (pid < 0) {
+    fprintf(stderr, "automod: fork failed\n");
+    return;
+  }
+  if (pid == 0)
+    _exit(lsp_build(L));
+  if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    fprintf(stderr, "automod: header generation failed\n");
+}
+#endif
+
+static int lsp_lookup(const Lsp *L, const char *name, char **file, int *line) {
+  size_t len = 0, i, ls = 0, nl = strlen(name);
+  char *path = xrealloc(NULL, strlen(L->out) + 9), *text;
+  snprintf(path, strlen(L->out) + 9, "%s.symbols", L->out);
+  text = slurp(path, &len);
+  free(path);
+  if (!text)
+    return 0;
+  for (i = 0; i <= len; i++) {
+    if (i == len || text[i] == '\n') {
+      const char *a = text + ls, *e = text + i, *t1, *t2;
+      t1 = (const char *)memchr(a, '\t', (size_t)(e - a));
+      t2 = t1 ? (const char *)memchr(t1 + 1, '\t', (size_t)(e - t1 - 1)) : NULL;
+      if (t1 && t2 && (size_t)(t1 - a) == nl && !memcmp(a, name, nl)) {
+        *file = xstrndup(t1 + 1, (size_t)(t2 - t1 - 1));
+        *line = atoi(t2 + 1);
+        free(text);
+        return 1;
+      }
+      ls = i + 1;
+    }
+  }
+  free(text);
+  return 0;
+}
+
+/* start and length of 0-based line `line` */
+static int line_span(const char *t, size_t n, int line, const char **ls, size_t *ll) {
+  size_t i, st = 0;
+  int cur = 0;
+  for (i = 0; i <= n; i++) {
+    if (i == n || t[i] == '\n') {
+      if (cur == line) {
+        *ls = t + st;
+        *ll = i - st;
+        return 1;
+      }
+      cur++;
+      st = i + 1;
+    }
+  }
+  return 0;
+}
+static char *ident_at(const char *t, size_t n, int line, int ch) {
+  const char *ls;
+  size_t ll, s, e;
+  if (ch < 0 || !line_span(t, n, line, &ls, &ll) || (size_t)ch > ll)
+    return NULL;
+  s = (size_t)ch;
+  e = (size_t)ch;
+  while (s > 0 && idchar((unsigned char)ls[s - 1]))
+    s--;
+  while (e < ll && idchar((unsigned char)ls[e]))
+    e++;
+  if (s == e || !idstart((unsigned char)ls[s]))
+    return NULL;
+  return xstrndup(ls + s, e - s);
+}
+static int name_col(const char *t, size_t n, int line, const char *name) {
+  const char *ls;
+  size_t ll, nl = strlen(name), k;
+  if (!line_span(t, n, line, &ls, &ll))
+    return 0;
+  for (k = 0; k + nl <= ll; k++)
+    if (!memcmp(ls + k, name, nl) && (k == 0 || !idchar((unsigned char)ls[k - 1])) &&
+        (k + nl == ll || !idchar((unsigned char)ls[k + nl])))
+      return (int)k;
+  return 0;
+}
+
+static void lsp_definition(const Lsp *L, const JV *id, const JV *params) {
+  const char *uri = jv_strv(jv_get(jv_get(params, "textDocument"), "uri"));
+  const JV *pos = jv_get(params, "position");
+  const JV *lv = jv_get(pos, "line"), *cv = jv_get(pos, "character");
+  char *path, *text = NULL, *name = NULL, *tfile = NULL, *ttext;
+  size_t len = 0, tlen = 0;
+  int tline = 0;
+  Buf r = {0};
+  if (!uri || !lv || !cv || lv->type != J_NUM || cv->type != J_NUM) {
+    lsp_reply(id, "null");
+    return;
+  }
+  path = uri_to_path(uri);
+  text = lsp_text(L, path, &len);
+  name = text ? ident_at(text, len, (int)lv->num, (int)cv->num) : NULL;
+  if (!name || !lsp_lookup(L, name, &tfile, &tline)) {
+    lsp_reply(id, "null");
+    return;
+  }
+  ttext = lsp_text(L, tfile, &tlen);
+  {
+    int col = ttext ? name_col(ttext, tlen, tline - 1, name) : 0;
+    char *turi = path_to_uri(tfile);
+    bputs(&r, "{\"uri\":");
+    jw_str(&r, turi);
+    bfmt(&r,
+         ",\"range\":{\"start\":{\"line\":%d,\"character\":%d},"
+         "\"end\":{\"line\":%d,\"character\":%d}}}",
+         tline - 1, col, tline - 1, col + (int)strlen(name));
+    lsp_reply(id, r.p);
+    free(turi);
+  }
+  free(r.p);
+  free(name);
+  free(tfile);
+  free(ttext);
+  free(text);
+  free(path);
+}
+
+#if defined(_WIN32)
+static void scan_c(const char *dir, char ***files, size_t *n, size_t *c) {
+  struct _finddata_t fd;
+  intptr_t h;
+  char *pat = join(dir, "*");
+  h = _findfirst(pat, &fd);
+  free(pat);
+  if (h == -1)
+    return;
+  do {
+    char *p;
+    if (fd.name[0] == '.')
+      continue;
+    p = join(dir, fd.name);
+    if (fd.attrib & _A_SUBDIR) {
+      scan_c(p, files, n, c);
+      free(p);
+    } else if (has_c_suffix(p)) {
+      PUSH(*files, *n, *c, p);
+    } else {
+      free(p);
+    }
+  } while (_findnext(h, &fd) == 0);
+  _findclose(h);
+}
+#else
+static void scan_c(const char *dir, char ***files, size_t *n, size_t *c) {
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  if (!d)
+    return;
+  while ((e = readdir(d)) != NULL) {
+    char *p;
+    struct stat st;
+    if (e->d_name[0] == '.')
+      continue;
+    p = join(dir, e->d_name);
+    if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
+      scan_c(p, files, n, c);
+      free(p);
+    } else if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && has_c_suffix(p)) {
+      PUSH(*files, *n, *c, p);
+    } else {
+      free(p);
+    }
+  }
+  closedir(d);
+}
+#endif
+
+static char *abs_path(const char *root, const char *rel) {
+  if (rel[0] == '/' || (isalpha((unsigned char)rel[0]) && rel[1] == ':'))
+    return normpath(rel);
+  return normpath(join(root, rel));
+}
+
+static void lsp_dispatch(Lsp *L, const char *method, const JV *id, const JV *params) {
+  if (!method) {
+    if (id)
+      lsp_error(id, -32600, "invalid request");
+    return;
+  }
+  if (!strcmp(method, "initialize")) {
+    const char *ru = jv_strv(jv_get(params, "rootUri"));
+    const char *rp = jv_strv(jv_get(params, "rootPath"));
+    size_t k;
+    char *sl;
+    L->root = ru ? uri_to_path(ru) : (rp ? xstrdup(rp) : xstrdup("."));
+    L->root = normpath(L->root);
+    L->out = abs_path(L->root, L->out ? L->out : ".cmod/module.h");
+    sl = strrchr(L->out, '/');
+    g_hub = sl ? sl + 1 : L->out;
+    if (L->nfiles == 0)
+      scan_c(L->root, &L->files, &L->nfiles, &L->cfiles);
+    for (k = 0; k < L->nfiles; k++)
+      L->files[k] = abs_path(L->root, L->files[k]);
+    lsp_reply(id,
+              "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1},"
+              "\"definitionProvider\":true},\"serverInfo\":{\"name\":\"automod\"}}");
+    return;
+  }
+  if (!strcmp(method, "initialized")) {
+    lsp_regenerate(L);
+    return;
+  }
+  if (!strcmp(method, "shutdown")) {
+    L->shutdown = 1;
+    lsp_reply(id, "null");
+    return;
+  }
+  if (!strcmp(method, "exit")) {
+    exit(L->shutdown ? 0 : 1);
+  }
+  if (!strcmp(method, "textDocument/didOpen") || !strcmp(method, "textDocument/didChange")) {
+    const JV *td = jv_get(params, "textDocument");
+    const char *uri = jv_strv(jv_get(td, "uri")), *text = NULL;
+    char *path;
+    if (!strcmp(method, "textDocument/didOpen")) {
+      text = jv_strv(jv_get(td, "text"));
+    } else {
+      const JV *ch = jv_get(params, "contentChanges");
+      if (ch && ch->type == J_ARR && ch->n)
+        text = jv_strv(jv_get(ch->items[ch->n - 1], "text"));
+    }
+    if (!uri || !text)
+      return;
+    path = uri_to_path(uri);
+    lsp_set_doc(L, path, text, strlen(text));
+    free(path);
+    lsp_regenerate(L);
+    return;
+  }
+  if (!strcmp(method, "textDocument/didClose")) {
+    const char *uri = jv_strv(jv_get(jv_get(params, "textDocument"), "uri"));
+    char *path;
+    if (!uri)
+      return;
+    path = uri_to_path(uri);
+    lsp_drop_doc(L, path);
+    free(path);
+    lsp_regenerate(L);
+    return;
+  }
+  if (!strcmp(method, "textDocument/definition")) {
+    lsp_definition(L, id, params);
+    return;
+  }
+  if (id)
+    lsp_error(id, -32601, "method not found");
+}
+
+static int lsp_main(int argc, char **argv) {
+  Lsp L;
+  int i;
+  memset(&L, 0, sizeof L);
+  g_lsp = 1;
+#if defined(_WIN32)
+  _setmode(_fileno(stdin), _O_BINARY);
+  _setmode(_fileno(stdout), _O_BINARY);
+#endif
+  for (i = 2; i < argc; i++) {
+    if (!strcmp(argv[i], "-o") && i + 1 < argc)
+      L.out = argv[++i];
+    else if (argv[i][0] == '-')
+      usage();
+    else
+      PUSH(L.files, L.nfiles, L.cfiles, argv[i]);
+  }
+  for (;;) {
+    size_t len = 0;
+    char *body = lsp_recv(&len);
+    JV *msg;
+    if (!body)
+      break;
+    msg = jp_parse(body, len);
+    free(body);
+    if (msg && msg->type == J_OBJ)
+      lsp_dispatch(&L, jv_strv(jv_get(msg, "method")), jv_get(msg, "id"),
+                   jv_get(msg, "params"));
+    jv_free(msg);
+  }
+  return L.shutdown ? 0 : 1;
 }
 
 static void usage(void) {
@@ -2367,10 +3271,8 @@ int main(int argc, char **argv) {
   if (argc < 2)
     usage();
   cmd = argv[1];
-  if (!strcmp(cmd, "lsp")) {
-    fprintf(stderr, "automod lsp: stub - LSP server not implemented yet\n");
-    return 2;
-  }
+  if (!strcmp(cmd, "lsp"))
+    return lsp_main(argc, argv);
   if (argc < 3)
     usage();
   for (; i < argc && argv[i][0] == '-' && argv[i][1];) {
