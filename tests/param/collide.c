@@ -1,2 +1,3 @@
 #define module app
-#define instance vec(int *), vec(int_ptr)
+#define import (vec)
+struct vec(int) *p;

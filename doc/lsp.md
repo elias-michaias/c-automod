@@ -17,7 +17,9 @@ out=mod.h
 typedefs=c11  # the header repeats identical typedefs
 ```
 
-`out` defaults to `.cmod/mod.h` and is used by `hub` when `-o` is absent. `typedefs` defaults to `expand`. Command-line options override the file.
+`out` defaults to `.cmod/mod.h` and is used by `hub` when `-o` is absent. `typedefs` defaults to `expand`. `dispatch` is `off` (the default), `c11`, or `builtin`, and sets the forwarding macros for templates (see [README](README.md)). Command-line options override the file.
+
+The server regenerates the header from the templates, the same as `automod hub` does. Instances live in the header, so it writes no instance sources, and it removes the ones an older run left behind.
 
 ## Running it
 

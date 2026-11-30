@@ -58,12 +58,12 @@ test-negative: automod
 	./automod hub -o /tmp/automod-priv/mod.h $(addprefix /tmp/automod-priv/,$(EX_FILES))
 	! $(CC) -std=c99 -I/tmp/automod-priv -c /tmp/automod-priv/app.c -o /dev/null 2>/dev/null
 
-# Parametric modules: vec(T) is instantiated twice. The instances are written next to
-# the header, and the build compiles them like any other module.
+# Parametric modules: vec(T) is instantiated twice, and each file that uses an
+# instance compiles its own copy from mod.h. The template itself is not compiled.
 test-param: automod
-	./automod hub -o example/param/mod.h $(addprefix example/param/,vec.c app.c run.c)
-	cd example/param && for f in app.c run.c vec_int.c vec_const_char_ptr.c; do $(CC) -std=c99 -Wpedantic -Wall -Wextra -Werror -I. -c $$f -o $${f%.c}.o || exit 1; done
-	cd example/param && $(CC) -o app_demo run.o app.o vec_int.o vec_const_char_ptr.o
+	cd example/param && $(CURDIR)/automod hub -o mod.h vec.c app.c run.c foo.c
+	cd example/param && for f in app.c run.c foo.c; do $(CC) -std=gnu11 -Wall -Wextra -Werror -I. -c $$f -o $${f%.c}.o || exit 1; done
+	cd example/param && $(CC) -o app_demo run.o app.o foo.o
 	test "$$(./example/param/app_demo)" = 3
 	rm -f example/param/*.o example/param/app_demo
 
@@ -72,11 +72,43 @@ test-param-negative: automod
 	rm -rf /tmp/automod-pneg && mkdir -p /tmp/automod-pneg
 	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h badtpl.c 2>/dev/null
 	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h tpl.c arity.c 2>/dev/null
-	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h tpl.c unknown.c 2>/dev/null
+	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h tpl.c compound.c 2>/dev/null
+	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h tpl.c clash.c collide.c 2>/dev/null
+	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h tpl.c oldsyntax.c 2>/dev/null
 	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h tpl.c paren_import.c 2>/dev/null
-	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h tpl.c twolines.c 2>/dev/null
-	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h tpl.c collide.c 2>/dev/null
+	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h tpl.c noimport.c 2>/dev/null
+	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h tpl.c usage.c 2>/dev/null
+	cd tests/param && ! ../../automod hub -o /tmp/automod-pneg/mod.h macroname.c 2>/dev/null
 	cd tests/param && ! ../../automod gen -o /tmp/automod-pneg tpl.c 2>/dev/null
+
+# Forwarding macros under each dispatch mode, and pruning from the command line.
+test-dispatch: automod
+	sh tests/dispatch.sh $(CURDIR)/automod c11 -std=c11
+	sh tests/dispatch.sh $(CURDIR)/automod builtin -std=gnu99
+	sh tests/dispatch.sh $(CURDIR)/automod off -std=c11
+
+test-prune: automod
+	sh tests/prune.sh $(CURDIR)/automod
+
+# Static trait dispatch across files (needs C_TRAIT_H=/path/to/c-trait/trait.h).
+test-trait: automod
+	sh tests/trait.sh $(CURDIR)/automod
+
+# A generic trait family (Into(T)) implemented by a template (vec(T)).
+test-trait-generic: automod
+	sh tests/trait_generic.sh $(CURDIR)/automod
+
+# A trait family and a template, each with two parameters.
+test-trait-multi: automod
+	sh tests/trait_multi.sh $(CURDIR)/automod
+
+# Signatures: asserted by a module, checked against what the module defines.
+test-sig: automod
+	sh tests/sig.sh $(CURDIR)/automod
+
+# Functors: a module with a signature parameter, applied to a module.
+test-functor: automod
+	sh tests/functor.sh $(CURDIR)/automod
 
 # automod.conf in the current directory sets typedefs and out; command-line options win.
 test-conf: automod
@@ -85,9 +117,9 @@ test-conf: automod
 	cd /tmp/automod-conf && ! $(CURDIR)/automod hub counter.c 2>/dev/null
 	cd /tmp/automod-conf && $(CURDIR)/automod hub --typedefs=c11 counter.c && test -f gen/mod.h
 
-check: test test-c11 test-cpp test-negative test-lsp test-conf test-param test-param-negative test-lsp-param
+check: test test-c11 test-cpp test-negative test-lsp test-conf test-param test-param-negative test-lsp-param test-dispatch test-prune test-sig test-functor
 
 clean:
-	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv /tmp/automod-lsp /tmp/automod-conf /tmp/automod-pneg example/param/mod.h example/param/mod.h.symbols example/param/deps.mk example/param/mods example/param/vec_int.c example/param/vec_const_char_ptr.c example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/mod.h example/c11/mod.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk
+	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv /tmp/automod-lsp /tmp/automod-conf /tmp/automod-pneg example/param/mod.h example/param/mod.h.symbols example/param/deps.mk example/param/mods example/param/vec_int.c example/param/vec_cstr.c example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/mod.h example/c11/mod.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk
 
-.PHONY: all test test-c11 test-cpp test-lsp test-lsp-param test-negative test-conf test-param test-param-negative check clean
+.PHONY: all test test-c11 test-cpp test-lsp test-lsp-param test-negative test-conf test-param test-param-negative test-dispatch test-prune test-trait test-trait-generic test-trait-multi test-sig test-functor check clean

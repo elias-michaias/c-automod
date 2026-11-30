@@ -1,16 +1,20 @@
-#define module vec(T)
+#define module vec(T: type)
 #include "mod.h" // IWYU pragma: keep
+#include "types.h" // IWYU pragma: keep
 
 // -- private
 #define T int
 
-struct vec { T items[16]; int len; };
+struct vec {
+  T items[16];
+  int len;
+};
 
 int vec_push(struct vec *v, T x) {
-    if (v->len == 16)
-        return 0;
-    v->items[v->len++] = x;
-    return 1;
+  if (v->len == 16)
+    return 0;
+  v->items[v->len++] = x;
+  return 1;
 }
 
 int vec_size(const struct vec *v) { return v->len; }

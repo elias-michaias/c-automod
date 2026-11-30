@@ -101,12 +101,13 @@ Limits:
 
 ## Parametric modules
 
-A template is a module with type parameters. It isn't compiled on its own:
+A template is a module with type parameters. The parameters are on the module line, each with the kind `type`:
 
 ```c
 /* vec.c */
-#define module vec(T)
+#define module vec(T: type)
 #include "mod.h" // IWYU pragma: keep
+#include "types.h" // IWYU pragma: keep
 
 // -- private
 #define T int   /* default for editing; every instance replaces it */
@@ -115,35 +116,87 @@ struct vec { T items[16]; int len; };
 int vec_push(struct vec *v, T x) { /* ... */ }
 ```
 
-The include is marked `// IWYU pragma: keep`: a template often uses none of the header's names, and clangd would otherwise warn that the include is unused.
-
-A file declares its instances with one `#define instance` line, and imports the template by name:
+A file uses a template by calling it, and imports the template to see its instances:
 
 ```c
 #define module app
-#define instance (vec(int), vec(const char *))
 #define import (vec)
 #include "mod.h"
+
+int app_run(void) {
+    struct vec(int) a = {{0}, 0};   /* vec(int) is vec_int */
+    struct vec(cstr) b = {{0}, 0};  /* vec(cstr) is vec_cstr */
+    vec_int_push(&a, 1);
+    vec_cstr_push(&b, "x");
+    return 0;
+}
 ```
 
-`import (vec)` brings in every instance of `vec` in the project, so `vec_int_push` and `vec_const_char_ptr_push` are visible. The declaring file doesn't have to be the only importer.
+Build it like any project. The template isn't compiled, and there are no instance files:
 
-The two lines can come in either order. Both are needed: the instance line tells automod what to build, and the import line is what the compiler sees. A file with only the instance line gets the instances built, but can't use them.
+```sh
+automod hub -o mod.h vec.c app.c main.c
+cc -std=gnu11 -Wall -Wextra -I. -c app.c main.c
+cc -o demo app.o main.o
+```
 
-- **Names.** An instance's name is the template name plus the arguments, joined with `_`: `vec(int)` is `vec_int`, and `vec(const char *)` is `vec_const_char_ptr`. `*` becomes `ptr` and `-` becomes `m`. Other punctuation separates words: `int[4]` is `int_4`.
-- **Renaming.** Each name the template declares is renamed: `vec` becomes `vec_int`, and `vec_push` becomes `vec_int_push`. Those names must start with the template's name, `vec` or `vec_`. Anything else is an error, since two instances would define the same name.
-- **Files.** Each instance is written to `mod.h`'s directory as `<name>.c`, and the build compiles it like any other module. Its `#line` directives point at the template, so errors and go-to-definition land there. The file's first line marks it as generated, so `automod hub *.c` and the language server skip it instead of loading it as a module.
-- **Sharing.** Two files that declare the same instance get one module. Two different arguments with the same name, such as `vec(int *)` and `vec(int_ptr)`, are an error.
-- **Declaring instances.** One `#define instance` per file. Separate the instances with commas, optionally in parentheses. `vec(int) as ints` names an instance yourself.
-- **Importing.** Import a template by name, `(vec)`, or an instance by name, `(vec_int)`. Write `import (vec(int))` with arguments in the import line is an error, because the C compiler reads that line too.
-- **`// -- private #define T int`** is the default for editing, so clangd can open the template alone. Instances drop it.
+- **Calls.** Every `vec(...)` in a project file is a call. Each argument must be one identifier, so typedef a compound type first (`typedef const char *cstr;`). The call's name is the template's name and the arguments joined with `_`: `vec(int)` is `vec_int`.
+- **Macro.** Automod writes the template's macro into `mod.h`: `#define vec(T) vec_##T`, or `map_##K##_##V` for two parameters. Don't write it yourself.
+- **Several parameters.** `#define module box(T: type, U: type)` takes two arguments: `box(int, float)` is `box_int_float`, and the macro is `#define box(T, U) box_##T##_##U`. Two calls whose names would be the same, such as `box(a_b, c)` and `box(a, b_c)`, are an error. The same works for a trait family, `Conv(From, To)`.
+- **Names.** Each name the template declares is renamed per instance: `vec` becomes `vec_int`, and `vec_push` becomes `vec_int_push`. Those names must start with the template's name, `vec` or `vec_`. Anything else is an error, since two instances would define the same name.
+- **Imports.** A file sees an instance only if it imports the template (`(vec)`), or the instance's name (`(vec_int)`). A call without an import is an error, so the import line says what the file depends on.
+- **Nested calls.** A call inside a template's body, or inside a `#define`, instantiates the other template too. A `vec(T)` whose impl is `#define Impl Into(T)` creates `Into_int` for `vec(int)`. A template calling itself is fine.
+- **Instances need their imports.** Wherever an instance is visible, the modules its template imports are visible too, since the instance's code uses them. A file that imports only `(vec)` can still use `vec(int)`, even when `vec` imports `(Into)`.
+- **Code.** An instance's code goes into `mod.h`, in the template's order, inside the `#if` that says which files see it. There is no instance file to build. Every file that sees an instance compiles its own copy of it, so a function is `static inline`. A variable in a template must be `static`, since each copy is per file. The instance's `#line` directives point at the template, so errors and go-to-definition land there.
+- **Private.** In a template, types and typedefs are always public: a file that uses an instance needs them. `// -- private` applies to functions, variables, and helper macros (see below). It keeps a function or variable out of the module's API, so other files' declarations can't depend on it, but its code still goes into the header, because the instance's functions can use it.
+- **Helper macros.** A macro in a `// -- private` region, or one the template `#undef`s, is a helper. It isn't checked against the template's name, so `#define For vec(T)` and `#define Impl Measurable` before a c-trait `def` are fine. A helper whose name starts with the template's name is still renamed per instance. Any other macro must start with the template's name, like the names above.
+- **Static helpers.** A `static` function or variable in a template is renamed per instance too, so `static int vec_clamp` becomes `vec_int_clamp`. The same prefix rule applies. Like any `static` function, one that a file never uses warns there under `-Wunused-function`; make it `static inline` to silence that.
+- **Macros that define functions.** A call like c-trait's `def(get_length)` is a macro, and automod doesn't check its name. The macro has to make a name per instance: `#define For vec(T)` before it, in a `// -- private` region, does that. Put any such `#define`s in a private region too, since a public macro must start with the template's name.
+- **Forwarding macros.** `dispatch=c11` or `dispatch=builtin` in `automod.conf` adds one macro per template function, named as the function: `vec_push(&v, x)` calls the instance whose pointer type `v` has. The template's own file skips them, since it declares the functions under those names. `c11` selects with `_Generic`; `builtin` uses GCC/Clang's `__builtin_choose_expr`, for C99. `dispatch=off` (the default) adds none. A type no instance has is a compile error. The macros need `struct vec_int *` pointer types, so the first argument of an operation is the instance's struct.
+- **Pruning.** Each run removes what an older run wrote: the instance sources from before the header-only layout, and module signatures that are gone. It only removes files marked as generated for the same header, so your own files and other headers' output stay. The language server prunes the same way, as it regenerates.
+- **Aliases.** A type used as an argument must be declared in a header the template includes. The header needs an include guard, since `mod.h` includes it too.
+- **`#define T int` under `// -- private`** is the default for editing, so clangd can open the template alone. Instances drop it.
+- **Go-to-definition.** On `vec` it goes to the template's module line, and on `vec_push` (a forwarding macro or the template's function) to the template's declaration of it.
 
 Limits:
 
 - A parameter name is reserved inside the template: don't use it for a field or a variable.
-- Parameters are types only, and a template can't declare instances.
+- Parameters are types only, and a template can't call itself.
 - `automod hub` and `automod lsp` build instances. `gen`, `link`, and `print` refuse templates.
-- A relative `#include` inside a template is resolved from the header's directory, where the instance is written. Keep the header beside the template, or move the included file next to the header.
+- A relative `#include` inside a template is resolved from the template's directory, then written relative to the header, the same as any other include.
+- A call inside a disabled `#if` branch still counts.
+
+## Signatures
+
+A signature says what a module must define. It's declared in its own file, which isn't compiled and isn't a module:
+
+```c
+// ordered.c
+#define signature Ordered
+typedef struct Ordered_t Ordered_t;
+int Ordered_compare(const Ordered_t *a, const Ordered_t *b);
+```
+
+A module asserts it on its definition line, with a colon:
+
+```c
+// intord.c
+#define module IntOrd: Ordered
+typedef int IntOrd_t;
+int IntOrd_compare(const IntOrd_t *x, const IntOrd_t *y) { return *x < *y ? -1 : *x > *y; }
+```
+
+- **Names.** A signature's names start with its name and `_`. The module must define the same suffix under its own name: `Ordered_t` needs `IntOrd_t`, and `Ordered_compare` needs `IntOrd_compare`.
+- **Types.** The module must define the type, as a typedef or a struct tag.
+- **Functions.** The module must define the function with external linkage, and its type must match after the signature's names are mapped and typedefs are expanded. Parameter names don't matter.
+- **Not imported.** A signature is found by name across the input files. `#define import (Ordered)` is an error, since a signature is asserted, not imported.
+- **Templates.** `#define module box(T: type): Sized` on a template asserts the signature on each instance, so `box_int` must define `box_int_t`.
+- **Functors.** A parameter whose kind is a signature takes a module: `#define module Set(O: Ordered)` takes a module that satisfies `Ordered`. The body refers to the argument by its parameter prefix, so `O_t` and `O_compare` become `IntOrd_t` and `IntOrd_compare` for `Set(IntOrd)`. A `#define` names the instance: `#define IntSet Set(IntOrd)` makes the instance `IntSet`, so its symbols are `IntSet_insert` and `IntSet_t`. Without a name, `Set(IntOrd)` is `Set_IntOrd`. Two names for one call give two separate instances, and a name can't be used for two different calls. Only a project file's `#define` names an instance: a template's own defines, such as `#define For vec(T)`, are helpers. The name is also a C macro, so a bare `IntSet` in code expands to `Set_IntOrd`; reach the symbols as `IntSet_insert` and so on.
+- **Functor results.** `#define module Set(O: Ordered): SetS` also asserts the result signature. It's checked on the functor's own names, before any application, and again on each instance.
+- **Functor arguments.** Each argument is checked against its signature at the call, so `Set(Other)` reports the missing function at the call. The instance imports its arguments, so a file importing only `(Set)` still sees `IntOrd`.
+- **Applying.** A call like `Set(IntOrd)` works wherever a template call does: in code, or inside a `#define`. Its arguments must be modules, and a file that calls it imports the functor, `#define import (Set)`.
+- **`type` is reserved.** It's the kind of a type parameter, so a signature can't be named `type`.
+- **Several.** `#define module foo: A, B` asserts both.
 
 ## Preprocessing
 

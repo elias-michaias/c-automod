@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Drives `automod lsp` over a parametric-module project: an unsaved edit to the
 template reaches its instances, and definitions of instance names point at the
-template, not at a generated file. Runs in a scratch copy of example/param."""
+template, not at a generated file. Runs in a scratch copy of tests/lsp_param."""
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 repo = Path(__file__).resolve().parent.parent
 exe = str(repo / ('automod.exe' if os.name == 'nt' else 'automod'))
 work = tempfile.mkdtemp(prefix='automod-lsp-param-')
-src = repo / 'example' / 'param'
-for name in ('vec.c', 'app.c', 'run.c', 'automod.conf', 'compile_flags.txt'):
+src = repo / 'tests' / 'lsp_param'
+for name in ('vec.c', 'app.c', 'run.c', 'automod.conf', 'compile_flags.txt', 'types.h'):
     shutil.copy(src / name, work)
 
+Path(work, 'vec_gone.c').write_text('/* automod: instance for mod.h, generated: do not edit */\n')
 proc = subprocess.Popen([exe, 'lsp'], cwd=work, stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 ids = [0]
@@ -72,11 +73,14 @@ init = call('initialize', {'processId': None, 'rootUri': Path(work).as_uri(), 'c
 assert init and init['capabilities']['definitionProvider'], init
 notify('initialized', {})
 header = Path(work, 'mod.h').read_text()
-assert 'vec_int_push' in header and 'vec_const_char_ptr_size' in header, 'instances missing from header'
-assert not Path(work, 'vec_int.c').exists(), 'the server should not write instance sources'
+assert 'vec_int_push' in header and 'vec_cstr_size' in header, 'instances missing from header'
+assert not Path(work, 'vec_int.c').exists(), 'instances are in the header: no source is written'
+assert not Path(work, 'vec_gone.c').exists(), 'the server should prune a stale instance source'
 
 texts = {n: Path(work, n).read_text() for n in ('vec.c', 'app.c')}
 app = texts['app.c']
+expect('vec (the generated macro)', definition('app.c', app, 'vec(int) a', 'vec'),
+       'vec.c', '#define module vec(T: type)', lambda n: texts[n])
 expect('vec_int_push', definition('app.c', app, 'vec_int_push(&a, 1)', 'vec_int_push'),
        'vec.c', 'int vec_push', lambda n: texts[n])
 
@@ -95,12 +99,12 @@ expect('vec_int_extra (unsaved template)', definition('app.c', app_new, 'vec_int
        'vec.c', 'int vec_extra', lambda n: texts[n])
 
 # unsaved edit to the instance line: a new instance appears in the header
-app_inst = app_new.replace('(vec(int), vec(const char *))', '(vec(int), vec(const char *), vec(long))')
+app_inst = app_new.replace('int app_run(void) {', 'int app_run(void) {\n    struct vec(long) lg = {{0}, 0};')
 texts['app.c'] = app_inst
 notify('textDocument/didChange', {'textDocument': {'uri': uri('app.c'), 'version': 3},
                                   'contentChanges': [{'text': app_inst}]})
-assert 'vec_long_size' in Path(work, 'mod.h').read_text(), 'unsaved instance line did not reach the header'
-print('ok   unsaved instance line adds vec_long to the header')
+assert 'vec_long_size' in Path(work, 'mod.h').read_text(), 'unsaved template call did not reach the header'
+print('ok   unsaved template call adds vec_long to the header')
 
 call('shutdown', None)
 send({'jsonrpc': '2.0', 'method': 'exit'})

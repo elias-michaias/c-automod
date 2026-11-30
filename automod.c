@@ -178,6 +178,7 @@ static char *normpath(const char *in) {
   char *p = xstrdup(in);
   size_t L = strlen(p), nseg = 0, base,
          *st = xrealloc(NULL, (L + 1) * sizeof *st);
+  int *dd = xrealloc(NULL, (L + 1) * sizeof *dd); /* segment i is ".." */
   char *out = xrealloc(NULL, L + 2), *w = out;
   const char *s;
 #if defined(_WIN32)
@@ -199,9 +200,10 @@ static char *normpath(const char *in) {
       e++;
     len = (size_t)(e - s);
     if (len == 0 || (len == 1 && s[0] == '.')) {
-    } else if (len == 2 && s[0] == '.' && s[1] == '.' && nseg > 0) {
+    } else if (len == 2 && s[0] == '.' && s[1] == '.' && nseg > 0 && !dd[nseg - 1]) {
       w = out + st[--nseg];
     } else {
+      dd[nseg] = len == 2 && s[0] == '.' && s[1] == '.';
       st[nseg++] = (size_t)(w - out);
       if ((size_t)(w - out) > base)
         *w++ = '/';
@@ -212,6 +214,7 @@ static char *normpath(const char *in) {
   }
   *w = 0;
   free(st);
+  free(dd);
   return out;
 }
 static char *strip_ext(const char *p) {
@@ -303,7 +306,7 @@ static int doc_comment_at(const char *s, size_t n, size_t i) {
 static Tok *lex(const char *s, size_t n, size_t *cnt) {
   Tok *v = NULL;
   size_t nv = 0, cv = 0, i = 0, j;
-  int ws = 0, bol = 1, flag = F_NONE;
+  int ws = 0, bol = 1, flag = F_NONE, region = F_NONE;
   size_t lpos = 0;
   int line = 1, has_doc = 0;
   const char *dstart = NULL, *dend = NULL;
@@ -341,7 +344,11 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
         dend = s + j;
       }
       if (bol) {
-        if (has(s + i, j - i, "-- private") || has(s + i, j - i, "cmod:private"))
+        if (has(s + i, j - i, "-- private begin"))
+          region = F_PRIV;
+        else if (has(s + i, j - i, "-- private end"))
+          region = F_NONE;
+        else if (has(s + i, j - i, "-- private") || has(s + i, j - i, "cmod:private"))
           flag = F_PRIV;
         else if (has(s + i, j - i, "cmod:pub"))
           flag = F_PUB;
@@ -416,7 +423,7 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
     t.len = j - i;
     t.off = i;
     t.ws = ws;
-    t.flag = flag;
+    t.flag = flag != F_NONE ? flag : region;
     PUSH(v, nv, cv, t);
     flag = F_NONE;
     ws = 0;
@@ -439,6 +446,8 @@ typedef struct {
   char *name; /* declared function or variable name, if any */
   const char *ofile; /* origin file and line, for the language server */
   int oline;
+  int macro; /* a function named by a macro call, def(name): the macro names it */
+  int local; /* a macro the file #undefs: a helper, not part of the interface */
 } Item;
 typedef struct {
   char *name;
@@ -449,9 +458,9 @@ typedef struct {
   int complex; /* function-pointer or array typedef: cannot be expanded */
 } Alias;
 typedef struct {
-  char *text; /* "#define instance" argument, as written */
-  int line;
-} Decl;
+  char *name;
+  int arity, line; /* where the template declares it */
+} Op;
 typedef struct {
   char *path, *rel, *noext, *src;
   size_t srclen;
@@ -470,21 +479,35 @@ typedef struct {
   Alias *al;
   size_t nal, cal; /* scalar typedefs expanded in --typedefs=expand */
   char *fid; /* from "#define fileid <name>" */
-  char **par; /* template parameters, from "#define module vec(T)" */
+  char **par; /* parameters, from "#define module vec(t: type)" */
   size_t npar, cpar;
-  Decl *inst; /* from "#define instance vec(int)" */
-  size_t ninst, cinst;
+  char **parsig; /* per parameter: the signature it must satisfy, or NULL for a type */
+  size_t nparsig, cparsig;
   char **decl; /* names a template declares: renamed in each instance */
   size_t ndecl, cdecl;
   int is_inst; /* generated from a template */
   char *ispec; /* for an instance: "vec(int)", to spot a name used twice */
   char *tmpl; /* for an instance: the template it comes from */
+  char *tmacro; /* for an instance: the template's own macro, "#define vec(T) ..." */
+  int aline; /* a template: the line of its // -- template annotation */
+  Op *ops; /* the template's operations: functions named vec_*, and their arity */
+  size_t nops, cops;
+  char **fargs, **fsigs; /* for an instance of a functor: each argument, and its signature */
+  size_t nfargs, cfargs, nfsigs, cfsigs;
+  char *callpath; /* for an instance of a functor: the call that applies it */
+  int callline;
+  char *signame; /* a signature file: "#define signature Ordered" */
+  char **sigs; /* the signatures a module asserts: "#define module foo: Ordered" */
+  size_t nsigs, csigs;
+  int sigline;
 } Mod;
 
 static const char *g_mname = "module", *g_iname = "import", *g_hub = "mod.h";
 
 enum { TD_EXPAND, TD_C11, TD_FORBID };
 static int g_typedefs = TD_EXPAND;
+enum { DISP_OFF, DISP_C11, DISP_BUILTIN };
+static int g_dispatch = DISP_OFF; /* forwarding macros: dispatch= in automod.conf */
 static int g_lsp = 0; /* set by `automod lsp`: no deps.mk or sig files, errors don't exit */
 
 enum { CPP_LOCAL, CPP_CC };
@@ -573,6 +596,8 @@ static void add_item(Mod *m, int kind, const CS *cs, const char *s, size_t n,
   it.oline = at ? at->line : 0;
   it.text = o.p;
   it.inc = NULL;
+  it.macro = 0;
+  it.local = 0;
   PUSH(m->it, m->nit, m->cit, it);
 }
 
@@ -680,6 +705,26 @@ static char *decl_name(const Tok *t, size_t a, size_t b) {
   return last < 0 ? NULL : xstrndup(t[last].s, t[last].len);
 }
 
+/* A static or inline declaration isn't in the header, but a template's names must
+ * still be renamed per instance: the instances share one translation unit. It is
+ * kept as a private item with no text, so it is only there for its name. */
+static void keep_private(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b) {
+  long p = first_paren(t, a, b);
+  size_t j;
+  int eq = 0;
+  add_item(m, I_BODY, cs, "", 0, &t[a]);
+  m->it[m->nit - 1].priv = 1;
+  for (j = a; j < b && (p < 0 || (long)j < p); j++)
+    if (tp(&t[j], '='))
+      eq = 1;
+  if (!eq && p > (long)a && t[p - 1].kind == T_ID && !(p + 1 < (long)b && tp(&t[p + 1], '*'))) {
+    m->it[m->nit - 1].name = xstrndup(t[p - 1].s, t[p - 1].len);
+    m->it[m->nit - 1].macro = (size_t)p + 3 == b && t[p + 1].kind == T_ID &&
+                              !tis(&t[p + 1], "void") && tp(&t[p + 2], ')');
+  } else if (p < 0 || eq)
+    m->it[m->nit - 1].name = decl_name(t, a, b);
+}
+
 static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
                         int taint) {
   long p;
@@ -687,8 +732,10 @@ static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
   if (taint)
     return;
   if (has_id(t, a, b, "static") || has_id(t, a, b, "inline") ||
-      has_id(t, a, b, "__inline") || has_id(t, a, b, "__inline__"))
+      has_id(t, a, b, "__inline") || has_id(t, a, b, "__inline__")) {
+    keep_private(m, cs, t, a, b);
     return;
+  }
   p = first_paren(t, a, b);
   if (p > (long)a && tis(&t[p - 1], "main"))
     return;
@@ -700,14 +747,20 @@ static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
   m->it[m->nit - 1].priv = t[a].flag == F_PRIV;
   if (p > (long)a && t[p - 1].kind == T_ID)
     m->it[m->nit - 1].name = xstrndup(t[p - 1].s, t[p - 1].len);
+  m->it[m->nit - 1].macro = p > (long)a && (size_t)p + 3 == b && t[p + 1].kind == T_ID &&
+                            !tis(&t[p + 1], "void") && tp(&t[p + 2], ')');
   free(o.p);
 }
 
-static void fail_at(const Mod *m, int line, const char *msg) {
-  fprintf(stderr, "automod: %s:%d: %s\n", m->path, line, msg);
+static void fail_path(const char *path, int line, const char *msg) {
+  fprintf(stderr, "automod: %s:%d: %s\n", path, line, msg);
   if (g_fail_armed)
     longjmp(g_fail_jb, 1);
   exit(1);
+}
+
+static void fail_at(const Mod *m, int line, const char *msg) {
+  fail_path(m->path, line, msg);
 }
 
 static void check_typedef(const Mod *m, const Tok *t, size_t a, size_t semi,
@@ -781,7 +834,7 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
         tagname = xstrndup(t[k + 1].s, t[k + 1].len);
       }
     }
-    if (is_td)
+    if (is_td && !m->signame)
       check_typedef(m, t, a, semi, is_agg);
     {
       Buf tb = {0};
@@ -809,16 +862,27 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
     return;
   }
   if (has_id(t, a, b, "static") || has_id(t, a, b, "extern") ||
-      has_id(t, a, b, "inline"))
+      has_id(t, a, b, "inline")) {
+    keep_private(m, cs, t, a, b);
     return;
+  }
   if (tis(&t[a], "_Static_assert") || tis(&t[a], "static_assert"))
     return;
   if (b - a == 2 &&
       (tis(&t[a], "struct") || tis(&t[a], "union") || tis(&t[a], "enum")))
     return;
   p = first_paren(t, a, b);
-  if (p >= 0 && !((size_t)p + 1 < b && tp(&t[p + 1], '*')))
+  if (p >= 0 && !((size_t)p + 1 < b && tp(&t[p + 1], '*'))) {
+    if (m->signame && (size_t)p > a && t[p - 1].kind == T_ID) {
+      /* a signature's prototype is an item: the module must define the function */
+      emit_toks(&o, t, a, b, 0);
+      bputc(&o, ';');
+      add_item(m, I_BODY, cs, o.p, o.n, &t[a]);
+      m->it[m->nit - 1].name = xstrndup(t[p - 1].s, t[p - 1].len);
+      free(o.p);
+    }
     return; /* prototype */
+  }
   bputs(&o, "extern ");
   emit_toks(&o, t, a, b, 1);
   bputc(&o, ';');
@@ -830,59 +894,71 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
   free(o.p);
 }
 
-static char *trimdup(const char *s, size_t n);
-
-/* "#define instance vec(int), vec(char *)": one declaration per template call */
-static void add_instances(Mod *m, int line, const char *s, size_t n) {
-  const char *p = s, *e = s + n, *a = s;
-  int depth = 0;
-  for (; p <= e; p++) {
-    if (p == e || (*p == ',' && depth == 0)) {
-      Decl d;
-      d.text = trimdup(a, (size_t)(p - a));
-      if (!*d.text)
-        fail_at(m, line, "empty entry in #define instance");
-      d.line = line;
-      PUSH(m->inst, m->ninst, m->cinst, d);
-      a = p + 1;
-    } else if (*p == '(')
-      depth++;
-    else if (*p == ')')
-      depth--;
-  }
-}
-
-/* the index of the ')' that closes the '(' at s[0], or n if it isn't closed */
-static size_t group_end(const char *s, size_t n) {
-  size_t i;
-  int depth = 0;
-  for (i = 0; i < n; i++) {
-    if (s[i] == '(')
-      depth++;
-    else if (s[i] == ')' && --depth == 0)
-      return i;
-  }
-  return n;
-}
-
 /* "#define module vec(T, U)": the parameter names, from r just past the '(' */
-static void parse_params(Mod *m, const Tok *k, const char *r, const char *e) {
-  while (r < e && *r != ')') {
-    const char *s2;
-    while (r < e && (isspace((unsigned char)*r) || *r == ','))
+/* After "#define module name": the parameters, "(t: type, O: Ordered)", then the
+ * signatures the module asserts, ": Sig, Sig". A parameter's kind is type for a type,
+ * or a signature for a module. */
+static void module_head(Mod *m, const Tok *k, const char *r, const char *e) {
+  const char *bad = "a parameter is a name and a kind: vec(t: type) or Set(O: Ordered)";
+  while (r < e && isspace((unsigned char)*r))
+    r++;
+  if (r < e && *r == '(') {
+    r++;
+    m->aline = k->line;
+    for (;;) {
+      const char *n0, *kd;
+      while (r < e && (isspace((unsigned char)*r) || *r == ','))
+        r++;
+      if (r >= e)
+        fail_at(m, k->line, "missing ')' in the parameter list");
+      if (*r == ')')
+        break;
+      n0 = r;
+      while (r < e && idchar((unsigned char)*r))
+        r++;
+      if (r == n0)
+        fail_at(m, k->line, bad);
+      PUSH(m->par, m->npar, m->cpar, xstrndup(n0, (size_t)(r - n0)));
+      while (r < e && isspace((unsigned char)*r))
+        r++;
+      if (r >= e || *r != ':')
+        fail_at(m, k->line, bad);
       r++;
-    s2 = r;
-    while (r < e && idchar((unsigned char)*r))
+      while (r < e && isspace((unsigned char)*r))
+        r++;
+      kd = r;
+      while (r < e && idchar((unsigned char)*r))
+        r++;
+      if (r == kd)
+        fail_at(m, k->line, bad);
+      if (r - kd == 4 && !memcmp(kd, "type", 4))
+        PUSH(m->parsig, m->nparsig, m->cparsig, NULL);
+      else
+        PUSH(m->parsig, m->nparsig, m->cparsig, xstrndup(kd, (size_t)(r - kd)));
+    }
+    r++;
+    if (!m->npar)
+      fail_at(m, k->line, "a template needs at least one parameter");
+    while (r < e && isspace((unsigned char)*r))
       r++;
-    if (r > s2)
-      PUSH(m->par, m->npar, m->cpar, xstrndup(s2, (size_t)(r - s2)));
-    else if (r < e && *r != ')')
-      fail_at(m, k->line, "bad template parameter list");
   }
-  if (r >= e)
-    fail_at(m, k->line, "missing ')' in template parameter list");
-  if (!m->npar)
-    fail_at(m, k->line, "a template needs at least one parameter");
+  if (r < e && *r == ':') {
+    r++;
+    m->sigline = k->line;
+    for (;;) {
+      const char *s3;
+      while (r < e && (isspace((unsigned char)*r) || *r == ','))
+        r++;
+      s3 = r;
+      while (r < e && idchar((unsigned char)*r))
+        r++;
+      if (r == s3)
+        break;
+      PUSH(m->sigs, m->nsigs, m->csigs, xstrndup(s3, (size_t)(r - s3)));
+    }
+    if (!m->nsigs)
+      fail_at(m, k->line, "#define module foo: needs a signature name after the ':'");
+  }
 }
 
 static void pp_handle(Mod *m, CS *cs, const Tok *k) {
@@ -940,7 +1016,22 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
     while (ne < e && idchar((unsigned char)*ne))
       ne++;
     nl = (size_t)(ne - q);
-    if (nl == strlen(g_mname) && !memcmp(q, g_mname, nl)) {
+    if (nl == 9 && !memcmp(q, "signature", 9)) {
+      const char *s2;
+      r = ne;
+      while (r < e && isspace((unsigned char)*r))
+        r++;
+      s2 = r;
+      while (r < e && idchar((unsigned char)*r))
+        r++;
+      if (r == s2)
+        fail_at(m, k->line, "#define signature needs a name");
+      if (m->modname || m->signame)
+        fail_at(m, k->line, "a file is either a module or a signature, not both");
+      if (r - s2 == 4 && !memcmp(s2, "type", 4))
+        fail_at(m, k->line, "'type' is reserved: it's the kind of a template parameter");
+      m->signame = xstrndup(s2, (size_t)(r - s2));
+    } else if (nl == strlen(g_mname) && !memcmp(q, g_mname, nl)) {
       const char *s2;
       r = ne;
       while (r < e && isspace((unsigned char)*r))
@@ -950,10 +1041,7 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         r++;
       if (r > s2 && !m->modname) {
         m->modname = xstrndup(s2, (size_t)(r - s2));
-        while (r < e && isspace((unsigned char)*r))
-          r++;
-        if (r < e && *r == '(')
-          parse_params(m, k, r + 1, e);
+        module_head(m, k, r, e);
       }
     } else if (nl == strlen(g_iname) && !memcmp(q, g_iname, nl)) {
       r = ne;
@@ -973,31 +1061,14 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
           PUSH(m->imp, m->nimp, m->cimp, nm);
         } else if (r < e && *r != ')') {
           if (*r == '(')
-            fail_at(m, k->line, "import takes module names: import the template by name "
-                              "(vec), and declare its instances with #define instance");
+            fail_at(m, k->line, "import takes module names: an instance needs no import, "
+                              "write vec(int) where you use it");
           r++;
         }
       }
     } else if (nl == 8 && !memcmp(q, "instance", 8)) {
-      const char *s2 = ne, *c2;
-      size_t sl;
-      if (m->ninst)
-        fail_at(m, k->line, "one '#define instance' per file: separate instances with commas");
-      while (s2 < e && isspace((unsigned char)*s2))
-        s2++;
-      c2 = s2;
-      while (c2 < e && !(c2 + 1 < e && c2[0] == '/' && (c2[1] == '/' || c2[1] == '*')))
-        c2++;
-      sl = (size_t)(c2 - s2);
-      while (sl && isspace((unsigned char)s2[sl - 1]))
-        sl--;
-      if (!sl)
-        fail_at(m, k->line, "#define instance needs a template, e.g. vec(int)");
-      if (sl > 1 && s2[0] == '(' && group_end(s2, sl) == sl - 1) {
-        s2++;
-        sl -= 2;
-      }
-      add_instances(m, k->line, s2, sl);
+      fail_at(m, k->line, "instances aren't declared: write vec(int) where you use it, "
+                          "and #define vec(T) to name it");
     } else if (nl == 6 && !memcmp(q, "fileid", 6)) {
       const char *s2;
       r = ne;
@@ -1008,10 +1079,12 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         r++;
       if (r > s2 && !m->fid)
         m->fid = xstrndup(s2, (size_t)(r - s2));
-    } else if (k->flag != F_PRIV) {
-      /* public macros are part of the module's interface */
+    } else {
+      /* a macro is an item even when private: a template's macros are checked and
+       * renamed per instance, and private only keeps a normal module's macro out */
       add_item(m, I_MACRO, cs, k->s, k->len, k);
       m->it[m->nit - 1].def1 = xstrndup(q, nl);
+      m->it[m->nit - 1].priv = k->flag == F_PRIV;
     }
   } else if (IS("undef")) {
     /* an #undef in the file means the macro is not exported */
@@ -1025,8 +1098,10 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
     ul = (size_t)(ne - q);
     for (j = 0; j < m->nit; j++)
       if (m->it[j].kind == I_MACRO && m->it[j].def1 &&
-          strlen(m->it[j].def1) == ul && !memcmp(m->it[j].def1, q, ul))
+          strlen(m->it[j].def1) == ul && !memcmp(m->it[j].def1, q, ul)) {
         m->it[j].priv = 1;
+        m->it[j].local = 1;
+      }
   }
 #undef IS
 }
@@ -1725,6 +1800,29 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
 
 /* Built-in preprocessor (default): macros, conditionals, and includes of project
  * headers for their macros only. Declarations come from the module's own file. */
+/* A declaration marked "// -- private" keeps its mark through macro expansion: the
+ * tokens a macro produced inside it (they have a hide set; source tokens don't) are
+ * private too, up to the declaration's end. */
+static void inherit_privacy(TV *o) {
+  int cur = F_NONE, depth = 0;
+  size_t i;
+  for (i = 0; i < o->n; i++) {
+    Tok *t = &o->v[i];
+    if (t->flag == F_PRIV)
+      cur = F_PRIV;
+    else if (t->hs && cur == F_PRIV)
+      t->flag = F_PRIV;
+    if (!t->hs && t->kind == T_P && t->len == 1) {
+      if (t->s[0] == '{')
+        depth++;
+      else if (t->s[0] == '}' && depth > 0 && --depth == 0)
+        cur = F_NONE;
+      else if (t->s[0] == ';' && depth == 0)
+        cur = F_NONE;
+    }
+  }
+}
+
 static void preprocess_local(Mod *m) {
   Pp *pp = calloc(1, sizeof *pp);
   TV out = {0};
@@ -1733,6 +1831,7 @@ static void preprocess_local(Mod *m) {
   define_text(pp, "__STDC__", "1");
   define_text(pp, "__STDC_VERSION__", "199901L");
   pp_stream(pp, m->tok, m->ntok, dirof(m->path), 0, 1, &out);
+  inherit_privacy(&out);
   m->tok = out.v;
   m->ntok = out.n;
 }
@@ -1870,8 +1969,26 @@ static Mod load_text_off(const char *file, char *src, size_t n, const char *root
   return m;
 }
 
+/* "// -- template vec(T, U)" makes the file a template with those parameters. Its
+ * module name must match the annotation's. */
+/* Templates are declared on the module line, #define module vec(t: type), so the old
+ * "// -- template" annotation is an error. */
+static void reject_template_annotation(const Mod *m) {
+  const char *pat = "-- template";
+  size_t i, pl = strlen(pat), line = 1;
+  for (i = 0; i + pl <= m->srclen; i++) {
+    if (m->src[i] == '\n')
+      line++;
+    if (!memcmp(m->src + i, pat, pl))
+      fail_at(m, (int)line,
+              "templates are declared on the module line: #define module vec(t: type)");
+  }
+}
+
 static Mod load_text(const char *file, char *src, size_t n, const char *root) {
-  return load_text_off(file, src, n, root, 0);
+  Mod m = load_text_off(file, src, n, root, 0);
+  reject_template_annotation(&m);
+  return m;
 }
 
 static Mod load(const char *file, const char *root) {
@@ -1922,12 +2039,6 @@ static int find_mod(const Mod *ms, size_t n, const Mod *from, const char *inc) {
  * and each name the template declares renamed (vec -> vec_int, vec_push ->
  * vec_int_push). The instance's text is written next to the header, so the build
  * compiles it like any other module. */
-
-typedef struct {
-  char *tmpl, *name; /* name is from "as NAME", or NULL */
-  char **arg;
-  size_t narg, carg;
-} Spec;
 
 typedef struct {
   const Mod *tmpl;
@@ -1985,38 +2096,6 @@ static const char *pp_word(const Tok *k, const char *kw, size_t *len) {
   return w;
 }
 
-static void put_part(Buf *b, const char *s, size_t n, int glue) {
-  if (b->n && !glue)
-    bputc(b, '_');
-  bput(b, s, n);
-}
-
-/* an argument as part of a name: "const char *" -> "const_char_ptr", "-1" -> "m1" */
-static void name_part(Buf *b, const char *p) {
-  int glue = 0;
-  while (*p) {
-    if (idchar((unsigned char)*p)) {
-      size_t n = 0;
-      while (idchar((unsigned char)p[n]))
-        n++;
-      put_part(b, p, n, glue);
-      p += n;
-      glue = 0;
-    } else if (*p == '*') {
-      put_part(b, "ptr", 3, glue);
-      p++;
-      glue = 0;
-    } else if (*p == '-') {
-      put_part(b, "m", 1, glue);
-      p++;
-      glue = 1;
-    } else {
-      p++;
-      glue = 0;
-    }
-  }
-}
-
 static char *gen_dir(const char *out) {
   char *d = dirof(out);
   if (!*d) {
@@ -2026,108 +2105,29 @@ static char *gen_dir(const char *out) {
   return d;
 }
 
-static char *trimdup(const char *s, size_t n) {
-  while (n && isspace((unsigned char)*s)) {
-    s++;
-    n--;
-  }
-  while (n && isspace((unsigned char)s[n - 1]))
-    n--;
-  return xstrndup(s, n);
-}
-
-static void add_arg(const Mod *m, const Decl *d, Spec *sp, const char *s, size_t n) {
-  char *t = trimdup(s, n);
-  if (!*t)
-    fail_at(m, d->line, "empty template argument");
-  PUSH(sp->arg, sp->narg, sp->carg, t);
-}
-
-/* "vec(int)", "vec(const char *)", or "vec(int, 4) as ints" */
-static void parse_spec(const Mod *m, const Decl *d, Spec *sp) {
-  const char *s = d->text, *e = s + strlen(s), *p = s, *a;
-  int depth = 0;
-  memset(sp, 0, sizeof *sp);
-  while (p < e && idchar((unsigned char)*p))
-    p++;
-  if (p == s)
-    fail_at(m, d->line, "#define instance needs a template, e.g. vec(int)");
-  sp->tmpl = xstrndup(s, (size_t)(p - s));
-  while (p < e && isspace((unsigned char)*p))
-    p++;
-  if (p >= e || *p != '(')
-    fail_at(m, d->line, "#define instance needs arguments in parentheses, e.g. vec(int)");
-  a = ++p;
-  for (;; p++) {
-    if (p >= e)
-      fail_at(m, d->line, "missing ')' in #define instance");
-    if (*p == '(')
-      depth++;
-    else if (*p == ')') {
-      if (depth == 0)
-        break;
-      depth--;
-    } else if (*p == ',' && depth == 0) {
-      add_arg(m, d, sp, a, (size_t)(p - a));
-      a = p + 1;
-    }
-  }
-  add_arg(m, d, sp, a, (size_t)(p - a));
-  p++;
-  while (p < e && isspace((unsigned char)*p))
-    p++;
-  if (p < e) {
-    const char *q;
-    if (e - p < 4 || memcmp(p, "as", 2) || !isspace((unsigned char)p[2]))
-      fail_at(m, d->line, "expected 'as NAME' after the instance arguments");
-    p += 2;
-    while (p < e && isspace((unsigned char)*p))
-      p++;
-    q = p;
-    while (p < e && idchar((unsigned char)*p))
-      p++;
-    if (p == q || p != e)
-      fail_at(m, d->line, "expected 'as NAME' after the instance arguments");
-    sp->name = xstrndup(q, (size_t)(p - q));
-  }
-}
-
-/* the instance's name when there is no "as": vec(const char *) -> vec_const_char_ptr */
-static char *default_name(const Mod *m, const Decl *d, const Spec *sp) {
-  Buf b = {0};
-  size_t i;
-  bputs(&b, sp->tmpl);
-  for (i = 0; i < sp->narg; i++) {
-    Buf a = {0};
-    name_part(&a, sp->arg[i]);
-    if (!a.n)
-      fail_at(m, d->line, "a template argument has no name");
-    bputc(&b, '_');
-    bput(&b, a.p, a.n);
-    free(a.p);
-  }
-  return b.p;
-}
-
-static char *spec_key(const Spec *sp) {
-  Buf b = {0};
-  size_t i;
-  bputs(&b, sp->tmpl);
-  bputc(&b, '(');
-  for (i = 0; i < sp->narg; i++) {
-    if (i)
-      bputs(&b, ", ");
-    bputs(&b, sp->arg[i]);
-  }
-  bputc(&b, ')');
-  return b.p;
-}
-
 /* a template name becomes the instance's: vec -> vec_int, vec_push -> vec_int_push */
 static void put_renamed(Buf *o, const Inst *in, const char *s, size_t len) {
   size_t tl = strlen(in->tmpl->modname);
   bputs(o, in->inst);
   bput(o, s + tl, len - tl);
+}
+
+/* A functor's parameter as a prefix: O_t is IntOrd_t. The bare name is handled as a
+ * parameter, since it's the same substitution as a type's. */
+static int fsubst(Buf *o, const Inst *in, const char *s, size_t len) {
+  size_t j;
+  for (j = 0; j < in->tmpl->nparsig; j++) {
+    size_t pl;
+    if (!in->tmpl->parsig[j])
+      continue;
+    pl = strlen(in->tmpl->par[j]);
+    if (len > pl + 1 && !memcmp(s, in->tmpl->par[j], pl) && s[pl] == '_') {
+      bputs(o, in->arg[j]);
+      bput(o, s + pl, len - pl);
+      return 1;
+    }
+  }
+  return 0;
 }
 
 /* Writes s[0..n) with the instance's substitutions. Each token is copied with the
@@ -2142,8 +2142,11 @@ static void inst_text(Buf *o, const char *s, size_t n, const Inst *in) {
     const char *w = NULL;
     if (k->kind == T_PP)
       w = pp_word(k, "define", &wl);
-    if (w && name_index(in->tmpl->par, in->tmpl->npar, w, wl) >= 0) {
-      put_newlines(o, s + pos, end - pos);
+    /* the template's own macro says what a call means; an instance doesn't need it */
+    if (w && (name_index(in->tmpl->par, in->tmpl->npar, w, wl) >= 0 ||
+              (wl == strlen(in->tmpl->modname) && !memcmp(w, in->tmpl->modname, wl)))) {
+      bput(o, s + pos, k->off - pos);
+      put_newlines(o, k->s, k->len);
       pos = end;
       continue;
     }
@@ -2160,8 +2163,16 @@ static void inst_text(Buf *o, const char *s, size_t n, const Inst *in) {
                    ((t[i - 1].len == 1 && t[i - 1].s[0] == '.') ||
                     (t[i - 1].len == 2 && t[i - 1].s[0] == '-' && t[i - 1].s[1] == '>'));
       long p = member ? -1 : name_index(in->tmpl->par, in->tmpl->npar, k->s, k->len);
+      /* vec(T) inside the template is a call of the template, which the instance's
+       * own macro expands, so it isn't renamed like the struct vec */
+      int call = i + 1 < cnt && tp(&t[i + 1], '(') &&
+                 k->len == strlen(in->tmpl->modname) &&
+                 !memcmp(k->s, in->tmpl->modname, k->len);
       if (p >= 0)
         bputs(o, in->arg[p]);
+      else if (!member && fsubst(o, in, k->s, k->len)) {
+      } else if (call)
+        bput(o, k->s, k->len);
       else if (!member && name_index(in->tmpl->decl, in->tmpl->ndecl, k->s, k->len) >= 0)
         put_renamed(o, in, k->s, k->len);
       else
@@ -2190,41 +2201,292 @@ static char *instantiate(const Mod *t, const Inst *in, size_t *len) {
   Buf o = {0};
   bputs(&o, "#line 1 ");
   put_c_string(&o, t->path);
-  bputs(&o, " /* automod: instance of a template, generated: do not edit */\n");
+  bfmt(&o, " /* automod: instance for %s, generated: do not edit */\n", g_hub);
   inst_text(&o, t->src, t->srclen, in);
   *len = o.n;
   return o.p;
 }
 
+/* The template's macro, which automod writes: "#define vec(T) vec_##T", and
+ * "#define map(K, V) map_##K##_##V" for two parameters. */
+static char *gen_macro(const Mod *tm) {
+  Buf b = {0};
+  size_t i;
+  bfmt(&b, "#define %s(", tm->modname);
+  for (i = 0; i < tm->npar; i++) {
+    if (i)
+      bputs(&b, ", ");
+    bputs(&b, tm->par[i]);
+  }
+  bfmt(&b, ") %s_", tm->modname);
+  for (i = 0; i < tm->npar; i++) {
+    bfmt(&b, "##%s", tm->par[i]);
+    if (i + 1 < tm->npar)
+      bputs(&b, "##_");
+  }
+  return b.p;
+}
+
+/* A template call in a file: vec(int), with its arguments as written. */
+typedef struct {
+  long tmpl;
+  size_t first, last;
+  int line;
+  char **arg;
+  size_t narg, carg;
+  char *name; /* the instance's name: the template's name and the arguments */
+} Use;
+
+/* An instance a file asks for: the name a call expands to, and the call. */
+typedef struct {
+  size_t file;
+  int line;
+  long tmpl;
+  char *name, *key;
+  char **arg;
+  size_t narg;
+} Req;
+
+/* "vec(int)" as the key that tells two calls of one template apart */
+static char *call_key(const char *tmpl, char **arg, size_t narg) {
+  Buf b = {0};
+  size_t i;
+  bputs(&b, tmpl);
+  bputc(&b, '(');
+  for (i = 0; i < narg; i++) {
+    if (i)
+      bputs(&b, ", ");
+    bputs(&b, arg[i]);
+  }
+  bputc(&b, ')');
+  return b.p;
+}
+
+/* The template calls in a file's code. Directives don't count, and neither do
+ * member names (x.vec(1)). */
+static void find_uses(const Mod *m, const Mod *ms, size_t n, Use **uv, size_t *nu,
+                      size_t *cu) {
+  size_t i, j, ntk = 0, ctk = 0, nal = 0, cal = 0;
+  Tok *tk = NULL;
+  char **al = NULL; /* per token: the name a define gives its call, "#define IntSet Set(IntOrd)" */
+  /* a call inside a #define counts too: its tokens are read from the directive */
+  for (i = 0; i < m->ntok; i++) {
+    const Tok *k = &m->tok[i];
+    if (k->kind == T_PP) {
+      size_t cnt = 0, q, base = ntk, depth = 0;
+      Tok *sub = lex(k->s + 1, k->len - 1, &cnt);
+      for (q = 0; q < cnt; q++) {
+        sub[q].line = k->line;
+        PUSH(tk, ntk, ctk, sub[q]);
+        PUSH(al, nal, cal, NULL);
+      }
+      /* a define whose whole body is one call names that call's instance */
+      if (cnt >= 5 && tis(&sub[0], "define") && sub[1].kind == T_ID && sub[2].kind == T_ID &&
+          tp(&sub[3], '(')) {
+        int whole = 1;
+        for (q = 3; q < cnt; q++) {
+          if (tp(&sub[q], '('))
+            depth++;
+          else if (tp(&sub[q], ')') && --depth == 0 && q + 1 < cnt)
+            whole = 0;
+        }
+        /* only a project file names an instance: a template's own defines (#define For
+         * vec(T) in a trait impl) are its helpers, and stay the call's plain name */
+        if (whole && !m->is_inst && tp(&sub[cnt - 1], ')'))
+          al[base + 2] = xstrndup(sub[1].s, sub[1].len);
+      }
+      free(sub);
+    } else {
+      PUSH(tk, ntk, ctk, *k);
+      PUSH(al, nal, cal, NULL);
+    }
+  }
+  for (i = 0; i < ntk; i++) {
+    const Tok *k = &tk[i];
+    long ti = -1;
+    size_t depth = 0, x, a;
+    Use u;
+    char msg[512];
+    if (k->kind != T_ID)
+      continue;
+    if (i > 0 && (tp(&tk[i - 1], '.') ||
+                  (tk[i - 1].kind == T_P && tk[i - 1].len == 2 &&
+                   tk[i - 1].s[0] == '-' && tk[i - 1].s[1] == '>')))
+      continue;
+    for (j = 0; j < n; j++)
+      if (ms[j].npar && strlen(ms[j].modname) == k->len &&
+          !memcmp(ms[j].modname, k->s, k->len)) {
+        ti = (long)j;
+        break;
+      }
+    if (ti < 0 || i + 1 >= ntk || !tp(&tk[i + 1], '('))
+      continue;
+    for (j = i + 1; j < ntk; j++) {
+      if (tp(&tk[j], '('))
+        depth++;
+      else if (tp(&tk[j], ')') && --depth == 0)
+        break;
+    }
+    if (j >= ntk)
+      fail_at(m, k->line, "unclosed template call");
+    memset(&u, 0, sizeof u);
+    u.tmpl = ti;
+    u.first = i;
+    u.last = j;
+    u.line = k->line;
+    a = i + 2;
+    for (x = i + 2; x <= j; x++)
+      if (x == j || tp(&tk[x], ',')) {
+        if (x - a != 1 || tk[a].kind != T_ID)
+          fail_at(m, k->line,
+                  "a template argument must be one identifier: typedef the type first");
+        PUSH(u.arg, u.narg, u.carg, xstrndup(tk[a].s, tk[a].len));
+        a = x + 1;
+      }
+    if (u.narg != ms[ti].npar) {
+      snprintf(msg, sizeof msg, "'%s' takes %lu argument(s), not %lu", ms[ti].modname,
+               (unsigned long)ms[ti].npar, (unsigned long)u.narg);
+      fail_at(m, k->line, msg);
+    }
+    {
+      Buf nb = {0};
+      size_t x2;
+      bputs(&nb, ms[ti].modname);
+      for (x2 = 0; x2 < u.narg; x2++) {
+        bputc(&nb, '_');
+        bputs(&nb, u.arg[x2]);
+      }
+      if (al[i]) {
+        free(nb.p);
+        u.name = al[i];
+        al[i] = NULL;
+      } else
+        u.name = nb.p;
+    }
+    PUSH(*uv, *nu, *cu, u);
+    i = j;
+  }
+  for (i = 0; i < nal; i++)
+    free(al[i]);
+  free(al);
+  free(tk);
+}
+
+
 static void reject_templates(const Mod *ms, size_t n) {
   size_t i;
   for (i = 0; i < n; i++)
-    if (ms[i].npar || ms[i].ninst) {
+    if (ms[i].npar) {
       fprintf(stderr, "automod: %s: parametric modules need 'automod hub' or 'automod lsp'\n",
               ms[i].path);
       exit(1);
     }
 }
 
-/* Turns each "#define instance" into a module, once per name, and drops the
- * templates: only their instances are compiled. */
+/* How many parameters the function name takes, as its declaration in it spells
+ * them (0 for "void"); -1 when the item doesn't declare it. */
+static int fn_arity(const Item *it, const char *name) {
+  const char *s = it->text, *e = s + strlen(s), *p = s;
+  size_t nl = strlen(name);
+  for (; p + nl < e; p++) {
+    const char *q, *a, *c, *x, *y;
+    int depth = 0;
+    size_t commas = 0;
+    if (memcmp(p, name, nl) || (p > s && idchar((unsigned char)p[-1])))
+      continue;
+    q = p + nl;
+    while (q < e && isspace((unsigned char)*q))
+      q++;
+    if (q >= e || *q != '(')
+      continue;
+    a = c = q + 1;
+    for (; c < e; c++) {
+      if (*c == '(')
+        depth++;
+      else if (*c == ')') {
+        if (depth == 0)
+          break;
+        depth--;
+      } else if (*c == ',' && depth == 0)
+        commas++;
+    }
+    if (c >= e)
+      return -1;
+    x = a;
+    y = c;
+    while (x < y && isspace((unsigned char)*x))
+      x++;
+    while (y > x && isspace((unsigned char)y[-1]))
+      y--;
+    if (x == y || (y - x == 4 && !memcmp(x, "void", 4)))
+      return 0;
+    return (int)commas + 1;
+  }
+  return -1;
+}
+
+/* Every template call in a non-template file becomes an instance, named by its
+ * expansion. The templates are then dropped: only their instances are compiled. */
+/* The parsed bodies of the functors in this run: a functor's result signature is checked
+ * on its own names, before any application, and the signatures are parsed by then. */
+static Mod **g_fshadow;
+static size_t g_nfs, g_cfs;
+
+static const Mod *find_sig(const Mod *ms, size_t n, const char *name);
+
+/* A template whose parameters are signatures: a functor, which takes modules. */
+static int is_functor(const Mod *m) {
+  size_t i;
+  for (i = 0; i < m->nparsig; i++)
+    if (m->parsig[i])
+      return 1;
+  return 0;
+}
+
 static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gendir,
                              const char *root) {
-  size_t i, q, n0;
+  size_t i, q, nreq = 0, creq = 0;
+  Req *req = NULL;
+  g_nfs = 0;
   for (i = 0; i < *np; i++) {
     Mod *ms = *msp, t;
-    size_t j, k;
+    size_t j, k, x;
     char *copy;
     if (!ms[i].npar)
       continue;
-    if (ms[i].ninst)
-      fail_at(&ms[i], ms[i].inst[0].line, "a template can't declare instances");
+    for (x = 0; x < ms[i].nparsig; x++)
+      if (ms[i].parsig[x] && !find_sig(ms, *np, ms[i].parsig[x])) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "no signature '%s' for parameter %s", ms[i].parsig[x],
+                 ms[i].par[x]);
+        fail_at(&ms[i], ms[i].aline, msg);
+      }
+
     copy = xstrndup(ms[i].src, ms[i].srclen);
     t = load_text(ms[i].path, copy, ms[i].srclen, root);
     preprocess_local(&t);
     parse(&t);
+    if (is_functor(&t)) {
+      Mod *keep = xrealloc(NULL, sizeof *keep);
+      *keep = t;
+      PUSH(g_fshadow, g_nfs, g_cfs, keep);
+    }
     for (j = 0; j < t.nit; j++) {
       const char *names[3];
+      if (t.it[j].macro)
+        continue;
+      if (t.it[j].kind == I_MACRO &&
+          (t.it[j].local || t.it[j].priv || name_index(ms[i].par, ms[i].npar, t.it[j].def1,
+                                                        strlen(t.it[j].def1)) >= 0)) {
+        /* a helper (undefined, or private), or a parameter's default: not checked, and
+         * renamed only if it has the template's prefix, so instances don't collide */
+        if (!t.it[j].local && name_index(ms[i].par, ms[i].npar, t.it[j].def1,
+                                         strlen(t.it[j].def1)) < 0 &&
+            prefixed(t.it[j].def1, ms[i].modname) &&
+            name_index(ms[i].decl, ms[i].ndecl, t.it[j].def1, strlen(t.it[j].def1)) < 0)
+          PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(t.it[j].def1));
+        continue;
+      }
       names[0] = t.it[j].name;
       names[1] = t.it[j].def1;
       names[2] = t.it[j].def2;
@@ -2240,55 +2502,131 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         }
         if (name_index(ms[i].decl, ms[i].ndecl, names[k], strlen(names[k])) < 0)
           PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(names[k]));
+        if (k == 0 && strlen(names[0]) > strlen(ms[i].modname) + 1 &&
+            names[0][strlen(ms[i].modname)] == '_') {
+          int ar = fn_arity(&t.it[j], names[0]);
+          if (ar > 0) {
+            Op op;
+            op.name = xstrdup(names[0]);
+            op.arity = ar;
+            op.line = t.it[j].oline;
+            PUSH(ms[i].ops, ms[i].nops, ms[i].cops, op);
+          }
+        }
       }
     }
   }
 
-  n0 = *np;
-  for (i = 0; i < n0; i++)
-    for (q = 0; q < (*msp)[i].ninst; q++) {
-      Mod *ms = *msp;
-      const Decl *d = &ms[i].inst[q];
-      Spec sp;
-      Inst in;
-      long ti, mi;
-      char *name, *key, *text;
-      size_t len = 0;
-      char msg[512];
-      parse_spec(&ms[i], d, &sp);
-      ti = find_module(ms, *np, sp.tmpl);
-      if (ti < 0 || !ms[ti].npar) {
-        snprintf(msg, sizeof msg, "'%s' is not a template in this build", sp.tmpl);
-        fail_at(&ms[i], d->line, msg);
+  q = 0;
+  {
+    size_t scanned = 0, before;
+    do {
+      before = *np;
+      for (i = scanned; i < before; i++) {
+        Mod *ms = *msp;
+        Use *uv = NULL;
+        size_t nu = 0, cu = 0, u;
+        if (ms[i].npar)
+          continue;
+        find_uses(&ms[i], ms, *np, &uv, &nu, &cu);
+        if (!nu)
+          continue;
+        for (u = 0; u < nu; u++) {
+          Req r;
+          r.file = i;
+          r.line = uv[u].line;
+          r.tmpl = uv[u].tmpl;
+          r.name = uv[u].name;
+          r.arg = uv[u].arg;
+          r.narg = uv[u].narg;
+          r.key = call_key(ms[uv[u].tmpl].modname, r.arg, r.narg);
+          PUSH(req, nreq, creq, r);
+        }
       }
-      if (sp.narg != ms[ti].npar) {
-        snprintf(msg, sizeof msg, "'%s' takes %lu argument(s), not %lu", sp.tmpl,
-                 (unsigned long)ms[ti].npar, (unsigned long)sp.narg);
-        fail_at(&ms[i], d->line, msg);
+      scanned = before;
+      for (; q < nreq; q++) {
+        Mod *ms = *msp;
+        long mi = find_module(ms, *np, req[q].name);
+        if (mi < 0) {
+          Inst in;
+          char *text;
+          size_t len = 0;
+          Mod im;
+          in.tmpl = &ms[req[q].tmpl];
+          in.inst = req[q].name;
+          in.arg = req[q].arg;
+          text = instantiate(in.tmpl, &in, &len);
+          im = load_text_off(ms[req[q].tmpl].path, text, len, root, 1);
+          im.is_inst = 1;
+          im.ispec = req[q].key;
+          im.sigline = ms[req[q].tmpl].sigline;
+      if (is_functor(&ms[req[q].tmpl])) {
+        size_t j, k2;
+        const Mod *tm = &ms[req[q].tmpl];
+        im.callpath = xstrdup(ms[req[q].file].path);
+        im.callline = req[q].line;
+        for (k2 = 0; k2 < im.nimp; k2++)
+          for (j = 0; j < tm->nparsig; j++)
+            if (tm->parsig[j] && !strcmp(im.imp[k2], tm->par[j])) {
+              free(im.imp[k2]);
+              im.imp[k2] = xstrdup(req[q].arg[j]);
+            }
+        for (j = 0; j < tm->nparsig; j++)
+          if (tm->parsig[j]) {
+            PUSH(im.fargs, im.nfargs, im.cfargs, xstrdup(req[q].arg[j]));
+            PUSH(im.fsigs, im.nfsigs, im.cfsigs, xstrdup(tm->parsig[j]));
+            PUSH(im.imp, im.nimp, im.cimp, xstrdup(req[q].arg[j]));
+          }
       }
-      name = sp.name ? xstrdup(sp.name) : default_name(&ms[i], d, &sp);
-      key = spec_key(&sp);
-      mi = find_module(ms, *np, name);
-      if (mi < 0) {
-        Mod im;
-        in.tmpl = &ms[ti];
-        in.inst = name;
-        in.arg = sp.arg;
-        text = instantiate(&ms[ti], &in, &len);
-        im = load_text_off(ms[ti].path, text, len, root, 1);
-        im.is_inst = 1;
-        im.ispec = key;
-        im.tmpl = xstrdup(sp.tmpl);
-        im.rel = xstrdup(name);
-        im.noext = join(gendir, name);
-        PUSH(*msp, *np, *cp, im);
-      } else if (!((*msp)[mi].is_inst && !strcmp((*msp)[mi].ispec, key))) {
-        snprintf(msg, sizeof msg, "the name '%s' is already used by another module", name);
-        fail_at(&ms[i], d->line, msg);
+          {
+            size_t o;
+            for (o = 0; o < ms[req[q].tmpl].nsigs; o++)
+              PUSH(im.sigs, im.nsigs, im.csigs, xstrdup(ms[req[q].tmpl].sigs[o]));
+          }
+          im.tmpl = xstrdup(ms[req[q].tmpl].modname);
+          im.tmacro = gen_macro(&ms[req[q].tmpl]);
+          im.aline = ms[req[q].tmpl].aline;
+          {
+            size_t o;
+            for (o = 0; o < ms[req[q].tmpl].nops; o++) {
+              Op op;
+              op.name = xstrdup(ms[req[q].tmpl].ops[o].name);
+              op.arity = ms[req[q].tmpl].ops[o].arity;
+              op.line = ms[req[q].tmpl].ops[o].line;
+              PUSH(im.ops, im.nops, im.cops, op);
+            }
+          }
+          im.rel = xstrdup(req[q].name);
+          im.noext = join(gendir, req[q].name);
+          PUSH(*msp, *np, *cp, im);
+        } else if (!(ms[mi].is_inst && !strcmp(ms[mi].ispec, req[q].key))) {
+          char msg[512];
+          snprintf(msg, sizeof msg, "the name '%s' is already used by another module",
+                   req[q].name);
+          fail_at(&ms[req[q].file], req[q].line, msg);
+        }
       }
-    }
+    } while (*np > before);
+  }
 
-  /* importing a template means importing every instance of it */
+  for (q = 0; q < nreq; q++) {
+    const Mod *f = &(*msp)[req[q].file];
+    char msg[512];
+    size_t x;
+    int imported = 0;
+    for (x = 0; x < f->nimp; x++)
+      if (!strcmp(f->imp[x], (*msp)[req[q].tmpl].modname) || !strcmp(f->imp[x], req[q].name))
+        imported = 1;
+    if (f->is_inst && !strcmp(f->tmpl, (*msp)[req[q].tmpl].modname))
+      imported = 1; /* an instance calls its own template: that is its own macro */
+    if (!imported) {
+      snprintf(msg, sizeof msg, "calls %s but doesn't import it: add #define import (%s)",
+               req[q].key, (*msp)[req[q].tmpl].modname);
+      fail_at(f, req[q].line, msg);
+    }
+  }
+
+  /* importing a template means importing each of its instances */
   for (i = 0; i < *np; i++) {
     Mod *ms = *msp;
     char **ni = NULL;
@@ -2456,7 +2794,62 @@ static int in_list(char **v, size_t n, const char *s) {
 }
 
 /* quoted includes become paths relative to the hub header's location */
-static char *hub_include(const Mod *m, const Item *it, const char *prefix) {
+/* The path to file to, from directory from. Both are normalized, and both are
+ * absolute or both relative; NULL when they aren't. */
+static char *relpath(const char *from, const char *to) {
+  Buf b = {0};
+  const char *f = from, *t = to;
+  if ((from[0] == '/') != (to[0] == '/'))
+    return NULL;
+  for (;;) {
+    const char *fe = f, *te = t;
+    size_t fl, tl;
+    if (!*f || !*t)
+      break;
+    while (*fe && *fe != '/')
+      fe++;
+    while (*te && *te != '/')
+      te++;
+    fl = (size_t)(fe - f);
+    tl = (size_t)(te - t);
+    if (fl != tl || memcmp(f, t, fl))
+      break;
+    f = *fe ? fe + 1 : fe;
+    t = *te ? te + 1 : te;
+  }
+  while (*f) {
+    bputs(&b, "../");
+    while (*f && *f != '/')
+      f++;
+    if (*f)
+      f++;
+  }
+  bputs(&b, t);
+  return b.p ? b.p : xstrdup("");
+}
+
+/* an included project file, as a path from the header's directory hdir */
+static char *inc_rel(const Mod *m, const char *inc, const char *hdir) {
+  Buf x = {0};
+  char *d = dirof(m->path), *target, *from, *rel, *r;
+  if (*d) {
+    bputs(&x, d);
+    bputc(&x, '/');
+  }
+  bputs(&x, inc);
+  target = normpath(x.p);
+  from = normpath(hdir);
+  rel = relpath(from, target);
+  r = rel ? rel : xstrdup(target);
+  free(d);
+  free(target);
+  free(from);
+  free(x.p);
+  return r;
+}
+
+/* an included project header, named relative to the header's directory hdir */
+static char *hub_include(const Mod *m, const Item *it, const char *hdir) {
   Buf o = {0}, q = {0};
   char *hit = NULL;
   if (it->inc) {
@@ -2466,27 +2859,165 @@ static char *hub_include(const Mod *m, const Item *it, const char *prefix) {
     hit = strstr(it->text, q.p);
   }
   if (hit) {
-    Buf x = {0};
-    char *d = dirof(m->path), *np;
-    bputs(&x, prefix);
-    if (*d) {
-      bputs(&x, d);
-      bputc(&x, '/');
-    }
-    bputs(&x, it->inc);
-    np = normpath(x.p);
+    char *r = inc_rel(m, it->inc, hdir);
     bput(&o, it->text, (size_t)(hit - it->text));
     bputc(&o, '"');
-    bputs(&o, np);
+    bputs(&o, r);
     bputc(&o, '"');
     bputs(&o, hit + q.n);
-    free(d);
-    free(np);
-    free(x.p);
+    free(r);
   } else
     bputs(&o, it->text);
   free(q.p);
   return o.p;
+}
+
+/* One statement of an instance's source, tokens a..e (e is its ';' or closing
+ * '}'). A function (fn) or a function declaration gets static inline, so each file
+ * that sees the instance has its own copy. A variable must be static: the header
+ * gives each file its own copy, so an extern or shared variable can't work. */
+static void inst_stmt(const Mod *m, const Tok *t, size_t a, size_t e, int fn,
+                      unsigned char *mark) {
+  size_t j, firstp = (size_t)-1;
+  int d = 0, stat = 0, inl = 0, ext = 0, agg = 0, eq = 0;
+  if (a >= e || tis(&t[a], "typedef") || tis(&t[a], "_Static_assert") ||
+      tis(&t[a], "static_assert"))
+    return;
+  for (j = a; j < e; j++) {
+    const Tok *k = &t[j];
+    if (k->kind == T_PP)
+      continue;
+    if (tp(k, '(') || tp(k, '[') || tp(k, '{')) {
+      if (d == 0 && tp(k, '{'))
+        agg = 1;
+      if (d == 0 && tp(k, '(') && !eq && firstp == (size_t)-1)
+        firstp = j;
+      d++;
+    } else if (tp(k, ')') || tp(k, ']') || tp(k, '}'))
+      d--;
+    else if (d == 0 && tp(k, '='))
+      eq = 1;
+    else if (d == 0 && k->kind == T_ID) {
+      if (tis(k, "static"))
+        stat = 1;
+      else if (tis(k, "inline") || tis(k, "__inline") || tis(k, "__inline__"))
+        inl = 1;
+      else if (tis(k, "extern"))
+        ext = 1;
+    }
+  }
+  if (stat)
+    return;
+  if (fn) {
+    mark[a] = inl ? 2 : 1;
+    return;
+  }
+  if (firstp != (size_t)-1 && !(firstp + 1 < e && tp(&t[firstp + 1], '*'))) {
+    if (firstp == a + 1)
+      return; /* a macro call, not a declaration */
+    if (ext)
+      fail_at(m, t[a].line - 1,
+              "extern is not allowed in a template: its definitions go in the header");
+    mark[a] = inl ? 2 : 1;
+    return;
+  }
+  if (agg && !eq)
+    return; /* a struct, union or enum definition */
+  if (e - a == 2 && (tis(&t[a], "struct") || tis(&t[a], "union") || tis(&t[a], "enum")))
+    return;
+  fail_at(m, t[a].line - 1,
+          "a template's variables must be static: each file that sees the instance has "
+          "its own copy");
+}
+
+/* An instance's header text: its source, with the module and import lines and the hub
+ * include left out, the other includes rewritten for the header's directory, and
+ * each definition made static (see inst_stmt). The source's own lines are kept, so
+ * the #line marker still maps errors to the template. */
+static void inst_paste(Buf *o, const Mod *m, const char *hdir) {
+  size_t n = 0, i, st = (size_t)-1, prev = (size_t)-1, pos = 0;
+  Tok *t = lex(m->src, m->srclen, &n);
+  unsigned char *mark = calloc(n ? n : 1, 1);
+  int brc = 0, par = 0, brk = 0, fn = 0;
+  if (!mark)
+    die("out of memory", NULL);
+  for (i = 0; i < n; i++) {
+    if (t[i].kind == T_PP)
+      continue;
+    if (st == (size_t)-1) {
+      st = i;
+      fn = 0;
+    }
+    if (tp(&t[i], '('))
+      par++;
+    else if (tp(&t[i], ')'))
+      par--;
+    else if (tp(&t[i], '['))
+      brk++;
+    else if (tp(&t[i], ']'))
+      brk--;
+    else if (tp(&t[i], '{')) {
+      if (brc == 0 && par == 0 && prev != (size_t)-1 && tp(&t[prev], ')'))
+        fn = 1;
+      brc++;
+    } else if (tp(&t[i], '}')) {
+      if (brc > 0 && --brc == 0 && fn) {
+        inst_stmt(m, t, st, i, 1, mark);
+        st = (size_t)-1;
+      }
+    } else if (tp(&t[i], ';') && brc == 0 && par == 0 && brk == 0) {
+      inst_stmt(m, t, st, i, 0, mark);
+      st = (size_t)-1;
+    }
+    prev = i;
+  }
+  for (i = 0; i < n; i++) {
+    const Tok *k = &t[i];
+    size_t end = k->off + k->len;
+    if (k->kind == T_PP) {
+      const char *p = k->s + 1, *e = k->s + k->len, *q = NULL, *qe = NULL;
+      size_t wl = 0;
+      const char *w = pp_word(k, "define", &wl);
+      while (p < e && (*p == ' ' || *p == '\t'))
+        p++;
+      if (e - p >= 7 && !memcmp(p, "include", 7)) {
+        q = memchr(p + 7, '"', (size_t)(e - p - 7));
+        if (q)
+          qe = memchr(q + 1, '"', (size_t)(e - q - 1));
+      }
+      if (w && (wis(w, wl, g_mname) || wis(w, wl, g_iname) || wis(w, wl, "fileid"))) {
+        bput(o, m->src + pos, k->off - pos);
+        put_newlines(o, k->s, k->len);
+        pos = end;
+      } else if (q && qe) {
+        char *name = xstrndup(q + 1, (size_t)(qe - q - 1));
+        const char *base = strrchr(name, '/');
+        base = base ? base + 1 : name;
+        bput(o, m->src + pos, k->off - pos);
+        if (!strcmp(base, g_hub))
+          put_newlines(o, k->s, k->len);
+        else {
+          char *rel = inc_rel(m, name, hdir);
+          bputs(o, "#include \"");
+          bputs(o, rel);
+          bputc(o, '"');
+          bput(o, qe + 1, (size_t)(k->s + k->len - (qe + 1)));
+          free(rel);
+        }
+        free(name);
+        pos = end;
+      }
+      continue;
+    }
+    if (mark[i]) {
+      bput(o, m->src + pos, k->off - pos);
+      bputs(o, mark[i] == 2 ? "static " : "static inline ");
+      pos = k->off;
+    }
+  }
+  bput(o, m->src + pos, m->srclen - pos);
+  free(mark);
+  free(t);
 }
 
 static int is_tag_kw(const char *s, size_t n) {
@@ -2631,7 +3162,7 @@ static char *mod_macro(const char *name) {
  * one that defines it (it has #define fileid <name> before the include), and only
  * after the types it uses by value. */
 static void build_module(const Mod *ms, size_t lo, size_t hi,
-                         const char *prefix, Buf *pub) {
+                         const char *hdir, Buf *pub) {
   char **seen = NULL;
   size_t ns = 0, cs = 0, f, i, k, j, no = 0, nL = 0, cL = 0;
   const Item **L = NULL;
@@ -2640,12 +3171,13 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
   int *state;
   size_t *ord;
   char *mod = mod_macro(ms[lo].modname);
-  for (f = lo; f < hi; f++)
+  int inst = ms[lo].is_inst;
+  for (f = lo; !inst && f < hi; f++)
     for (i = 0; i < ms[f].nit; i++) {
       char *t;
       if (ms[f].it[i].kind != I_INC)
         continue;
-      t = hub_include(&ms[f], &ms[f].it[i], prefix);
+      t = hub_include(&ms[f], &ms[f].it[i], hdir);
       if (in_list(seen, ns, t))
         free(t);
       else {
@@ -2653,7 +3185,7 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
         PUSH(seen, ns, cs, t);
       }
     }
-  for (f = lo; f < hi; f++)
+  for (f = lo; !inst && f < hi; f++)
     for (i = 0; i < ms[f].nit; i++)
       if (ms[f].it[i].kind == I_MACRO && !ms[f].it[i].priv)
         bputs(pub, ms[f].it[i].text);
@@ -2670,7 +3202,7 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
     for (i = 0; i < ms[f].nit; i++) {
       const Item *it = &ms[f].it[i];
       char *s;
-      if (it->kind != I_BODY || it->priv || !it->tag)
+      if (it->kind != I_BODY || (it->priv && !inst) || !it->tag)
         continue;
       s = auto_typedef(it->tag);
       if (in_list(seen, ns, s))
@@ -2689,7 +3221,7 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
   for (f = lo; f < hi; f++)
     for (i = 0; i < ms[f].nit; i++) {
       const Item *it = &ms[f].it[i];
-      if (it->kind == I_BODY && !it->priv && it->is_type) {
+      if (!inst && it->kind == I_BODY && !it->priv && it->is_type) {
         PUSH(L, nL, cL, it);
         PUSH(LF, nLF, cLF, &ms[f]);
       }
@@ -2725,7 +3257,9 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
     bputs(pub, "#endif\n");
     free(cond.p);
   }
-  for (f = lo; f < hi; f++) {
+  if (inst)
+    inst_paste(pub, &ms[lo], hdir);
+  for (f = lo; !inst && f < hi; f++) {
     int title = 0;
     for (i = 0; i < ms[f].nit; i++) {
       const Item *it = &ms[f].it[i];
@@ -2769,7 +3303,7 @@ static void write_str(const char *path, const Buf *b) {
 }
 
 /* 1 if no instance before i, from index from on, comes from the same template */
-static int first_instance_of(const Mod *ms, size_t from, size_t i) {
+static int first_of_tmpl(const Mod *ms, size_t from, size_t i) {
   size_t j;
   for (j = from; j < i; j++)
     if (ms[j].is_inst && !strcmp(ms[j].tmpl, ms[i].tmpl))
@@ -2777,12 +3311,443 @@ static int first_instance_of(const Mod *ms, size_t from, size_t i) {
   return 1;
 }
 
+/* Does module x's public API use instance m: by its name, or by a call of its
+ * template that makes that name (vec(float) in a return type)? */
+static int api_names(const Mod *x, const Mod *m) {
+  size_t k, t;
+  for (k = 0; k < x->nit; k++) {
+    const Item *it = &x->it[k];
+    size_t cn = 0;
+    Tok *tk;
+    if (it->priv || !it->text)
+      continue;
+    tk = lex(it->text, strlen(it->text), &cn);
+    for (t = 0; t < cn; t++) {
+      if (tk[t].kind != T_ID)
+        continue;
+      if (tk[t].len == strlen(m->modname) && !memcmp(tk[t].s, m->modname, tk[t].len)) {
+        free(tk);
+        return 1;
+      }
+      if (m->is_inst && tk[t].len == strlen(m->tmpl) && !memcmp(tk[t].s, m->tmpl, tk[t].len) &&
+          t + 1 < cn && tp(&tk[t + 1], '(')) {
+        Buf call = {0};
+        size_t u = t + 2, depth = 0;
+        int first = 1;
+        bputs(&call, m->tmpl);
+        bputc(&call, '(');
+        for (; u < cn; u++) {
+          if (tp(&tk[u], '(') || tp(&tk[u], ')') ) {
+            if (tp(&tk[u], ')') && depth == 0)
+              break;
+          }
+          if (tp(&tk[u], '('))
+            depth++;
+          else if (tp(&tk[u], ')'))
+            depth--;
+          else if (tp(&tk[u], ',') && depth == 0) {
+            bputs(&call, ", ");
+            first = 1;
+          } else if (tk[u].kind == T_ID) {
+            if (!first)
+              bputs(&call, ", ");
+            bput(&call, tk[u].s, tk[u].len);
+            first = 0;
+          }
+        }
+        bputc(&call, ')');
+        if (call.p && !strcmp(call.p, m->ispec)) {
+          free(call.p);
+          free(tk);
+          return 1;
+        }
+        free(call.p);
+      }
+    }
+    free(tk);
+  }
+  return 0;
+}
+
+/* Does module i see instance m: it imports the template or the instance, or imports
+ * a module whose public API uses m? */
+static int sees_instance(const Mod *ms, size_t n, const Mod *i, const Mod *m) {
+  size_t x, k;
+  for (k = 0; k < i->nimp; k++) {
+    if (!strcmp(i->imp[k], m->tmpl) || !strcmp(i->imp[k], m->modname))
+      return 1;
+    for (x = 0; x < n; x++)
+      if (ms[x].modname && !strcmp(ms[x].modname, i->imp[k]) && api_names(&ms[x], m))
+        return 1;
+  }
+  return 0;
+}
+
+/* The forwarding macros: vec_push(&v, x) calls the instance whose pointer type v has,
+ * named as the template names the operation. dispatch=c11 selects with _Generic,
+ * dispatch=builtin with GCC/Clang's __builtin_choose_expr. A type no instance has
+ * names automod_no_instance, an int, so calling it is the error. The template's own
+ * file skips them, since it declares the operations under those names. */
+static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
+  size_t i, j, k;
+  if (g_dispatch == DISP_OFF)
+    return;
+  bputs(h, "extern int automod_no_instance;\n");
+  for (i = first; i < n; i++) {
+    if (!ms[i].is_inst || !first_of_tmpl(ms, first, i))
+      continue;
+    for (j = 0; j < ms[i].nops; j++) {
+      const Op *op = &ms[i].ops[j];
+      const char *suffix = op->name + strlen(ms[i].tmpl) + 1;
+      size_t ar = (size_t)op->arity, a, closers = 0;
+      Buf e = {0}, params = {0}, args = {0};
+      if (ar == 0)
+        continue;
+      if (g_dispatch == DISP_C11)
+        bputs(&e, "_Generic((v), ");
+      for (k = 0; k < n; k++) {
+        size_t x;
+        if (!ms[k].is_inst || strcmp(ms[k].tmpl, ms[i].tmpl))
+          continue;
+        for (x = 0; x < 2; x++) {
+          Buf ty = {0}, fn = {0};
+          bfmt(&ty, "%sstruct %s *", x ? "const " : "", ms[k].modname);
+          bfmt(&fn, "%s_%s", ms[k].modname, suffix);
+          if (g_dispatch == DISP_C11)
+            bfmt(&e, "%s: %s, ", ty.p, fn.p);
+          else {
+            bfmt(&e, "__builtin_choose_expr(__builtin_types_compatible_p(__typeof__(v), %s), %s, ",
+                 ty.p, fn.p);
+            closers++;
+          }
+          free(ty.p);
+          free(fn.p);
+        }
+      }
+      if (g_dispatch == DISP_C11)
+        bputs(&e, "default: automod_no_instance)");
+      else {
+        bputs(&e, "automod_no_instance");
+        for (a = 0; a < closers; a++)
+          bputc(&e, ')');
+      }
+      bputs(&params, "v");
+      bputs(&args, "v");
+      for (a = 2; a <= ar; a++) {
+        bfmt(&params, ", a%lu", (unsigned long)a);
+        bfmt(&args, ", a%lu", (unsigned long)a);
+      }
+      bfmt(h, "#if !CMOD_EQ(%s, %s)\n#line %d ", g_mname, ms[i].tmpl, op->line);
+      put_c_string(h, ms[i].path);
+      bfmt(h, "\n#define %s(%s) %s(%s)\n#endif\n", op->name, params.p, e.p, args.p);
+      free(e.p);
+      free(params.p);
+      free(args.p);
+    }
+  }
+}
+
+#if !defined(_WIN32)
+/* Removes what an older run wrote: the instance sources (an instance is in the
+ * header now, so none is written, and every marked file is stale), and with sigs the
+ * signatures of a module that is gone. Only sources that carry this header's marker
+ * are removed; the signatures are automod's own. */
+static void prune(const char *dir, const Mod *ms, size_t n, int sigs) {
+  DIR *d;
+  struct dirent *e;
+  Buf pat = {0}, md = {0};
+  size_t k;
+  bfmt(&pat, "automod: instance for %s,", g_hub);
+  d = opendir(dir);
+  while (d && (e = readdir(d)) != NULL) {
+    size_t L = strlen(e->d_name), len = 0, eol = 0;
+    char *p, *text, *line;
+    if (L < 3 || strcmp(e->d_name + L - 2, ".c"))
+      continue;
+    p = join(dir, e->d_name);
+    text = slurp(p, &len);
+    if (text) {
+      while (eol < len && text[eol] != '\n')
+        eol++;
+      line = xstrndup(text, eol);
+      if (strstr(line, pat.p))
+        remove(p);
+      free(line);
+      free(text);
+    }
+    free(p);
+  }
+  if (d)
+    closedir(d);
+  if (sigs) {
+    bfmt(&md, "%s/mods", dir);
+    d = opendir(md.p);
+    while (d && (e = readdir(d)) != NULL) {
+      size_t L = strlen(e->d_name);
+      int keep = 0;
+      if (L <= 8 || strcmp(e->d_name + L - 8, ".pub.sig"))
+        continue;
+      for (k = 0; k < n; k++)
+        if (ms[k].modname && strlen(ms[k].modname) == L - 8 &&
+            !memcmp(e->d_name, ms[k].modname, L - 8))
+          keep = 1;
+      if (!keep) {
+        char *p = join(md.p, e->d_name);
+        remove(p);
+        free(p);
+      }
+    }
+    if (d)
+      closedir(d);
+  }
+  free(pat.p);
+  free(md.p);
+}
+#else
+static void prune(const char *dir, const Mod *ms, size_t n, int sigs) {
+  (void)dir;
+  (void)ms;
+  (void)n;
+  (void)sigs;
+}
+#endif
+
+/* The condition under which module `name` is in a translation unit (the #if of its
+ * header block): its own file, an import of it, and for an instance an import of its
+ * template, or of the instance, or a module whose API uses it. An instance's code uses
+ * the modules it imports, so those are in the unit wherever the instance is. */
+static void gate_of(Buf *g, const Mod *ms, size_t n, size_t first, const char *name,
+                    int depth) {
+  size_t x, k;
+  bfmt(g, "CMOD_EQ(%s, %s) || CMOD_HAS(%s, %s)", g_mname, name, name, g_iname);
+  for (x = first; x < n; x++) {
+    if (!ms[x].is_inst || !ms[x].modname || strcmp(ms[x].modname, name))
+      continue;
+    bfmt(g, " || CMOD_HAS(%s, %s)", ms[x].tmpl, g_iname);
+    for (k = first; k < n; k++)
+      if (k != x && api_names(&ms[k], &ms[x]))
+        bfmt(g, " || CMOD_HAS(%s, %s)", ms[k].modname, g_iname);
+  }
+  if (depth >= 8)
+    return;
+  for (x = first; x < n; x++) {
+    size_t i;
+    if (!ms[x].is_inst || !ms[x].modname || !strcmp(ms[x].modname, name))
+      continue;
+    for (i = 0; i < ms[x].nimp; i++)
+      if (!strcmp(ms[x].imp[i], name)) {
+        Buf sub = {0};
+        gate_of(&sub, ms, n, first, ms[x].modname, depth + 1);
+        bfmt(g, " || (%s)", sub.p);
+        free(sub.p);
+        break;
+      }
+  }
+}
+
+/* The signature file named name, or NULL. */
+static const Mod *find_sig(const Mod *ms, size_t n, const char *name) {
+  size_t i;
+  for (i = 0; i < n; i++)
+    if (ms[i].signame && !strcmp(ms[i].signame, name))
+      return &ms[i];
+  return NULL;
+}
+
+/* The declaration's tokens, as a comparable key. A signature's prefix (from_) is
+ * mapped to the module's (to_), a typedef the module records (in m) is expanded to its
+ * type, and a parameter's name is left out: only types match. Preprocessor lines (#line)
+ * aren't part of the declaration. */
+static char *decl_key(const char *text, const char *from, const char *to, const Mod *m) {
+  size_t cnt = 0, i, depth = 0, flen = from ? strlen(from) : 0;
+  Tok *t = lex(text, strlen(text), &cnt);
+  Buf b = {0};
+  long prev = -1;
+  for (i = 0; i < cnt; i++) {
+    const Tok *k = &t[i];
+    if (k->kind == T_PP)
+      continue;
+    if (tp(k, '('))
+      depth++;
+    else if (tp(k, ')'))
+      depth--;
+    if (k->kind == T_ID && depth == 1 && i + 1 < cnt &&
+        (tp(&t[i + 1], ',') || tp(&t[i + 1], ')')) && prev >= 0) {
+      const Tok *pv = &t[prev];
+      if (tp(pv, '*') || (pv->kind == T_ID && !tis(pv, "const") && !tis(pv, "volatile") &&
+                          !tis(pv, "restrict") && !tis(pv, "struct") && !tis(pv, "union") &&
+                          !tis(pv, "enum"))) {
+        prev = (long)i;
+        continue;
+      }
+    }
+    if (prev >= 0 && ((wordy(&t[prev]) && wordy(k)) || tp(&t[prev], ',')))
+      bputc(&b, ' ');
+    if (k->kind == T_ID) {
+      Buf nm = {0};
+      size_t x;
+      int expanded = 0;
+      if (from && k->len > flen && !memcmp(k->s, from, flen)) {
+        bputs(&nm, to);
+        bput(&nm, k->s + flen, k->len - flen);
+      } else
+        bput(&nm, k->s, k->len);
+      for (x = 0; m && !expanded && x < m->nal; x++)
+        if (!m->al[x].complex && strlen(m->al[x].name) == nm.n &&
+            !memcmp(m->al[x].name, nm.p, nm.n)) {
+          char *ak = decl_key(m->al[x].text, NULL, NULL, NULL);
+          bputs(&b, ak);
+          free(ak);
+          expanded = 1;
+        }
+      if (!expanded)
+        bput(&b, nm.p, nm.n);
+      free(nm.p);
+    } else
+      bput(&b, k->s, k->len);
+    prev = (long)i;
+  }
+  free(t);
+  bputc(&b, 0);
+  return b.p;
+}
+
+/* Does the module define the type name (a typedef or a struct tag)? */
+static int has_type(const Mod *m, const char *name) {
+  size_t i;
+  for (i = 0; i < m->nit; i++) {
+    const Item *it = &m->it[i];
+    if ((it->def1 && !strcmp(it->def1, name)) || (it->def2 && !strcmp(it->def2, name)))
+      return 1;
+  }
+  return 0;
+}
+
+/* Module m meets signature sg: it defines, under its own name for the same suffix,
+ * each type and function sg declares. A missing one is reported at epath:eline (the
+ * assertion, or the call that applies a functor); a mismatch at the definition itself. */
+static void meet_sig(const Mod *m, const Mod *sg, const char *epath, int eline) {
+  size_t j, f;
+  for (j = 0; j < sg->nit; j++) {
+    const Item *it = &sg->it[j];
+    const char *sn = it->is_type ? (it->def2 ? it->def2 : it->def1) : it->name;
+    Buf req = {0};
+    char msg[1024];
+    bfmt(&req, "%s_%s", m->modname, sn + strlen(sg->signame) + 1);
+    if (it->is_type) {
+      if (!has_type(m, req.p)) {
+        snprintf(msg, sizeof msg, "%s does not define the type '%s' (required by %s)",
+                 m->modname, req.p, sg->signame);
+        fail_path(epath, eline, msg);
+      }
+    } else {
+      const Item *found = NULL;
+      char *want, *have;
+      for (f = 0; f < m->nit; f++)
+        if (!m->it[f].is_type && m->it[f].name && !strcmp(m->it[f].name, req.p))
+          found = &m->it[f];
+      if (!found) {
+        snprintf(msg, sizeof msg, "%s does not define '%s' (required by %s)", m->modname,
+                 req.p, sg->signame);
+        fail_path(epath, eline, msg);
+      }
+      if (!strchr(found->text, '(')) {
+        snprintf(msg, sizeof msg,
+                 "'%s' is static or inline: a signature needs a function with external linkage",
+                 req.p);
+        fail_at(m, found->oline, msg);
+      }
+      want = decl_key(it->text, sg->signame, m->modname, m);
+      have = decl_key(found->text, NULL, NULL, m);
+      if (strcmp(want, have)) {
+        Buf mb = {0};
+        bfmt(&mb, "'%s' does not match %s: the signature has '%s', found '%s'", req.p,
+             sg->signame, want, have);
+        fail_at(m, found->oline, mb.p);
+      }
+      free(want);
+      free(have);
+    }
+    free(req.p);
+  }
+}
+
+/* Every signature a module asserts must be met (see meet_sig), and each argument of a
+ * functor instance must meet its parameter's signature, reported at the call. A
+ * signature is found by name, not imported; importing one is an error. */
+static void check_sigs(Mod *ms, size_t n) {
+  size_t i, k, x;
+  for (i = 0; i < n; i++) {
+    size_t sl;
+    if (!ms[i].signame)
+      continue;
+    sl = strlen(ms[i].signame);
+    for (k = 0; k < ms[i].nit; k++) {
+      const Item *it = &ms[i].it[k];
+      const char *nm = it->is_type ? (it->def2 ? it->def2 : it->def1) : it->name;
+      if (!nm || it->kind != I_BODY)
+        continue;
+      if (strlen(nm) <= sl + 1 || strncmp(nm, ms[i].signame, sl) || nm[sl] != '_') {
+        char msg[512];
+        snprintf(msg, sizeof msg,
+                 "'%s' must start with '%s_': a signature's names start with its name", nm,
+                 ms[i].signame);
+        fail_at(&ms[i], it->oline, msg);
+      }
+    }
+  }
+  for (i = 0; i < n; i++) {
+    if (ms[i].npar || !ms[i].modname)
+      continue;
+    for (k = 0; k < ms[i].nimp; k++)
+      if (find_module(ms, n, ms[i].imp[k]) < 0 && find_sig(ms, n, ms[i].imp[k])) {
+        char msg[512];
+        snprintf(msg, sizeof msg,
+                 "'%s' is a signature, not a module: assert it with #define module %s: %s",
+                 ms[i].imp[k], ms[i].modname, ms[i].imp[k]);
+        fail_at(&ms[i], ms[i].sigline ? ms[i].sigline : 1, msg);
+      }
+    for (x = 0; x < ms[i].nsigs; x++) {
+      const Mod *sg = find_sig(ms, n, ms[i].sigs[x]);
+      if (!sg) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "no signature '%s'", ms[i].sigs[x]);
+        fail_at(&ms[i], ms[i].sigline, msg);
+      }
+      meet_sig(&ms[i], sg, ms[i].path, ms[i].sigline);
+    }
+    for (x = 0; x < ms[i].nfargs; x++) {
+      long ai = find_module(ms, n, ms[i].fargs[x]);
+      const Mod *sg = find_sig(ms, n, ms[i].fsigs[x]);
+      if (ai < 0) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "no module '%s' to apply %s to", ms[i].fargs[x],
+                 ms[i].tmpl);
+        fail_path(ms[i].callpath, ms[i].callline, msg);
+      }
+      meet_sig(&ms[ai], sg, ms[i].callpath, ms[i].callline);
+    }
+  }
+  for (i = 0; i < g_nfs; i++) {
+    const Mod *f = g_fshadow[i];
+    for (x = 0; x < f->nsigs; x++) {
+      const Mod *sg = find_sig(ms, n, f->sigs[x]);
+      if (!sg) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "no signature '%s'", f->sigs[x]);
+        fail_at(f, f->sigline, msg);
+      }
+      meet_sig(f, sg, f->path, f->sigline);
+    }
+  }
+}
+
 static void run_hub(Mod *ms, size_t n, const char *out) {
-  Buf h = {0}, d = {0}, pb = {0};
-  char *dir = dirof(out), *prefix;
+  Buf h = {0}, d = {0};
+  char *dir = dirof(out);
   size_t first, lo, hi, i, k;
-  int comps = 0;
   qsort(ms, n, sizeof *ms, cmp_mod);
+  check_sigs(ms, n);
   for (i = 0; i < n; i++)
     for (k = i + 1; k < n; k++)
       if (ms[i].fid && ms[k].fid && !strcmp(ms[i].fid, ms[k].fid)) {
@@ -2791,30 +3756,14 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
         exit(1);
       }
   for (first = 0; first < n && !ms[first].modname; first++)
-    fprintf(stderr, "automod: warning: %s defines no '%s'; skipped\n",
-            ms[first].path, g_mname);
-  if (*dir) {
-    const char *c;
-    comps = 1;
-    for (c = dir; *c; c++)
-      if (*c == '/')
-        comps++;
-  }
-  for (k = 0; k < (size_t)comps; k++)
-    bputs(&pb, "../");
-  prefix = pb.p ? pb.p : xstrdup("");
+    if (!ms[first].signame)
+      fprintf(stderr, "automod: warning: %s defines no '%s'; skipped\n", ms[first].path,
+              g_mname);
   if (!*dir) {
     free(dir);
     dir = xstrdup(".");
   }
-  if (!g_lsp)
-    for (i = 0; i < n; i++)
-      if (ms[i].is_inst) {
-        Buf ip = {0};
-        bfmt(&ip, "%s/%s.c", dir, ms[i].modname);
-        write_if_changed(ip.p, ms[i].src, ms[i].srclen);
-        free(ip.p);
-      }
+  prune(dir, ms, n, !g_lsp);
 
   /* The system-preprocessor scan (--cpp=cc) defines AUTOMOD_SCAN, so the hub
    * expands to nothing and its #line directives don't reach the scan. */
@@ -2857,15 +3806,17 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
     if (ms[i].fid)
       bfmt(&h, "#define CMOD_EQ__%s_%s 1\n", ms[i].fid, ms[i].fid);
   for (i = first; i < n; i++)
-    if (ms[i].is_inst)
+    if (ms[i].is_inst && first_of_tmpl(ms, first, i))
       bfmt(&h, "#define CMOD_EQ__%s_%s 1\n", ms[i].tmpl, ms[i].tmpl);
   bputs(&h, "#endif\n");
-  /* A template's own file says "#define module vec(T)", and the gates below
-   * compare module, so vec(T) must expand to something: vec(...) becomes vec
-   * for the length of this header. */
   for (i = first; i < n; i++)
-    if (ms[i].is_inst && first_instance_of(ms, first, i))
-      bfmt(&h, "#define %s(...) %s\n", ms[i].tmpl, ms[i].tmpl);
+    if (ms[i].is_inst && ms[i].tmacro && first_of_tmpl(ms, first, i)) {
+      bputs(&h, "#line ");
+      bfmt(&h, "%d ", ms[i].aline);
+      put_c_string(&h, ms[i].path);
+      bputc(&h, '\n');
+      bfmt(&h, "%s\n", ms[i].tmacro);
+    }
 
   {
     size_t ng = 0, no = 0, g;
@@ -2889,17 +3840,12 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
       lo = gl[ord[g]];
       hi = gh[ord[g]];
       M = ms[lo].modname;
-      build_module(ms, lo, hi, prefix, &pub);
+      build_module(ms, lo, hi, dir, &pub);
       bfmt(&h, "/* ===== module %s ===== */\n", M);
       {
-        /* an instance is also imported by its template's name */
         Buf gate = {0};
-        bfmt(&gate, "CMOD_HAS(%s, %s)",
-             ms[lo].is_inst ? ms[lo].tmpl : M, g_iname);
-        if (ms[lo].is_inst)
-          bfmt(&gate, " || CMOD_HAS(%s, %s)", M, g_iname);
-        bfmt(&h, "#if CMOD_EQ(%s, %s) || %s\n#ifndef CMOD_PUB_%s\n#define CMOD_PUB_%s\n",
-             g_mname, M, gate.p, M, M);
+        gate_of(&gate, ms, n, first, M, 0);
+        bfmt(&h, "#if %s\n#ifndef CMOD_PUB_%s\n#define CMOD_PUB_%s\n", gate.p, M, M);
         free(gate.p);
       }
       bputs(&h, pub.p);
@@ -2915,9 +3861,7 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
     free(ord);
     free(state);
   }
-  for (i = first; i < n; i++)
-    if (ms[i].is_inst && first_instance_of(ms, first, i))
-      bfmt(&h, "#undef %s\n", ms[i].tmpl);
+  emit_dispatch(&h, ms, n, first);
   bfmt(&h,
        "#undef %s\n#undef %s\n#undef instance\n#ifdef CMOD_AUTO_IMPORT\n#undef "
        "CMOD_AUTO_IMPORT\n#endif\n"
@@ -2930,6 +3874,8 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
 
   bputs(&d, "# generated by automod hub - do not edit\n");
   for (i = first; i < n; i++) {
+    if (ms[i].is_inst)
+      continue; /* no object of its own: the header holds its code */
     bfmt(&d, "%s.o: %s/mods/%s.pub.sig", ms[i].noext, dir, ms[i].modname);
     for (k = 0; k < ms[i].nimp; k++) {
       size_t j;
@@ -2945,6 +3891,13 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
         continue;
       }
       bfmt(&d, " %s/mods/%s.pub.sig", dir, ms[i].imp[k]);
+    }
+    {
+      size_t j2;
+      for (j2 = first; j2 < n; j2++)
+        if (ms[j2].is_inst && j2 != i && !in_list(ms[i].imp, ms[i].nimp, ms[j2].modname) &&
+            sees_instance(ms, n, &ms[i], &ms[j2]))
+          bfmt(&d, " %s/mods/%s.pub.sig", dir, ms[j2].modname);
     }
     bfmt(&d, " | %s\n", out);
   }
@@ -3464,8 +4417,14 @@ static void write_symbols(const Mod *ms, size_t n, const char *out) {
         bfmt(&b, "%s\t%s\t%d\n", it->def1, it->ofile, it->oline);
       if (it->def2 && (!it->def1 || strcmp(it->def1, it->def2)))
         bfmt(&b, "%s\t%s\t%d\n", it->def2, it->ofile, it->oline);
-      if (it->name)
+      if (it->name && !it->macro)
         bfmt(&b, "%s\t%s\t%d\n", it->name, it->ofile, it->oline);
+    }
+  for (i = 0; i < n; i++)
+    if (ms[i].is_inst && first_of_tmpl(ms, 0, i)) {
+      bfmt(&b, "%s\t%s\t%d\n", ms[i].tmpl, ms[i].path, ms[i].aline);
+      for (k = 0; k < ms[i].nops; k++)
+        bfmt(&b, "%s\t%s\t%d\n", ms[i].ops[k].name, ms[i].path, ms[i].ops[k].line);
     }
   snprintf(path, strlen(out) + 9, "%s.symbols", out);
   f = fopen(path, "wb");
@@ -3485,8 +4444,8 @@ static int lsp_build(Lsp *L) {
     size_t len = 0;
     char *text = lsp_text(L, L->files[i], &len);
     Mod m;
-    if (!text)
-      die("cannot read", L->files[i]);
+    if (!text) /* gone since the scan, e.g. a generated source that was pruned */
+      continue;
     if (is_generated(text, len)) {
       free(text);
       continue;
@@ -3781,6 +4740,15 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
           else
             fprintf(stderr, "automod: automod.conf: bad typedefs value: %s\n", val);
         }
+      } else if (!strcmp(key, "dispatch")) {
+        if (!strcmp(val, "off"))
+          g_dispatch = DISP_OFF;
+        else if (!strcmp(val, "c11"))
+          g_dispatch = DISP_C11;
+        else if (!strcmp(val, "builtin"))
+          g_dispatch = DISP_BUILTIN;
+        else
+          fprintf(stderr, "automod: automod.conf: bad dispatch value: %s\n", val);
       } else {
         fprintf(stderr, "automod: automod.conf: unknown key: %s\n", key);
       }

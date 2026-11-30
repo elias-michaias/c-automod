@@ -1,0 +1,21 @@
+#define module vec(T: type)
+#include "mod.h" // IWYU pragma: keep
+#include "trait.h" // IWYU pragma: keep
+#define import (Into)
+
+// -- private
+#define T int
+struct vec { T items[16]; int len; };
+
+// -- private begin
+#define TraitSignature(Self) IntoSignature(Self, T)
+#define ImplSignature(Self) IntoSignature(Self, T)
+#define TraitImplSignature(Self) IntoSignature(Self, T)
+#define For vec(T)
+#define Impl Into(T)
+T def(into) { return (T)self->len; }
+#include "trait.h"
+#undef TraitSignature
+#undef ImplSignature
+#undef TraitImplSignature
+// -- private end
