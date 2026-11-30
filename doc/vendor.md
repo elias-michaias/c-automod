@@ -30,6 +30,28 @@ int app_run(void) {
 
 A module the package calls `vec` is `my_vec` in your project, and its functions are `my_vec_push` and so on. Your own module can't use the prefix: `module my_vec` is refused.
 
+## Importing a whole package
+
+`package(NAME)` in an import list stands for every module of the package `NAME`, the prefix you configured:
+
+```c
+/* app.c */
+#define module app
+#define import (package(my_vec))
+#include "mod.h"
+```
+
+It works in an export list too, where it passes the whole package on to the importers of the exporting module. As with any export, the module must import what it exports, so the two lines go together:
+
+```c
+#define import (package(my_vec))
+#define export (package(my_vec))
+```
+
+`package(NAME)` doesn't count toward the 32-module limit on a file's import list. An unknown package name, or a package with no modules, is an error at the import line. A package's own files can't name a package, since their imports are the package's, so the hub refuses a package that does. In a project with vendored packages, `package` is a macro while the header is read, so a module there can't call a function named `package`.
+
+In the header, the package is one marker, and each module of the package has one test on that marker, so the header doesn't grow with the package's size. The build side works the same way: a file that imports the whole package depends on the package's stamp, which changes when any member's signature does (see [build.md](build.md#stamps)).
+
 ## What the copies are
 
 Each copy is the package's file with its names changed, and nothing else. A diff against the package shows only identifiers. The copy keeps the package's line numbers, so an error in the copy points at the same line of the package. Each copy ends with a line that says it's a copy and shouldn't be edited. `.cmod/vendor/PREFIX/rename.map` lists every name that changed, and the macro calls that were expanded. `.cmod/vendor/PREFIX/from` names the package's folder, so the editor's go-to-definition goes to the package's file, on the line that defines the name.
@@ -58,10 +80,9 @@ The hub also refuses a file of your own that's in the copy folder and isn't a co
 
 ## What's not covered yet
 
-- **Importing a whole package.** `#define import (my_vec)` imports one module. Importing everything a package exports needs a rule for which modules a package has, and it isn't built yet.
-- **Prefix collisions with your own names.** The hub checks your module names against each prefix, but not your functions or types. A function named `my_vec_x` in your code would clash with a package function `vec_x`, and the compiler reports it.
+- **Clashes with your own names.** A function of yours named `my_vec_x` clashes with the package's `vec_x`, as two same-named functions would in any C project. The compiler reports it. The fix is on your side: rename your code with `automod rename`, using a prefix of your own, which gives it a different set of names.
 - **Packages that use `main`.** A module named `main` is refused, since `main` is a program's entry point. A library has no `main`.
 - **Names the renamer can't see.** A name the package gets from a header that isn't in the folder, or from a macro defined outside it, is left as it is.
-- **Speed on large packages.** The renamer is linear in the package's size, but it hasn't been timed on a large library.
+- **Real libraries.** The renamer and the hub are timed on generated packages of up to 1000 files, and it hasn't been run on a real library.
 
 The renamer itself, `automod rename`, is documented in [config.md](config.md#commands). The tests are `tests/rename.py`, which checks the renamer against clang's AST, and `tests/vendor.sh`, which checks the hub and the copies. The times are in [performance.md](performance.md#vendored-packages).

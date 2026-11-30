@@ -27,7 +27,7 @@ Each edit regenerates the whole header, so the edit time follows the header's si
 
 Compile time per instance is 0.7 ms inline and 3.8 ms as a separate file, for templates. Functors take about 11 ms per application inline. Source mode compiles each instance in its own process, so most of its extra compile time is process startup.
 
-The hub's time grows faster than linearly in the number of functor applications. A file that imports a template imports every instance of it, so the import count is files times instances. In an earlier run, 200 applications took 57 ms, 400 took 180 ms, and 800 took 650 ms, and the imports made `deps.mk` 12.8 MB at 800. Changing that means a dependency per template instead of per instance, which changes what the build rebuilds, so it's a design decision and not a speedup.
+The hub's time grows faster than linearly in the number of functor applications, since a file that imports a template sees every instance of it, so the work is files times instances. Stamps keep `deps.mk` small (see [build.md](build.md#stamps)). On the functor project, the hub takes 60, 199, and 750 ms at 200, 400, and 800 applications, where it took 78, 258, and 977 ms before stamps, and peak memory is 13, 27, and 65 MiB, where it was 25, 75, and 255 MiB. The rest of the growth is the work of finding what each file sees.
 
 ## Vendored packages
 
@@ -35,12 +35,12 @@ The hub's time grows faster than linearly in the number of functor applications.
 
 | files | lines | `automod rename` | hub on the copies | hub with `vendor.PREFIX=DIR` | vendor cost |
 |---|---|---|---|---|---|
-| 50 | 791 | 6 ms | 7 ms | 12 ms | 5 ms |
-| 200 | 3,191 | 24 ms | 59 ms | 79 ms | 20 ms |
-| 500 | 7,991 | 63 ms | 308 ms | 366 ms | 58 ms |
-| 1000 | 15,991 | 132 ms | 1,174 ms | 1,309 ms | 135 ms |
+| 50 | 791 | 6 ms | 7 ms | 12 ms | 4 ms |
+| 200 | 3,191 | 24 ms | 48 ms | 71 ms | 23 ms |
+| 500 | 7,991 | 63 ms | 247 ms | 300 ms | 53 ms |
+| 1000 | 15,991 | 131 ms | 949 ms | 1,077 ms | 129 ms |
 
-The renamer is linear: about 0.13 ms per file. The vendor cost is the renamer plus writing the copies. The hub on the copies is the same work as a project that doesn't vendor, and it's where the time is at large sizes. Each file imports the template, so it sees all of its instances, and the build file gets one dependency per instance per file. At 1000 files, `deps.mk` is the largest output and most of the hub's time. Collapsing those dependencies into one file per template would fix it, but it changes what the build files name, so it's a separate decision.
+The renamer is linear: about 0.13 ms per file. The vendor cost is the renamer plus writing the copies. The hub on the copies is the same work as a project that doesn't vendor, and it's where the time is at large sizes. Each file imports the template, so it sees all of its instances. Its build file names the template's stamp, not each instance, so for the same 1000 modules as a plain project `deps.mk` is 85 KB, where it was 24 MB before stamps. Most of the hub's remaining time is in working out what each file sees, since each one sees all 1000 instances.
 
 Run `python3 bench/rename.py --files 50,200,500,1000` to reproduce. `bench/results/vendor.json` has the raw numbers.
 

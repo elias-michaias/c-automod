@@ -121,4 +121,15 @@ for bad in 'build=make,autotools' 'build=' 'dispatch=maybe' 'typedefs=nope' 'bui
   fi
 done
 echo "build: bad values are errors"
+
+# a file names at most 32 modules: a longer list is refused, not a header that won't compile
+mkdir cap && cd cap
+for i in $(seq 1 33); do printf '#define module m%s\n#include "mod.h"\nint m%s_f(void) { return 1; }\n' $i $i > m$i.c; done
+names=$(seq -s ', m' 1 33 | sed 's/^/m/')
+printf '#define module many\n#define import (%s)\n#include "mod.h"\n' "$names" > many.c
+printf 'out=mod.h\n' > automod.conf
+if "$exe" hub m*.c many.c 2>err.txt; then echo "build: 33 imports should be refused"; exit 1; fi
+grep -q 'at most 32 modules' err.txt
+cd .. && rm -rf cap
+echo "build: an import list over 32 is refused"
 echo "build: ok"

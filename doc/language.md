@@ -20,6 +20,8 @@ There are no prototypes to write. `mod.h` is generated from all of a module's fi
 
 An import brings in the declarations of the imported module: its functions, types, and macros. Only the modules a file imports are visible to it. If `app` imports `vec`, `app` sees `vec`'s declarations, and nothing that `vec` imports.
 
+A file can import at most 32 modules by name. A template imported by name counts as one module, however many instances it has, so a file that needs many modules should import the template that holds them. `package(NAME)` in the list stands for a whole vendored package and doesn't count toward the limit; see [vendor.md](vendor.md#importing-a-whole-package).
+
 Put `// -- private` above a declaration to keep it to its own module:
 
 ```c

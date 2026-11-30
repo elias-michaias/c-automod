@@ -6,6 +6,7 @@ example/*/mod.h
 example/*/mod.h.symbols
 example/*/deps.mk
 example/*/mods/
+example/*/stamps/
 __pycache__/
 example/param/vec_*.c
 
@@ -14,6 +15,7 @@ example/param/vec_*.c
 tests/*/mod.h
 tests/*/mod.h.symbols
 tests/*/mods/
+tests/*/stamps/
 tests/*/deps.mk
 
 tests/*/bad/mod.h

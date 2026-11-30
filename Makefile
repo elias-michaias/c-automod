@@ -143,6 +143,10 @@ test-vendor: automod
 	sh tests/vendor.sh $(CURDIR)/automod
 	python3 tests/vendor_lsp_check.py
 
+# package(NAME) in import and export lists: the stamps, what an edit rebuilds, and the refusals
+test-package: automod
+	sh tests/package.sh $(CURDIR)/automod
+
 # The README quick start, built and run as written.
 test-quickstart: automod
 	sh tests/quickstart.sh $(CURDIR)/automod
@@ -168,9 +172,9 @@ test-conf: automod
 	cd /tmp/automod-conf && ! $(CURDIR)/automod hub counter.c 2>/dev/null
 	cd /tmp/automod-conf && $(CURDIR)/automod hub --typedefs=c11 counter.c && test -f gen/mod.h
 
-check: test test-c11 test-cpp test-negative test-lsp test-conf test-param test-param-negative test-lsp-param test-lsp-features test-lsp-diagnostics test-clang test-dispatch test-prune test-fragments test-unity test-build test-sig test-functor test-export test-quickstart test-rename test-vendor test-bench test-source
+check: test test-c11 test-cpp test-negative test-lsp test-conf test-param test-param-negative test-lsp-param test-lsp-features test-lsp-diagnostics test-clang test-dispatch test-prune test-fragments test-unity test-build test-sig test-functor test-export test-quickstart test-rename test-vendor test-package test-bench test-source
 
 clean:
-	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv /tmp/automod-lsp /tmp/automod-conf /tmp/automod-pneg example/param/mod.h example/param/mod.h.symbols example/param/deps.mk example/param/mods example/param/vec_int.c example/param/vec_cstr.c example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/mod.h example/c11/mod.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk example/export/mod.h example/export/mod.h.symbols example/export/deps.mk example/export/mods
+	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv /tmp/automod-lsp /tmp/automod-conf /tmp/automod-pneg example/param/mod.h example/param/mod.h.symbols example/param/deps.mk example/param/mods example/param/vec_int.c example/param/vec_cstr.c example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/mod.h example/c11/mod.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk example/export/mod.h example/export/mod.h.symbols example/export/deps.mk example/export/mods example/*/stamps tests/*/stamps
 
-.PHONY: all test test-c11 test-cpp test-lsp test-lsp-param test-negative test-conf test-param test-param-negative test-dispatch test-prune test-trait test-trait-generic test-trait-multi test-sig test-functor test-export test-quickstart test-rename test-vendor test-bench test-source check clean
+.PHONY: all test test-c11 test-cpp test-lsp test-lsp-param test-negative test-conf test-param test-param-negative test-dispatch test-prune test-trait test-trait-generic test-trait-multi test-sig test-functor test-export test-quickstart test-rename test-vendor test-package test-bench test-source check clean

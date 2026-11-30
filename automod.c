@@ -19,7 +19,7 @@
  *
  * The module language
  *   #define module NAME             this file's module
- *   #define import (A, B)          modules this file uses
+ *   #define import (A, B)          modules this file uses; package(P) is a vendored package
  *   #define export (A)             imports this module passes on to its importers
  *   #define fileid ID              lets files of one module use each other's types by value
  *   // -- private                 keeps the next declaration out of mod.h
@@ -521,6 +521,9 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
 
 /* ---------- module model ---------- */
 
+/* the most modules one #define import can name: the header's membership test has this many slots */
+#define CMOD_IMPORT_MAX 32
+
 enum { I_INC = 1, I_BODY, I_MACRO };
 typedef struct {
   int kind, priv, is_type, is_td, is_agg;
@@ -565,6 +568,10 @@ typedef struct {
   char **exp; /* from "#define export (a, b)": the imports this module passes on */
   size_t nexp, cexp;
   int expline;
+  char *pkg;   /* the vendored package this module is a copy of (its prefix), or NULL */
+  char **pkimp, **pkexp; /* package(NAME) in an import or export list */
+  size_t npkimp, cpkimp, npkexp, cpkexp;
+  int pkline;
   Alias *al;
   size_t nal, cal; /* scalar typedefs expanded in --typedefs=expand */
   char *fid; /* from "#define fileid <name>" */
@@ -590,6 +597,14 @@ typedef struct {
   size_t nsigs, csigs;
   int sigline;
 } Mod;
+static void pkg_expand(Mod *m, const Mod *ms, size_t n);
+
+/* vendor.PREFIX=DIR: a package whose copies, renamed with PREFIX, the project uses. */
+typedef struct {
+  char *dir, *prefix, *root; /* root: the folder of the automod.conf that names dir */
+} Vendor;
+static Vendor *g_vendor;
+static size_t g_nvendor, g_cvendor;
 
 static const char *g_mname = "module", *g_iname = "import", *g_hub = "mod.h";
 
@@ -1056,6 +1071,37 @@ static const char *dir_skip(const char *r, const char *e, int comma) {
   }
 }
 
+/* A word of an import or export list that is package, followed by '(': the start of
+ * package(NAME). r is just past the word, which starts at s2. */
+static int pkg_word(const char *s2, const char *r, const char *e) {
+  const char *q = dir_skip(r, e, 0);
+  return r - s2 == 7 && !memcmp(s2, "package", 7) && q < e && *q == '(';
+}
+
+/* package(NAME) in an import or export list: *rp is just past the word package, and moves
+ * past the ')'. Returns NAME. */
+static char *pkg_arg(const Mod *m, int line, const char **rp, const char *e) {
+  const char *r = dir_skip(*rp, e, 0), *s2;
+  char *nm;
+  if (r >= e || *r != '(')
+    fail_at(m, line, "package takes a package name: package(my_lib)");
+  r = dir_skip(r + 1, e, 0);
+  s2 = r;
+  while (r < e && idchar((unsigned char)*r))
+    r++;
+  if (r == s2)
+    fail_at(m, line, "package takes a package name: package(my_lib)");
+  nm = xstrndup(s2, (size_t)(r - s2));
+  r = dir_skip(r, e, 0);
+  if (r >= e || *r != ')') {
+    free(nm);
+    fail_at(m, line, "package takes a package name: package(my_lib)");
+  }
+  *rp = r + 1;
+  return nm;
+}
+
+
 /* "#define module vec, (T, U)": the parameter names, from r just past the '(' */
 /* After "#define module name": the parameters, "(t: type, O: Ordered)", then the
  * signatures the module asserts, ": Sig, Sig". A parameter's kind is type for a type,
@@ -1220,7 +1266,10 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         s2 = r;
         while (r < e && idchar((unsigned char)*r))
           r++;
-        if (r > s2) {
+        if (pkg_word(s2, r, e)) {
+          m->pkline = k->line;
+          PUSH(m->pkimp, m->npkimp, m->cpkimp, pkg_arg(m, k->line, &r, e));
+        } else if (r > s2) {
           char *nm = xstrndup(s2, (size_t)(r - s2));
           PUSH(m->imp, m->nimp, m->cimp, nm);
         } else if (r < e && *r != ')') {
@@ -1231,6 +1280,9 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
           r++;
         }
       }
+      if (m->nimp > CMOD_IMPORT_MAX)
+        fail_at(m, k->line, "a file can import at most 32 modules by name: import the template "
+                            "that has them, or split the file");
     } else if (nl == 6 && !memcmp(q, "export", 6)) {
       if (!m->expline)
         m->expline = k->line;
@@ -1245,7 +1297,10 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         s2 = r;
         while (r < e && idchar((unsigned char)*r))
           r++;
-        if (r > s2) {
+        if (r > s2 && pkg_word(s2, r, e)) {
+          m->pkline = k->line;
+          PUSH(m->pkexp, m->npkexp, m->cpkexp, pkg_arg(m, k->line, &r, e));
+        } else if (r > s2) {
           PUSH(m->exp, m->nexp, m->cexp, xstrndup(s2, (size_t)(r - s2)));
         } else if (r < e && *r != ')') {
           no_dots(m, k->line, r, e);
@@ -2602,6 +2657,10 @@ static void reject_templates(const Mod *ms, size_t n) {
       fprintf(stderr, "automod: %s: parametric modules need 'automod hub' or 'automod lsp'\n",
               ms[i].path);
       automod_bail();
+    } else if (ms[i].npkimp || ms[i].npkexp) {
+      fprintf(stderr, "automod: %s: package(NAME) needs 'automod hub' or 'automod lsp'\n",
+              ms[i].path);
+      automod_bail();
     }
 }
 
@@ -2945,6 +3004,9 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           }
           im.rel = xstrdup(req[q].name);
           im.noext = join(gendir, req[q].name);
+          if (ms[req[q].tmpl].pkg)
+            im.pkg = xstrdup(ms[req[q].tmpl].pkg);
+          pkg_expand(&im, *msp, *np);
           PUSH(*msp, *np, *cp, im);
         } else if (!(ms[mi].is_inst && !strcmp(ms[mi].ispec, req[q].key))) {
           char msg[512];
@@ -3100,7 +3162,7 @@ static void emit_deps(const Mod *ms, size_t n, const char *out, Buf *o) {
 /* ---------- hub mode: one mod.h, selected by "#define module X" ----------
  */
 
-#define CMOD_MAXIMP 32
+#define CMOD_MAXIMP CMOD_IMPORT_MAX
 
 static void bfmt(Buf *b, const char *fmt, ...) {
   va_list ap, ap2;
@@ -3131,10 +3193,6 @@ static int in_list(char **v, size_t n, const char *s) {
     if (!strcmp(v[i], s))
       return 1;
   return 0;
-}
-
-static int str_ptr_cmp(const void *a, const void *b) {
-  return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
 /* quoted includes become paths relative to the hub header's location */
@@ -4367,6 +4425,11 @@ static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t fi
                     const char *name, int depth) {
   size_t x, k;
   bfmt(g, "CMOD_EQ(CMOD_THIS, %s) || CMOD_HAS(%s, %s)", name, name, g_iname);
+  for (x = first; x < n; x++)
+    if (ms[x].pkg && ms[x].modname && !strcmp(ms[x].modname, name)) {
+      bfmt(g, " || CMOD_HAS(CMOD_PKG_%s, %s)", ms[x].pkg, g_iname);
+      break;
+    }
   for (x = first; x < n; x++) {
     if (!ms[x].is_inst || !ms[x].modname || strcmp(ms[x].modname, name))
       continue;
@@ -4739,62 +4802,260 @@ static char *dep_file(const char *dir, const char *name) {
   return b.p;
 }
 
-/* The dependencies of module i: the signature or fragment of each module it imports, and
- * of each instance it sees, pushed onto d. warn reports an import no module has. */
-static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const Uses *uses,
-                        const size_t *byt, size_t nbyt, size_t i, int warn) {
+/* FNV-1a, 64 bits: the hash a stamp is made of. */
+#define CMOD_FNV_BASIS 14695981039346656037ULL
+static uint64_t fnv_add(uint64_t h, const void *p, size_t n) {
+  const unsigned char *s = p;
   size_t k;
-  for (k = 0; k < ms[i].nimp; k++) {
-    size_t j;
-    int known = 0;
-    if (!strcmp(ms[i].imp[k], ms[i].modname))
+  for (k = 0; k < n; k++) {
+    h ^= s[k];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+/* The groups a stamp can stand for: the instances of each template, and the modules of
+ * each vendored package. A module that depends on every member of a group depends on the
+ * group's stamp instead of on each member. */
+typedef struct {
+  long *tg, *pg;           /* per ms index: its template's group, its package's group, or -1 */
+  const char **tnm, **pnm; /* each group's template, or package */
+  size_t *tsz, *psz;       /* each group's members, by name */
+  size_t nt, np;
+  char *tuse, *puse;       /* 1 for a group a dependency names by its stamp */
+} Grp;
+
+static void group_build(Grp *G, const Mod *ms, size_t n, const size_t *byt, size_t nbyt) {
+  size_t x, j;
+  memset(G, 0, sizeof *G);
+  G->tg = xrealloc(NULL, (n ? n : 1) * sizeof *G->tg);
+  G->pg = xrealloc(NULL, (n ? n : 1) * sizeof *G->pg);
+  G->pnm = xrealloc(NULL, (n ? n : 1) * sizeof *G->pnm);
+  G->psz = xrealloc(NULL, (n ? n : 1) * sizeof *G->psz);
+  G->tnm = xrealloc(NULL, (nbyt ? nbyt : 1) * sizeof *G->tnm);
+  G->tsz = xrealloc(NULL, (nbyt ? nbyt : 1) * sizeof *G->tsz);
+  G->tuse = calloc(nbyt ? nbyt : 1, 1);
+  G->puse = calloc(n ? n : 1, 1);
+  if (!G->tuse || !G->puse)
+    die("out of memory", NULL);
+  for (x = 0; x < n; x++) {
+    G->tg[x] = -1;
+    G->pg[x] = -1;
+  }
+  for (j = 0; j < nbyt; j++) {
+    x = byt[j];
+    if (j == 0 || strcmp(ms[byt[j - 1]].tmpl, ms[x].tmpl)) {
+      G->tnm[G->nt] = ms[x].tmpl;
+      G->tsz[G->nt] = 0;
+      G->nt++;
+    }
+    G->tg[x] = (long)(G->nt - 1);
+    G->tsz[G->nt - 1]++;
+  }
+  for (x = 0; x < n; x++) {
+    size_t p;
+    if (!ms[x].pkg || !ms[x].modname)
       continue;
-    for (j = name_lower(ms, n, ms[i].imp[k]); j < n && !strcmp(mod_name(&ms[j]), ms[i].imp[k]); j++)
-      known = 1;
-    if (!known) {
+    for (p = 0; p < G->np && strcmp(G->pnm[p], ms[x].pkg); p++)
+      ;
+    if (p == G->np) {
+      G->pnm[p] = ms[x].pkg;
+      G->psz[p] = 0;
+      G->np++;
+    }
+    G->pg[x] = (long)p;
+    if (x == 0 || !ms[x - 1].modname || strcmp(ms[x - 1].modname, ms[x].modname))
+      G->psz[p]++;
+  }
+}
+
+static void group_free(Grp *G) {
+  free(G->tg);
+  free(G->pg);
+  free(G->pnm);
+  free(G->psz);
+  free(G->tnm);
+  free(G->tsz);
+  free(G->tuse);
+  free(G->puse);
+}
+
+/* A group's name under stamps/: its template's name, or package-NAME for a package. */
+static char *group_key(const Grp *G, int pkg, size_t id) {
+  Buf b = {0};
+  if (pkg)
+    bfmt(&b, "package-%s", G->pnm[id]);
+  else
+    bfmt(&b, "%s", G->tnm[id]);
+  return b.p;
+}
+
+/* "<dir>/stamps/<key>.stamp" */
+static char *stamp_file(const char *dir, const char *key) {
+  Buf b = {0};
+  bfmt(&b, "%s/stamps/%s.stamp", dir, key);
+  return b.p;
+}
+
+/* Writes the stamp of each group a dependency names: a hash of its members' names and
+ * signatures, so it changes exactly when a member's signature does. A stamp is written
+ * only on change, like a signature. A stamp of an older run that no dependency names any
+ * more goes. */
+static void write_stamps(const char *dir, const Mod *ms, size_t n, const Grp *G,
+                         const uint64_t *mh) {
+  size_t g, x, k, nk = 0, ck = 0, ng = G->nt + G->np;
+  char **keep = NULL, *sdir;
+  Buf sd = {0};
+  bfmt(&sd, "%s/stamps", dir);
+  sdir = sd.p;
+  for (g = 0; g < ng; g++) {
+    int pkg = g >= G->nt;
+    size_t id = pkg ? g - G->nt : g;
+    uint64_t h = CMOD_FNV_BASIS;
+    char *key, *fname, *path;
+    Buf body = {0}, fb = {0};
+    if (!(pkg ? G->puse[id] : G->tuse[id]))
+      continue;
+    key = group_key(G, pkg, id);
+    for (x = 0; x < n; x++) {
+      if (!ms[x].modname ||
+          (x > 0 && ms[x - 1].modname && !strcmp(ms[x - 1].modname, ms[x].modname)))
+        continue;
+      if (pkg ? G->pg[x] != (long)id : G->tg[x] != (long)id)
+        continue;
+      h = fnv_add(h, ms[x].modname, strlen(ms[x].modname) + 1);
+      h = fnv_add(h, &mh[x], sizeof mh[x]);
+    }
+    bfmt(&body, "/* automod: stamp of %s, generated: do not edit */\n%08lx%08lx\n", g_hub,
+         (unsigned long)(h >> 32), (unsigned long)(h & 0xffffffffUL));
+    bfmt(&fb, "%s.stamp", key);
+    fname = fb.p;
+    path = join(sdir, fname);
+    write_if_changed(path, body.p, body.n);
+    PUSH(keep, nk, ck, xstrdup(fname));
+    free(path);
+    free(fname);
+    free(body.p);
+    free(key);
+  }
+  {
+    char **names;
+    size_t nn, i;
+    Buf pat = {0};
+    bfmt(&pat, "automod: stamp of %s,", g_hub);
+    names = dir_names(sdir, &nn);
+    for (i = 0; i < nn; i++) {
+      int kept = 0;
+      char *p;
+      for (k = 0; k < nk; k++)
+        if (!strcmp(names[i], keep[k]))
+          kept = 1;
+      if (kept)
+        continue;
+      p = join(sdir, names[i]);
+      if (first_line_has(p, pat.p))
+        remove(p);
+      free(p);
+    }
+    free_names(names, nn);
+    free(pat.p);
+  }
+  for (k = 0; k < nk; k++)
+    free(keep[k]);
+  free(keep);
+  free(sdir);
+}
+
+/* The dependencies of module i, pushed onto d: the signature or fragment of each module it
+ * imports, sees, or has exported to it, and of itself. Where every member of a group (an
+ * instance of a template, or a module of a package) is among them, the group's stamp
+ * stands for all of them. warn reports an import no module has. The modules are kept as
+ * indices in ms, one per name, so the work is in numbers, not in name comparisons. */
+static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const Uses *uses,
+                        const size_t *byt, size_t nbyt, Grp *G, size_t i, int warn) {
+  size_t *nm = NULL, nnm = 0, cnm = 0, k, w, self;
+  size_t *tc, *pc;
+  char *tdone, *pdone;
+  self = name_lower(ms, n, ms[i].modname);
+  PUSH(nm, nnm, cnm, self);
+  for (k = 0; k < ms[i].nimp; k++) {
+    size_t j = name_lower(ms, n, ms[i].imp[k]);
+    if (j >= n || strcmp(mod_name(&ms[j]), ms[i].imp[k])) {
       if (warn)
         fprintf(stderr, "automod: warning: %s imports unknown module '%s'\n", ms[i].path,
                 ms[i].imp[k]);
       continue;
     }
-    PUSH(d->v, d->n, d->c, dep_file(dir, ms[i].imp[k]));
+    PUSH(nm, nnm, cnm, j);
   }
   {
     size_t *sl, nsl, q;
-    char **si = xrealloc(NULL, (ms[i].nimp ? ms[i].nimp : 1) * sizeof *si);
-    for (q = 0; q < ms[i].nimp; q++)
-      si[q] = ms[i].imp[q];
-    qsort(si, ms[i].nimp, sizeof *si, str_ptr_cmp);
     sl = sees_build(ms, n, uses, byt, nbyt, &ms[i], &nsl);
-    for (q = 0; q < nsl; q++) {
-      size_t j2 = sl[q];
-      char *nm = ms[j2].modname;
-      if (j2 != i && !bsearch(&nm, si, ms[i].nimp, sizeof *si, str_ptr_cmp))
-        PUSH(d->v, d->n, d->c, dep_file(dir, nm));
-    }
+    for (q = 0; q < nsl; q++)
+      PUSH(nm, nnm, cnm, sl[q]);
     free(sl);
-    free(si);
   }
   {
     const char **vis;
     size_t nv, q;
     vis = visible_names(ms, n, &ms[i], &nv);
-    for (q = ms[i].nimp; q < nv; q++) {
-      size_t j;
-      int known = 0;
-      char *dep;
-      for (j = name_lower(ms, n, vis[q]); j < n && !strcmp(mod_name(&ms[j]), vis[q]); j++)
-        known = 1;
-      if (!known || !strcmp(vis[q], ms[i].modname))
-        continue;
-      dep = dep_file(dir, vis[q]);
-      if (in_list(d->v, d->n, dep))
-        free(dep);
-      else
-        PUSH(d->v, d->n, d->c, dep);
+    for (q = 0; q < nv; q++) {
+      size_t j = name_lower(ms, n, vis[q]);
+      if (j < n && !strcmp(mod_name(&ms[j]), vis[q]))
+        PUSH(nm, nnm, cnm, j);
     }
     free(vis);
   }
+  qsort(nm, nnm, sizeof *nm, uint_cmp);
+  for (k = 0, w = 0; k < nnm; k++)
+    if (w == 0 || nm[w - 1] != nm[k])
+      nm[w++] = nm[k];
+  nnm = w;
+  tc = calloc(G->nt ? G->nt : 1, sizeof *tc);
+  pc = calloc(G->np ? G->np : 1, sizeof *pc);
+  tdone = calloc(G->nt ? G->nt : 1, 1);
+  pdone = calloc(G->np ? G->np : 1, 1);
+  if (!tc || !pc || !tdone || !pdone)
+    die("out of memory", NULL);
+  for (k = 0; k < nnm; k++) {
+    size_t x = nm[k];
+    if (G->tg[x] >= 0)
+      tc[G->tg[x]]++;
+    if (G->pg[x] >= 0)
+      pc[G->pg[x]]++;
+  }
+  for (k = 0; k < nnm; k++) {
+    size_t x = nm[k];
+    long p, t;
+    char *key;
+    if (x == self)
+      continue; /* the module's own file: the caller depends on it */
+    p = G->pg[x];
+    t = G->tg[x];
+    if (p >= 0 && pc[p] == G->psz[p]) {
+      if (!pdone[p]) {
+        pdone[p] = 1;
+        G->puse[p] = 1;
+        key = group_key(G, 1, (size_t)p);
+        PUSH(d->v, d->n, d->c, stamp_file(dir, key));
+        free(key);
+      }
+    } else if (t >= 0 && tc[t] == G->tsz[t]) {
+      if (!tdone[t]) {
+        tdone[t] = 1;
+        G->tuse[t] = 1;
+        key = group_key(G, 0, (size_t)t);
+        PUSH(d->v, d->n, d->c, stamp_file(dir, key));
+        free(key);
+      }
+    } else
+      PUSH(d->v, d->n, d->c, dep_file(dir, ms[x].modname));
+  }
+  free(nm);
+  free(tc);
+  free(pc);
+  free(tdone);
+  free(pdone);
 }
 
 /* ---------- build files ---------- */
@@ -5250,10 +5511,14 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
   size_t first, lo, hi, i, k, p;
   Uses *uses;
   size_t *byt, nbyt;
+  uint64_t *mh; /* per ms index of a module's first entry: the hash of its signature */
   qsort(ms, n, sizeof *ms, cmp_mod);
   check_sigs(ms, n);
   uses = api_uses_build(ms, n);
   byt = inst_by_tmpl(ms, n, &nbyt);
+  mh = calloc(n + 1, sizeof *mh);
+  if (!mh)
+    die("out of memory", NULL);
   for (i = 0; i < n; i++)
     for (k = i + 1; k < n; k++)
       if (ms[i].fid && ms[k].fid && !strcmp(ms[i].fid, ms[k].fid)) {
@@ -5340,7 +5605,17 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
     if (ms[i].is_inst && first_of_tmpl(ms, first, i))
       bfmt(&h, "#define CMOD_EQ__%s_%s 1\n", ms[i].tmpl, ms[i].tmpl);
   bfmt(&h, "#define CMOD_THIS CMOD_MOD_NAME(%s)\n", g_mname);
+  if (g_nvendor) {
+    /* package(P) in an import list is the marker CMOD_PKG_P, which the gate of each module
+     * of P tests once: a whole package is one test, not a list of its modules */
+    size_t v;
+    for (v = 0; v < g_nvendor; v++)
+      bfmt(&h, "#define CMOD_EQ__CMOD_PKG_%s_CMOD_PKG_%s 1\n", g_vendor[v].prefix,
+           g_vendor[v].prefix);
+  }
   bputs(&h, "#endif\n");
+  if (g_nvendor)
+    bputs(&h, "#define package(P) CMOD_PKG_##P\n");
   for (i = first; i < n; i++)
     if (ms[i].is_inst && ms[i].tmacro && first_of_tmpl(ms, first, i)) {
       bputs(&h, "#line ");
@@ -5387,11 +5662,13 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
         bputs(&frag, pub.p);
         bfmt(&fp, "%s/%s.h", mdir, M);
         write_if_changed(fp.p, frag.p, frag.n);
+        mh[lo] = fnv_add(CMOD_FNV_BASIS, frag.p, frag.n);
       } else {
         bputs(&h, pub.p);
         bfmt(&sp, "%s/mods/%s.pub.sig", dir, M);
         if (!g_lsp)
           write_str(sp.p, &pub);
+        mh[lo] = fnv_add(CMOD_FNV_BASIS, pub.p, pub.n);
       }
       bputs(&h, "#endif\n#endif\n");
       free(sp.p);
@@ -5409,6 +5686,8 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
   for (k = 0; k < g_nfs; k++)
     emit_param_names(&h, g_fshadow[k], ms, n);
   emit_dispatch(&h, ms, n, first);
+  if (g_nvendor)
+    bputs(&h, "#undef package\n");
   bfmt(&h,
        "#undef %s\n#undef %s\n#undef export\n#ifdef CMOD_AUTO_IMPORT\n#undef "
        "CMOD_AUTO_IMPORT\n#endif\n"
@@ -5422,6 +5701,8 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
   if (!g_lsp) {
     Edges E = {0};
     char *gd = source_dir(out);
+    Grp G;
+    group_build(&G, ms, n, byt, nbyt);
     for (i = first; i < n; i++) {
       Edge e;
       Strs deps = {0};
@@ -5435,7 +5716,7 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
       e.out = ob.p;
       e.src = member_src(&ms[i], gd);
       PUSH(deps.v, deps.n, deps.c, dep_file(dir, ms[i].modname));
-      module_deps(&deps, dir, ms, n, uses, byt, nbyt, i, 1);
+      module_deps(&deps, dir, ms, n, uses, byt, nbyt, &G, i, 1);
       e.dep = deps.v;
       e.ndep = deps.n;
       PUSH(E.v, E.n, E.c, e);
@@ -5459,13 +5740,15 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
         PUSH(e.member, e.nmember, e.cmember, xstrdup(src));
         PUSH(deps.v, deps.n, deps.c, src);
         PUSH(deps.v, deps.n, deps.c, dep_file(dir, ms[i].modname));
-        module_deps(&deps, dir, ms, n, uses, byt, nbyt, i, 1);
+        module_deps(&deps, dir, ms, n, uses, byt, nbyt, &G, i, 1);
       }
       e.dep = deps.v;
       e.ndep = deps.n;
       PUSH(E.v, E.n, E.c, e);
     }
+    write_stamps(dir, ms, n, &G, mh);
     write_build_files(&E, dir, out);
+    group_free(&G);
     for (k = 0; k < E.n; k++) {
       size_t q;
       free(E.v[k].out);
@@ -5484,6 +5767,7 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
   free(byt);
   free(ug);
   free(useq);
+  free(mh);
 }
 
 /* ---------- language server (automod lsp) ----------
@@ -6071,24 +6355,41 @@ static int has_module_line(const char *text, size_t len) {
 
 /* Builds one project's header and symbols. It runs with the project's own automod.conf:
  * the settings are reset first, since they are the globals the last project set. */
-static void vendor_refresh(const char *confdir, char ***paths, size_t *np, size_t *cp);
+/* the copies a refresh wrote: each one's path, and the package (its prefix) it copies */
+typedef struct {
+  char **path, **pkg;
+  size_t np, cp, nk, ck;
+} VCopies;
+static void vendor_refresh(const char *confdir, VCopies *vc);
+static void vcopies_free(VCopies *vc) {
+  size_t k;
+  for (k = 0; k < vc->np; k++)
+    free(vc->path[k]);
+  for (k = 0; k < vc->nk; k++)
+    free(vc->pkg[k]);
+  free(vc->path);
+  free(vc->pkg);
+  memset(vc, 0, sizeof *vc);
+}
 static int vendor_upstream(const char *path);
 static const char *vendor_clash(const char *modname);
 
 static int lsp_build(Lsp *L, Proj *p) {
   Mod *ms = NULL;
-  size_t n = 0, c = 0, i, total, nvp = 0, cvp = 0;
-  char *co, **vp = NULL;
+  size_t n = 0, c = 0, i, total, nvp = 0;
+  char *co;
+  VCopies vc = {0};
   conf_reset(L->td_given);
   co = load_conf(p->root, L->out_given, L->td_given);
   free(co);
   g_hub = strrchr(p->out, '/') ? strrchr(p->out, '/') + 1 : p->out;
   /* the vendored copies are written first, and are project files like the others */
-  vendor_refresh(p->root, &vp, &nvp, &cvp);
+  vendor_refresh(p->root, &vc);
+  nvp = vc.np;
   total = p->nfiles + nvp;
   for (i = 0; i < total; i++) {
     size_t len = 0;
-    const char *fpath = i < p->nfiles ? p->files[i] : vp[i - p->nfiles];
+    const char *fpath = i < p->nfiles ? p->files[i] : vc.path[i - p->nfiles];
     char *text;
     Mod m;
     if (vendor_upstream(fpath)) /* a package's own file: the project has its copies */
@@ -6102,19 +6403,19 @@ static int lsp_build(Lsp *L, Proj *p) {
       continue;
     }
     m = load_text(fpath, text, len, p->root);
+    if (i >= p->nfiles)
+      m.pkg = xstrdup(vc.pkg[i - p->nfiles]);
     if (i < p->nfiles && m.modname && vendor_clash(m.modname)) { /* the copies are the prefix's */
       fprintf(stderr, "automod: module %s has the prefix of vendor %s: rename the module\n",
               m.modname, vendor_clash(m.modname));
-      for (i = 0; i < nvp; i++)
-        free(vp[i]);
-      free(vp);
+      vcopies_free(&vc);
       return 1;
     }
     PUSH(ms, n, c, m);
   }
-  for (i = 0; i < nvp; i++)
-    free(vp[i]);
-  free(vp);
+  vcopies_free(&vc);
+  for (i = 0; i < n; i++)
+    pkg_expand(&ms[i], ms, n);
   {
     char *gd = source_dir(p->out);
     expand_templates(&ms, &n, &c, gd, p->root);
@@ -6640,12 +6941,6 @@ static Proj *lsp_proj_of(Lsp *L, const char *path) {
 }
 
 /* the settings a project starts from, before its automod.conf is read on top of them */
-/* vendor.PREFIX=DIR: a package whose copies, renamed with PREFIX, the project uses. */
-typedef struct {
-  char *dir, *prefix, *root; /* root: the folder of the automod.conf that names dir */
-} Vendor;
-static Vendor *g_vendor;
-static size_t g_nvendor, g_cvendor;
 static int rn_prefix_ok(const char *s);
 static char *conf_trim(const char *s, size_t n);
 
@@ -6703,6 +6998,62 @@ static const char *vendor_clash(const char *modname) {
       return g_vendor[k].prefix;
   }
   return NULL;
+}
+
+static int vendor_has(const char *prefix) {
+  size_t k;
+  for (k = 0; k < g_nvendor; k++)
+    if (!strcmp(g_vendor[k].prefix, prefix))
+      return 1;
+  return 0;
+}
+
+/* package(NAME) in m's import or export list: the modules of that vendored package, added
+ * to the list by name. A package's own copies can't name a package: their imports are the
+ * package's, so a package can't use another one through the project. */
+static void pkg_expand(Mod *m, const Mod *ms, size_t n) {
+  size_t k;
+  if (!m->npkimp && !m->npkexp)
+    return;
+  if (m->pkg)
+    fail_at(m, m->pkline, "a vendored package can't import a package: import it in your own code");
+  for (k = 0; k < m->npkimp + m->npkexp; k++) {
+    int isexp = k >= m->npkimp;
+    const char *P = isexp ? m->pkexp[k - m->npkimp] : m->pkimp[k];
+    size_t x, found = 0;
+    if (!vendor_has(P)) {
+      char msg[256];
+      snprintf(msg, sizeof msg, "package %s is not a vendor: add vendor.%s=DIR to automod.conf",
+               P, P);
+      fail_at(m, m->pkline, msg);
+    }
+    for (x = 0; x < n; x++) {
+      if (!ms[x].pkg || ms[x].is_inst || !ms[x].modname || strcmp(ms[x].pkg, P))
+        continue;
+      found = 1;
+      if (isexp) {
+        if (!in_list(m->exp, m->nexp, ms[x].modname))
+          PUSH(m->exp, m->nexp, m->cexp, xstrdup(ms[x].modname));
+      } else if (!in_list(m->imp, m->nimp, ms[x].modname))
+        PUSH(m->imp, m->nimp, m->cimp, xstrdup(ms[x].modname));
+    }
+    if (!found) {
+      char msg[256];
+      snprintf(msg, sizeof msg, "package %s has no modules to import", P);
+      fail_at(m, m->pkline, msg);
+    }
+    if (isexp) {
+      size_t j;
+      for (j = 0; j < m->npkimp && strcmp(m->pkimp[j], P); j++)
+        ;
+      if (j == m->npkimp) {
+        char msg[256];
+        snprintf(msg, sizeof msg,
+                 "export of package %s needs #define import (package(%s))", P, P);
+        fail_at(m, m->pkline, msg);
+      }
+    }
+  }
 }
 
 /* whether path is a vendored package's folder, or inside one: its files are the package's,
@@ -8372,7 +8723,7 @@ static void vendor_remove_stale(const char *dir, char **keep, size_t nkeep) {
 /* Writes the copies of every vendored package under confdir, and returns the copies' .c
  * paths, which the hub compiles with the project. A package that can't be renamed stops the
  * run, as rename does. */
-static void vendor_refresh(const char *confdir, char ***paths, size_t *np, size_t *cp) {
+static void vendor_refresh(const char *confdir, VCopies *vc) {
   Buf root = {0};
   size_t v, i, n;
   char **prefixes = NULL;
@@ -8430,7 +8781,8 @@ static void vendor_refresh(const char *confdir, char ***paths, size_t *np, size_
     for (k = 0; k < nsrc; k++) {
       if (strlen(up[k]) > 2 && !strcmp(up[k] + strlen(up[k]) - 2, ".c")) {
         char *copy = join(outdir_s, up[k]);
-        PUSH(*paths, *np, *cp, copy);
+        PUSH(vc->path, vc->np, vc->cp, copy);
+        PUSH(vc->pkg, vc->nk, vc->ck, xstrdup(V->prefix));
       }
       free((char *)upstream[k]);
     }
@@ -8584,24 +8936,26 @@ int main(int argc, char **argv) {
   if (!strcmp(cmd, "hub")) {
     /* the project's own modules can't carry a vendored prefix: the copies' names would clash.
      * With no vendor lines, this still removes the copies of a prefix that was dropped. */
-    char **vp = NULL;
-    size_t nvp = 0, cvp = 0, j;
+    VCopies vc = {0};
+    size_t j;
     for (k = 0; k < n; k++)
       if (ms[k].modname && vendor_clash(ms[k].modname)) {
         fprintf(stderr, "automod: module %s has the prefix of vendor %s: rename the module\n",
                 ms[k].modname, vendor_clash(ms[k].modname));
         automod_bail();
       }
-    vendor_refresh(".", &vp, &nvp, &cvp);
-    for (j = 0; j < nvp; j++) {
-      Mod m = load(vp[j], nroot);
+    vendor_refresh(".", &vc);
+    for (j = 0; j < vc.np; j++) {
+      Mod m = load(vc.path[j], nroot);
+      m.pkg = xstrdup(vc.pkg[j]);
       PUSH(ms, n, c, m);
-      free(vp[j]);
     }
-    free(vp);
+    vcopies_free(&vc);
   }
   if (!strcmp(cmd, "hub")) {
     char *gd = source_dir(out);
+    for (k = 0; k < n; k++)
+      pkg_expand(&ms[k], ms, n);
     expand_templates(&ms, &n, &c, gd, nroot);
     free(gd);
   } else

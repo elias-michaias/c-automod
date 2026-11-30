@@ -99,6 +99,17 @@ try:
     check('definition of a vendored name lands in the package, on the line it is written',
           len(res) == 1 and res[0]['uri'].endswith('vendor/foo/vec.c') and
           res[0]['range']['start']['line'] == want_line)
+    (root / 'pkgapp.c').write_text('#define module pkgapp\n#define import (package(lib))\n'
+                                   '#include "mod.h"\nint pkgapp_f(void) { return lib_twice(2); }\n')
+    s.open('pkgapp.c')
+    check('a file that imports package(lib) has no diagnostics', s.diagnostics_for('pkgapp.c') == [])
+    res = s.definition('pkgapp.c', 'lib_twice')
+    want_line = next(i for i, l in enumerate((root / 'vendor/foo/util.c').read_text().splitlines())
+                     if 'int twice(' in l)
+    check('definition of a name from package(lib) lands in the package',
+          len(res) == 1 and res[0]['uri'].endswith('vendor/foo/util.c') and
+          res[0]['range']['start']['line'] == want_line)
+    (root / 'pkgapp.c').unlink()
     header = (root / 'mod.h').read_text()
     check('an open file of the package adds no unprefixed name to the header',
           'twice(' not in header.replace('lib_twice(', '') and 'vec_push' not in header.replace('lib_vec', ''))
