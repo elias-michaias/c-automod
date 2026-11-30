@@ -70,8 +70,10 @@ expect_rebuilt() {
   if [ "$got" != "$1" ]; then
     echo "package: rebuilt [$got], expected [$1]"
     make -n -d 2>&1 | grep 'newer than target' | head -20
-    diff -r snap/mods mods | cat -A | head -30
-    diff -r snap/stamps stamps | cat -A | head -10
+    for f in snap/mods/lib_util.pub.sig mods/lib_util.pub.sig snap/stamps/package-lib.stamp stamps/package-lib.stamp; do
+      echo "== $f"
+      cat -A "$f"
+    done
     exit 1
   fi
 }
