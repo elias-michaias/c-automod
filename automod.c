@@ -378,6 +378,18 @@ static int doc_comment_at(const char *s, size_t n, size_t i) {
   return !(i + 3 < n && s[i + 3] == '/');
 }
 
+/* the length of the line continuation at s[i], a backslash before the line break: 2 for
+ * \\ then LF, 3 for \\ then CR LF (a file with Windows line endings), 0 if there's none */
+static size_t line_cont(const char *s, size_t n, size_t i) {
+  if (s[i] != '\\' || i + 1 >= n)
+    return 0;
+  if (s[i + 1] == '\n')
+    return 2;
+  if (s[i + 1] == '\r' && i + 2 < n && s[i + 2] == '\n')
+    return 3;
+  return 0;
+}
+
 static Tok *lex(const char *s, size_t n, size_t *cnt) {
   Tok *v = NULL;
   size_t nv = 0, cv = 0, i = 0, j;
@@ -399,8 +411,8 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
       i++;
       continue;
     }
-    if (c == '\\' && i + 1 < n && s[i + 1] == '\n') {
-      i += 2;
+    if (c == '\\' && line_cont(s, n, i)) {
+      i += line_cont(s, n, i);
       ws = 1;
       continue;
     }
@@ -435,8 +447,8 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
       t.kind = T_PP;
       j = i;
       while (j < n && s[j] != '\n') {
-        if (s[j] == '\\' && j + 1 < n && s[j + 1] == '\n')
-          j += 2;
+        if (s[j] == '\\' && line_cont(s, n, j))
+          j += line_cont(s, n, j);
         else if (s[j] == '/' && j + 1 < n && s[j + 1] == '*')
           j = skipblock(s, n, j + 2);
         else if (s[j] == '/' && j + 1 < n && s[j + 1] == '/') {
