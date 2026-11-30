@@ -6,15 +6,15 @@ Four Python 3 scripts time automod on generated projects and report the results.
 python3 bench/features.py                 # every feature, at 10 and 50: time, memory, header, C compile
 python3 bench/features.py --sizes 10,50,200 --lsp --json run.json
 python3 bench/features.py --templates source --scenarios templates  # one template mode
-python3 bench/features.py --fragments on --scenarios functors  # mods/<name>.h, included by mod.h
-python3 bench/features.py --unity on  # compile unity/group<k>.c instead of each module file
+python3 bench/features.py --fragments on --scenarios functors  # .automod/mods/<name>.h, included by mod.h
+python3 bench/features.py --unity on  # compile .automod/unity/group<k>.c instead of each module file
 python3 bench/report.py run.json          # Markdown: each scenario, and inline against source
 python3 bench/hub.py                      # plain modules: wall time per mode, header size, --verify
 python3 bench/lsp.py                      # plain modules in the language server: edits, go-to-definition
 python3 bench/rename.py --files 50,200,500  # the vendor path: the renamer, and the hub with a vendored package
 ```
 
-`make test-bench` runs `features.py` and `report.py` at a tiny size, so they stay working. It's part of `make check`.
+`python3 tests/run.py bench` runs `features.py`, `report.py`, and `rename.py` at a tiny size, so they stay working. It's part of `make check`.
 
 ## features.py: what each scenario builds
 

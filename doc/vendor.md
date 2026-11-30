@@ -11,9 +11,11 @@ out=mod.h
 vendor.my_vec=./vendor/foo
 ```
 
+A package folder can also be a project of its own: with an `automod.conf` in it, it writes its own `mod.h` beside its files, so its files compile in the editor as they are. The copies leave that generated header out.
+
 `vendor.PREFIX=DIR` names a package by its prefix, and the value is the package's folder. Each prefix is a key of its own, so a project can have several packages, and each one's prefix must be unique. Two prefixes that are equal, or where one is the other followed by `_`, are refused, since they'd name the same things. A line in the old `vendor=DIR as PREFIX` form is refused with the new form.
 
-Run `automod hub` with your project's files, as usual. The hub renames the package's `.c` and `.h` files with the prefix into `.cmod/vendor/PREFIX/`, and compiles them with your project. Your code uses the prefixed names:
+Run `automod hub` with your project's files, as usual. The hub renames the package's `.c` and `.h` files with the prefix into `.automod/vendor/PREFIX/`, and compiles them with your project. Your code uses the prefixed names:
 
 ```c
 /* app.c */
@@ -54,7 +56,7 @@ In the header, the package is one marker, and each module of the package has one
 
 ## What the copies are
 
-Each copy is the package's file with its names changed, and nothing else. A diff against the package shows only identifiers. The copy keeps the package's line numbers, so an error in the copy points at the same line of the package. Each copy ends with a line that says it's a copy and shouldn't be edited. `.cmod/vendor/PREFIX/rename.map` lists every name that changed, and the macro calls that were expanded. `.cmod/vendor/PREFIX/from` names the package's folder, so the editor's go-to-definition goes to the package's file, on the line that defines the name.
+Each copy is the package's file with its names changed, and nothing else. A diff against the package shows only identifiers. The copy keeps the package's line numbers, so an error in the copy points at the same line of the package. Each copy ends with a line that says it's a copy and shouldn't be edited. `.automod/vendor/PREFIX/rename.map` lists every name that changed, and the macro calls that were expanded. `.automod/vendor/PREFIX/from` names the package's folder, so the editor's go-to-definition goes to the package's file, on the line that defines the name.
 
 The hub writes the copies on every run. An edit to the package reaches your build on the next `automod hub`, and the language server picks it up when it regenerates the project.
 
@@ -85,4 +87,4 @@ The hub also refuses a file of your own that's in the copy folder and isn't a co
 - **Names the renamer can't see.** A name the package gets from a header that isn't in the folder, or from a macro defined outside it, is left as it is.
 - **Real libraries.** The renamer and the hub are timed on generated packages of up to 1000 files, and it hasn't been run on a real library.
 
-The renamer itself, `automod rename`, is documented in [config.md](config.md#commands). The tests are `tests/rename.py`, which checks the renamer against clang's AST, and `tests/vendor.sh`, which checks the hub and the copies. The times are in [performance.md](performance.md#vendored-packages).
+The renamer itself, `automod rename`, is documented in [config.md](config.md#commands). The tests are `tests/cases/rename`, which checks the renamer against clang's AST, and `tests/cases/vendor`, which checks the hub and the copies, and `tests/lsp/test_vendor.py`, which checks the editor's view of them. The times are in [performance.md](performance.md#vendored-packages).

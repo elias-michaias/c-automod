@@ -1,22 +1,11 @@
 automod
 automod.exe
 *.o
-example/*/app
-example/*/mod.h
-example/*/mod.h.symbols
-example/*/deps.mk
-example/*/mods/
-example/*/stamps/
 __pycache__/
 example/param/vec_*.c
 
-# the server writes these into each project folder
-.cmod/
-tests/*/mod.h
-tests/*/mod.h.symbols
-tests/*/mods/
-tests/*/stamps/
-tests/*/deps.mk
-
-tests/*/bad/mod.h
-tests/param/mod.h
+# what the hub writes: the header, in each project's root (or where out= puts it), and everything
+# else in .automod/, including the symbols, the vendored copies, and the build files
+mod.h
+mod.h.symbols
+.automod/

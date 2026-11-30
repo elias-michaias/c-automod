@@ -123,7 +123,8 @@ For the editor, see [Editor](doc/editor.md): the server rewrites `mod.h` as you 
 ## Testing
 
 ```sh
-make check
+make check                    # every test
+python3 tests/run.py functor  # one test, or several by name, or a prefix of their names
 ```
 
-Builds and runs the examples, runs the editor server against scripted clients, checks each build tool that's installed, and checks that known-bad inputs are rejected.
+Every test is a project: a folder under `tests/cases` with a `test.py` beside its files, or a file `tests/lsp/test_*.py` that drives the editor server. The runner gives each test a scratch copy of its project, so the repo's folders don't change. The examples in `example/` are tested in place, through `tests/cases/example_*`. [`tests/README.md`](tests/README.md) has the details.

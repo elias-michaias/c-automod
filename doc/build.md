@@ -16,12 +16,12 @@ Compile the module files only. A template's or signature's file isn't a program.
 
 | `build=` | file | Use it with |
 |---|---|---|
-| `make` | `deps.mk` | GNU make, through `include` |
-| `ninja` | `automod.ninja` | ninja, through `subninja` |
-| `cmake` | `automod.cmake` | CMake, through `include` |
-| `meson` | `automod/meson.build` | Meson, through `subdir` |
-| `just` | `automod.just` | just, through `import` |
-| `json` | `automod.json` | any other tool, or a script that writes its own rules |
+| `make` | `.automod/deps.mk` | GNU make, through `include` |
+| `ninja` | `.automod/automod.ninja` | ninja, through `subninja` |
+| `cmake` | `.automod/automod.cmake` | CMake, through `include` |
+| `meson` | `.automod/meson/meson.build` | Meson, through `subdir` |
+| `just` | `.automod/automod.just` | just, through `import` |
+| `json` | `.automod/automod.json` | any other tool, or a script that writes its own rules |
 
 Automod writes and removes these files on each run. A format you leave out is removed on the next run. The Meson file is never replaced if you wrote it yourself, and the run stops before it writes anything.
 
@@ -31,19 +31,19 @@ Tested with GNU make, ninja, CMake, Meson 1.11, and just 1.59.
 
 ```make
 CFLAGS = -std=gnu11 -O2 -Wall -Wextra -Werror -I.
-include deps.mk
+include .automod/deps.mk
 OBJS = $(AUTOMOD_UNITY) main.o
 
 app: $(OBJS)
 	$(CC) -o $@ $(OBJS)
 ```
 
-With `unity=off`, the module objects are in `deps.mk`, one line each, and you list them instead of `$(AUTOMOD_UNITY)`. `make -j` builds in parallel.
+With `unity=off`, the module objects are in `.automod/deps.mk`, one line each, and you list them instead of `$(AUTOMOD_UNITY)`. `make -j` builds in parallel.
 
 ### ninja
 
 ```ninja
-subninja automod.ninja
+subninja .automod/automod.ninja
 build app: link automod_objects
 ```
 
@@ -52,7 +52,7 @@ build app: link automod_objects
 ### CMake
 
 ```cmake
-include(automod.cmake)
+include(.automod/automod.cmake)
 add_executable(app ${AUTOMOD_SOURCES})
 ```
 
@@ -60,7 +60,7 @@ add_executable(app ${AUTOMOD_SOURCES})
 
 ## Stamps
 
-A module's object depends on the signature of each module it imports or sees. A file that imports a template sees every instance of it, and a file that imports a vendored package sees every module of it. Naming each of those would make `deps.mk` grow as files times instances, so the hub names a stamp instead: `stamps/<template>.stamp`, or `stamps/package-<NAME>.stamp` for a package. A stamp holds a hash of its members' names and signatures, and the hub writes it only when that hash changes. An object rebuilds when a stamp changes, which is when one of the members changes, so it rebuilds exactly when it would have with one dependency per member.
+A module's object depends on the signature of each module it imports or sees. A file that imports a template sees every instance of it, and a file that imports a vendored package sees every module of it. Naming each of those would make `.automod/deps.mk` grow as files times instances, so the hub names a stamp instead: `stamps/<template>.stamp`, or `stamps/package-<NAME>.stamp` for a package. A stamp holds a hash of its members' names and signatures, and the hub writes it only when that hash changes. An object rebuilds when a stamp changes, which is when one of the members changes, so it rebuilds exactly when it would have with one dependency per member.
 
 A file that sees only some of a template's instances still names those instances' signatures. A stamp is used only when a file sees all of its members. A stamp that no build file names is removed on the next run.
 
@@ -68,22 +68,22 @@ A file that sees only some of a template's instances still names those instances
 
 ```meson
 project('app', 'c', default_options: ['c_std=gnu11'])
-subdir('automod')
+subdir('.automod/meson')
 executable('app', dependencies: dependency('automod'))
 ```
 
-`subdir('automod')` defines the sources and the include folder, and `dependency('automod')` is what targets use. If some of your sources aren't module files, add them to the `executable` line: `executable('app', 'main.c', dependencies: dependency('automod'))`.
+`subdir('.automod/meson')` defines the sources and the include folder, and `dependency('automod')` is what targets use. If some of your sources aren't module files, add them to the `executable` line: `executable('app', 'main.c', dependencies: dependency('automod'))`.
 
 ### just
 
 ```just
-import 'automod.just'
+import '.automod/automod.just'
 
 app: automod-objects
     cc -o app app.o main.o
 ```
 
-Put your `justfile` next to `automod.just`. `automod-objects` is every object, and `automod-unity` is the groups when `unity=on`. The compiler and flags are variables, so `just automod_cc=clang app` builds with another compiler.
+Put your `justfile` next to the `.automod` folder, and import `.automod/automod.just`. `automod-objects` is every object, and `automod-unity` is the groups when `unity=on`. The compiler and flags are variables, so `just automod_cc=clang app` builds with another compiler.
 
 just has no file dependencies, so each generated recipe checks its own inputs: it compiles an object when its source, or one of the modules it uses, is newer than the object. That's the same test make makes. Two differences from make:
 
@@ -92,7 +92,7 @@ just has no file dependencies, so each generated recipe checks its own inputs: i
 
 ### json
 
-`automod.json` lists each object with `output`, `source`, `inputs`, and `order_only`, plus `unity_objects` and `header`. The paths are relative to the file. `order_only` inputs must exist but don't trigger a rebuild. A tool that reads the file needs to treat them that way.
+`.automod/automod.json` lists each object with `output`, `source`, `inputs`, and `order_only`, plus `unity_objects` and `header`. The paths are relative to the file. `order_only` inputs must exist but don't trigger a rebuild. A tool that reads the file needs to treat them that way.
 
 ## Rebuilds after an edit
 
@@ -112,7 +112,7 @@ The cost of a rebuild is the cost of the objects it recompiles. Compile times fo
 
 ## Unity builds
 
-With `unity=on`, the module files are compiled in groups, `unity/group<k>.c`, with `unity_group` modules in each. Headers and instance code are read and compiled once per group, not once per file. The program is the same. Only the build changes.
+With `unity=on`, the module files are compiled in groups, `.automod/unity/group<k>.c`, with `unity_group` modules in each. Headers and instance code are read and compiled once per group, not once per file. The program is the same. Only the build changes.
 
 Use it for a large project of many small module files, where per-file compile overhead is a real cost, and only with a parallel build. It can only use as many cores as it has groups, so choose `unity_group` to leave about two groups per job. The best size depends on the project: about 4 for a small project, and 16 to 32 for a large one. [performance.md](performance.md#unity-builds) has the measurements, and you should measure your own build before you commit to a size.
 

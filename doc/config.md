@@ -13,11 +13,11 @@ A bad value for a key is an error, and the run stops. An unknown key is reported
 
 | Key | Values | Default | What it does |
 |---|---|---|---|
-| `out` | a path | `.cmod/mod.h` | Where the header is written, relative to the config's folder. The editor server writes it too. |
+| `out` | a path | `mod.h` | Where the header is written, relative to the config's folder. The editor server writes it too. |
 | `typedefs` | `expand`, `c11`, `forbid` | `expand` | How typedefs reach the header. See [typedef modes](language.md#typedef-modes). |
 | `dispatch` | `off`, `c11`, `builtin` | `off` | Plain-name forwarding for template operations. See [one name for every instance](language.md#one-name-for-every-instance). |
 | `templates` | `inline`, `source` | `inline` | Where instance code goes. See [Layout](#layout). |
-| `gen` | a folder name | `gen` | The folder for instance sources when `templates=source`, next to the header. |
+| `gen` | a folder name | `gen` | The folder for instance sources when `templates=source`, inside `.automod/`. |
 | `fragments` | `off`, `on` | `off` | Where each module's code goes. See [Layout](#layout). |
 | `unity` | `off`, `on` | `off` | Compile module files in groups. See [Unity builds](build.md#unity-builds). |
 | `unity_group` | a number; `0` for one unit | `16` | Modules per unity group. |
@@ -29,12 +29,29 @@ A bad value for a key is an error, and the run stops. An unknown key is reported
 
 `out` is the one setting that differs between the hub and the editor: the editor server writes the same file, so set it to where your editor expects the header.
 
+## Generated files
+
+The header goes where `out` says: `mod.h` in the project's root by default. Everything else the hub writes goes in `.automod/`, next to the config:
+
+| Path | What | Written when |
+|---|---|---|
+| `.automod/deps.mk`, `.automod/automod.ninja`, `.automod/automod.cmake`, `.automod/automod.json`, `.automod/automod.just` | build files | per `build=` |
+| `.automod/meson/meson.build` | the meson build file | `build=meson` |
+| `.automod/mods/<name>.pub.sig`, or `.automod/mods/<name>.h` with `fragments=on` | a module's signature, or its code | always |
+| `.automod/stamps/<template>.stamp`, `.automod/stamps/package-<NAME>.stamp` | a hash of a template's instances, or a package's modules, for the build's dependencies | when a dependency uses one |
+| `.automod/unity/group<k>.c` | the unity groups | `unity=on` |
+| `.automod/gen/<name>.c` (or the folder `gen=` names) | instance sources | `templates=source` |
+| `.automod/<header name>.symbols`, such as `.automod/mod.h.symbols` | the symbol table the editor reads | from `automod lsp` |
+| `.automod/vendor/<PREFIX>/` | vendored copies, with `rename.map` and `from` | per `vendor.PREFIX` |
+
+The hub removes its own files there when they go stale, and leaves a file that doesn't carry its marker alone. Older versions wrote to `.cmod/`, which you can delete.
+
 ### Layout
 
 Two settings change where code lives in the output. Neither is a speed setting. They're there for projects that need a particular layout.
 
-- **`templates=inline`** (default) puts each instance's code in the header, so every file that sees an instance compiles its own copy. **`templates=source`** writes each instance as `gen/<name>.c` and you compile those files once. The default needs no extra build step, and `source` gives one copy of each instance's code, at the cost of more files. Both produce the same program.
-- **`fragments=off`** (default) keeps each module's code in `mod.h`. **`fragments=on`** writes it to `mods/<name>.h`, and `mod.h` includes those files. In the functor benchmark, where every file sees every instance, `fragments=on` was about 7% slower. Use it when you want the code of each module in its own file.
+- **`templates=inline`** (default) puts each instance's code in the header, so every file that sees an instance compiles its own copy. **`templates=source`** writes each instance as `.automod/gen/<name>.c` and you compile those files once. The default needs no extra build step, and `source` gives one copy of each instance's code, at the cost of more files. Both produce the same program.
+- **`fragments=off`** (default) keeps each module's code in `mod.h`. **`fragments=on`** writes it to `.automod/mods/<name>.h`, and `mod.h` includes those files. In the functor benchmark, where every file sees every instance, `fragments=on` was about 7% slower. Use it when you want the code of each module in its own file.
 
 ## Commands
 
@@ -49,7 +66,7 @@ automod rename -o outdir PREFIX files...
 
 - **`hub`** writes the header from the files, and the build files for `build=`. It's the command you run in a build. Files that don't name a module are skipped with a warning.
 - **`lsp`** is the language server, which regenerates the header as you edit. See [Editor](editor.md).
-- **`gen`** writes one header per module into `outdir`, with a `deps.mk`. This is the older layout, from before `mod.h`: each file includes its own module's header. Templates aren't supported.
+- **`gen`** writes one header per module into `outdir` (`.automod` by default), with a `deps.mk`. This is the older layout, from before `mod.h`: each file includes its own module's header. Templates aren't supported.
 - **`link`** prints the object files a program needs when you build from one entry point: the entry's module and every module it reaches through imports. `-e` sets the extension of the printed names.
 - **`print`** shows the header that one file produces on its own, without the rest of the project.
 - **`rename`** writes copies of a package's files with every name the package declares prefixed with `PREFIX`, plus `outdir/rename.map` listing each old and new name. The copies differ from the originals only in identifiers, so a diff shows exactly what changed. Member names, labels, names the package only uses (such as system functions), and `main` keep their names. The renamer refuses what it can't place, such as a macro call at file scope, a prefix that would collide with a name the package already uses, or a local include the package doesn't pass in, and it writes nothing in that case. The prefix is the caller's choice, not the package's. Vendoring uses this command, through `vendor=` in `automod.conf`. See [Vendored packages](vendor.md).

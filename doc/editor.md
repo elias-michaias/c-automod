@@ -6,7 +6,7 @@
 
 1. Build automod (`make` writes `./automod`), and make it available to your editor.
 2. Register `automod lsp` as a language server for C, next to clangd.
-3. In each project folder, add an `automod.conf` if you want something other than the defaults. The header is written to `.cmod/mod.h` unless you set `out`:
+3. In each project folder, add an `automod.conf` if you want something other than the defaults. The header is written to `mod.h` in the project's folder unless you set `out`:
 
    ```
    out=mod.h
@@ -26,7 +26,7 @@ After the first generation, restart clangd once, so it reads the new `mod.h`.
 The server finds projects by their `automod.conf` files:
 
 - **A project is a folder with an `automod.conf`.** A file belongs to the nearest folder above it that has one. A monorepo can hold several projects, each with its own `out` and settings, and a folder below a project that has its own config is a project of its own.
-- **Without a config, the workspace is the project.** It uses the default settings, which write `.cmod/mod.h` at the workspace root.
+- **Without a config, the workspace is the project.** It uses the default settings, which write `mod.h` at the workspace root.
 - **Each project's header is written when the editor starts,** and again when one of its files changes. A project's error doesn't stop another project's header.
 - **Only module files take part.** A C file with no `#define module` or `#define signature` line is ignored, so an ordinary `.c` file can't break a project.
 
@@ -75,6 +75,7 @@ clangd reads each file on its own, so a file has to be readable without the buil
 - **`mod.h` isn't updating.** Look at the server's log. `header generation failed` means the build stopped, usually at a typedef or ownership error printed just before it.
 - **A declaration is missing from `mod.h`.** Check that it isn't in a `// -- private` region, that a macro it uses is expanded (use `--cpp=cc` for system macros), and whether it's a type used by value across files of one module (see [Ownership](language.md#using-types-across-files-of-one-module)).
 - **`mod.h` not found.** The project's build is failing. Run `automod hub` in its folder for the message.
+- **`mod.h` not found, after the header was written.** clangd keeps a missing include for a file that was open before its header existed, and restarting clangd fixes it. Editing the file, or reopening it, also clears it.
 
 ## Reporting a problem
 
