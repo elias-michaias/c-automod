@@ -1,0 +1,168 @@
+# How it works
+
+automod is a module system for C in one C99 file, `automod.c`. You write C files, each with a few extra `#define` lines, and automod writes one header, `mod.h`, and some build files. It doesn't compile your code, and doesn't change your sources. Besides the header and the build files, it writes only what you ask it to: instance sources with `templates=source`, unity groups, and vendored copies.
+
+The trick is that it gets most of its work from C's own preprocessor, and from C's rules about names and types. This page explains the pieces in the order a run uses them, and the C limitation each one works around. The source is in `automod.c`, and its sections are marked with banners such as `---------- lexer ----------`.
+
+## The pipeline
+
+1. **Lex.** Each module file becomes a stream of tokens: identifiers, numbers, strings, punctuation, and one token for each whole preprocessor line, with its continuations. The lexer also reads the `// -- private` comments, and marks the declaration that follows.
+2. **Scan.** A small scanner splits each file into top-level items: functions, typedefs, structs, macros, and variables. It tracks brackets, and tells the kinds of item apart by the token before the `{` or the `=`. It doesn't parse expressions, and it doesn't parse types. The source calls this "a lexer with a small parser, not a C compiler".
+3. **Resolve.** The hub reads the `module`, `import`, and `export` lines and works out the module graph. For each file it works out what the file can see, creates template instances, and checks signatures against the items the scanner found.
+4. **Emit.** One header, `mod.h`, declares everything the modules export. Each module is wrapped in a preprocessor gate that's true only for the files that can see it. The build files and the signatures go in `.automod/`.
+
+## The C limitations, and what automod does about them
+
+| C doesn't have | What automod does |
+|---|---|
+| Modules. Headers are textual, and the include order matters. | One header holds every module. Each file sees its own part, chosen by `#if` gates. |
+| Generics. | The template's tokens are copied, with the arguments substituted. The C preprocessor names each instance by token pasting. |
+| Type inference. | Each instance is named where it's called, and an operation is dispatched by the type of its argument. |
+| Namespaces. Every name is global. | Each module's names carry its prefix. A template's names are renamed for each instance. |
+| A way to test which module a file is, or what it imports. | Macro existence. `CMOD_EQ` is true when a macro with a given name is defined. |
+| Macros with an unlimited number of arguments. | An import list is counted with a chain of macros, up to 32 names. |
+| Prototypes, or the knowledge of what's declared where. | The header declares every public name, so no prototypes are needed. |
+| Errors that point at the code you wrote. | Instances carry `#line` directives back to the template. |
+| Build systems that know which header a file depends on. | Each object depends on the signatures of what it sees. |
+
+## Generics without a parser
+
+A template is a module with parameters: `#define module vec, (T: type)`. automod doesn't parse its body. A call such as `vec(int)` makes an instance, and the instance is the template's tokens, copied, with three rewrites:
+
+- a parameter, such as `T`, becomes its argument, `int`;
+- a name the template declares is renamed with the instance's prefix, so `vec_push` becomes `vec_int_push`, and `struct vec` becomes `struct vec_int`;
+- the template's own `#define module` line, and its private defaults, are dropped.
+
+Here is the instance the quickstart's `vec` makes for `int`, as the hub writes it into `mod.h` (trimmed):
+
+```c
+struct vec_int { int *items; int len, cap; };
+
+static inline int vec_int_push(struct vec_int *v, int x) {
+    ...
+}
+```
+
+Why there's no parser:
+
+- **The template doesn't need to be valid C on its own.** `T` is a placeholder, so the text only becomes C after the substitution. Token substitution doesn't care. A parser would have to know that `T` is a type, and it isn't one until the instance.
+- **It's fast.** An instance is one pass over the template's tokens. Nothing is parsed twice, and no tree is built.
+- **The C compiler checks the result.** The instance is ordinary C, so the compiler checks it. The `#line` directives make its errors point at the template, which is what you edit.
+- **Only what's called is made.** A template with no calls produces no code.
+
+The costs are real. A template's declared names must start with the template's name, because that prefix is how an instance renames them, and the hub refuses a template whose names don't. The parameters are types only. A template's body is checked only when an instance of it is compiled.
+
+The names come from two places. The scanner finds the names the template declares, and the C preprocessor makes the call `vec(int)` turn into `vec_int`. automod writes that macro into the header:
+
+```c
+#define vec(T) vec_##T
+```
+
+So automod copies the code, and the preprocessor names it. Neither one knows the types.
+
+## Associated functions
+
+`vec_push` is an associated function of `vec`, and it's an ordinary declared name, renamed for each instance: `vec_int_push`, `vec_double_push`. With `dispatch=builtin` or `dispatch=c11`, automod also writes one forwarding macro per operation, and that macro picks the instance from the type of the argument that has the template's type.
+
+```c
+#define vec_push(a1, a2) __builtin_choose_expr(__builtin_types_compatible_p(__typeof__(a1), struct vec_double *), vec_double_push, ...)(a1, a2)
+```
+
+C has no type inference, so `vec_push(&nums, 3)` can't know which instance it wants from the call alone. But the compiler does know the type of `&nums` when it compiles the call, and `__builtin_choose_expr` (or `_Generic` with `dispatch=c11`) picks the instance from it. A call with an argument of no known instance type becomes `automod_no_instance`, which the program doesn't link.
+
+## Functors: composition by substitution
+
+A functor is a module with a signature parameter: `#define module Set, (O: Ordered)`. Applying it, `Set(IntOrd)`, is the same operation as a template call, with a difference: the argument is a module, not a type.
+
+- A parameter's name, used as a prefix, is replaced by the argument's name. `O_t` becomes `IntOrd_t`, and `O_compare` becomes `IntOrd_compare`.
+- The functor's import list is rewritten the same way. The instance's `O` becomes an import of `IntOrd`, so it sees `IntOrd`, and nothing else is imported for it.
+- The argument is checked against the signature. The hub compares the names and the types of the items the scanner found in `IntOrd` with those of `Ordered`, and reports the line where they disagree.
+- `#define IntSet Set(IntOrd)` names the instance. The hub reads the alias from the `#define`, so the instance's functions are `IntSet_insert` and so on, and the alias is local to the file that writes it.
+
+## Visibility is preprocessor state
+
+The header is the same for every file in the project. Each file's view is chosen by the preprocessor, from the `module` and `import` lines the file wrote before it included `mod.h`. Each module's declarations are wrapped like this (from the quickstart's `mod.h`, trimmed):
+
+```c
+#if CMOD_EQ(CMOD_THIS, odd) || CMOD_HAS(odd, import)
+#ifndef CMOD_PUB_odd
+#define CMOD_PUB_odd
+...
+#endif
+#endif
+```
+
+The condition is built from four parts, all defined in the header:
+
+- **`CMOD_THIS`** is the module the current file says it is. It's made by `CMOD_MOD_NAME`, which takes the first argument of a macro call and ignores the rest, so `vec, (T: type)` gives `vec`.
+- **`CMOD_EQ(a, b)`** pastes its arguments into a name, `CMOD_EQ__a_b`. The header defines that name as `1` only when `a` and `b` are the same module. So a name comparison is a test for whether a macro exists, which the preprocessor can do and C can't.
+- **`CMOD_HAS(m, import)`** is true when the file's import list names `m`. The import list is the value of the user's `import` macro, a tuple such as `(even, odd)`. `CMOD_STRIP` removes the parentheses, and a chain of `CMOD_O1`, `CMOD_O2`, and so on, sized by counting the arguments with `CMOD_N`, tests each name in turn. The chain's length is the reason for the limit of 32 imports per file.
+- **Exports** are gates too. A module's gate also includes the gates of the modules that export it, so importing an exporter makes the modules it exports visible.
+
+The header also guards itself:
+
+- A file that includes `mod.h` without defining `module` first gets an `#error`.
+- A file with no `import` line gets an empty one. The header defines `import` as `()` when `module` is defined and `import` isn't. That's the `CMOD_AUTO_IMPORT` default.
+- The header `#undef`s `module`, `import`, and `export`, and in a project with vendored packages `package` too, so your own code can use those names after including it.
+
+## Macros are data
+
+Each automod keyword is a macro, and its value is a token stream the hub reads: `#define module vec, (T: type)`, `#define import (even, odd)`, `#define export (geom)`, `#define signature Ordered`. The lexer keeps each directive as a single token, so the hub can read the arguments however it likes, including the comma form that separates a module's name from its parameters.
+
+Because these are real macros, the same lines work in an editor. clangd, or any C preprocessor, reads `#define import (even, odd)` as an ordinary macro that nothing uses. A template is therefore valid C to the editor as well, with the default `#define T int` in its private region, so the editor can parse and check the file.
+
+`package(NAME)` in an import list is a marker token. In a project with vendored packages, the header defines `package(P)` as `CMOD_PKG_P`, and each module of the package tests that one marker. A whole package is one test, however many modules it has.
+
+## One header, many views
+
+The header is one file, so every translation unit reads the same text, and the gates decide what each one gets. A file that imports `odd` gets `odd`'s declarations, and a file that imports nothing sees only its own module. The compiler never sees a declaration the file can't use, so a missing import is an error at the call site, which is the place to fix it.
+
+The header also keeps each module's code once. Each module has a `CMOD_PUB_<name>` guard, so a module is defined once per translation unit even when several gates are true.
+
+## Building only what changed
+
+Each module writes its public surface to a signature file, `.automod/mods/<name>.pub.sig`, or to a fragment with `fragments=on`. The object for a file depends on the signature files of the modules it sees, which the hub works out from the imports and exports. So:
+
+- An edit that changes only a function's body recompiles that file.
+- An edit that changes a public declaration recompiles the files that see it, and no others.
+
+Templates and packages would need one dependency per instance, so the hub hashes each group's signatures into a stamp and depends on the stamp instead. [Stamps](build.md#stamps) has the details.
+
+## The editor
+
+The language server runs the same hub on the unsaved buffers, and writes the same header. On POSIX systems it regenerates in a forked child, so the child's memory goes away with it, and a failure there doesn't take the server down. On Windows it regenerates in the server's own process, and a failure jumps back to the server.
+
+Go-to-definition doesn't read the header. The hub also writes a symbol table, `.automod/mod.h.symbols`, with one line per name: the name, its file, and its line. The server answers from that table, so a definition lands in your source, and never in the generated header. An instance's name answers with the template's line, because the table records the template.
+
+## Two preprocessors
+
+`--cpp=local`, the default, is automod's own preprocessor. It expands macros with hide sets, the standard way to stop a macro from expanding itself, and it evaluates `#if`. It reads your project's headers, and not the system's.
+
+`--cpp=cc` runs the system preprocessor once, as `cc -E -DAUTOMOD_SCAN`, over the module files. `AUTOMOD_SCAN` is defined for that run, and the header puts its body under `#ifndef AUTOMOD_SCAN`, so the scan sees your code and none of automod's own macros.
+
+## Renaming and vendoring
+
+`automod rename` is the same machinery pointed at a package. The lexer and the scanner find every name the package declares, and the renamer rewrites those identifiers with a prefix. The copies differ from the originals only in identifiers. The tests check that with clang's AST: the AST of each renamed file must equal the AST of the original with the same renames applied, and the text must differ only where an identifier does.
+
+## Limits
+
+These come from the design, and each one is listed in [language.md](language.md#limits) too.
+
+- It's not a C compiler. It doesn't parse expressions or types, and it doesn't handle K&R function definitions. A declaration the scanner can't classify is an error, not a guess.
+- A file can import at most 32 modules by name, because of the length of the macro chain.
+- A template's declared names must start with the template's name.
+- A module that asserts a signature can't include `mod.h`. The assertion reads as a macro call in a compiled file, and that breaks the gates.
+- Instances are checked when they're compiled, not when the template is written.
+
+## Where to look
+
+Start at the banners in `automod.c`:
+
+- `lexer`, for the tokens and the private markers;
+- `module model`, for the items the scanner finds;
+- `preprocessing`, for `--cpp=local`, the hide sets, and `#if`;
+- `parametric modules`, for templates, signatures, and functors;
+- `hub mode`, for the header, the gates, and the dispatch macros;
+- `build files`, for the make, ninja, cmake, meson, just, and json writers;
+- `language server`, for the editor's regeneration and its lookups;
+- `renaming` and `vendoring`, for `automod rename` and the vendored copies.

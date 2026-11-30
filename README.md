@@ -239,6 +239,7 @@ int main(void) {
 | [**Configuration**](doc/config.md) | Every `automod.conf` key, the commands, and the flags |
 | [**Vendored packages**](doc/vendor.md) | Using another automod package from source, with your own prefix |
 | [**Performance**](doc/performance.md) | Hub, editor, memory, and unity measurements |
+| [**Internals**](doc/internals.md) | How it works: the preprocessor tricks, the scanner, and what C doesn't give us |
 
 ## Examples
 
