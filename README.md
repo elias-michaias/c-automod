@@ -36,14 +36,14 @@ cc -std=c99 -Wpedantic -Wall -Wextra -o app main.c even.c odd.c sets.c intord.c
 ```
 
 ```
-1 1
+1 1 7
 2 ints, 1 doubles, first 3
 2 distinct
 ```
 
 ### Dependencies that just work
 
-Modules can depend on each other, even in a cycle. Each file names its module and its imports, and any function can call any function its module can see, in any file and in any order. There are no prototypes to write. Here `even` and `odd` import each other:
+Modules can depend on each other, even in a cycle. Each file names its module and its imports, and the header declares every function, so any function can call any function its module can see. That holds across files, and within one file too: a function can call one that's defined further down. Here `even` and `odd` import each other, and `odd.c` calls `steps`, which is defined below the function that calls it:
 
 ```c
 /* even.c */
@@ -61,7 +61,14 @@ int is_even(int n) { return n == 0 ? 1 : is_odd(n - 1); }
 #include "mod.h"
 
 int is_odd(int n) { return n == 0 ? 0 : is_even(n - 1); }
+
+/* steps is defined below the function that calls it */
+int odd_steps(int n) { return is_odd(n) ? steps(n) : -1; }
+
+int steps(int n) { return n <= 0 ? 0 : 1 + steps(n - 1); }
 ```
+
+The order doesn't matter, either way. The hub takes the files in any order, and an import list can name its modules in any order. `main.c` below lists its imports out of order.
 
 ### Generic modules
 
@@ -183,7 +190,7 @@ int count_distinct(void) {
 ```c
 /* main.c */
 #define module app
-#define import (even, odd, vec, sets)
+#define import (sets, even, vec, odd)
 #include "mod.h"
 #include <stdio.h>
 
@@ -194,7 +201,7 @@ int main(void) {
     vec_push(&nums, 4);
     vec_push(&reals, 2.5);    /* picks vec_double_push */
 
-    printf("%d %d\n", is_even(10), is_odd(7));
+    printf("%d %d %d\n", is_even(10), is_odd(7), odd_steps(7));
     printf("%d ints, %d doubles, first %d\n", nums.len, reals.len, nums.items[0]);
     printf("%d distinct\n", count_distinct());
     return 0;

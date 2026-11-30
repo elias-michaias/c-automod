@@ -1,6 +1,6 @@
 /* main.c */
 #define module app
-#define import (even, odd, vec, sets)
+#define import (sets, even, vec, odd)
 #include "mod.h"
 #include <stdio.h>
 
@@ -11,7 +11,7 @@ int main(void) {
     vec_push(&nums, 4);
     vec_push(&reals, 2.5);    /* picks vec_double_push */
 
-    printf("%d %d\n", is_even(10), is_odd(7));
+    printf("%d %d %d\n", is_even(10), is_odd(7), odd_steps(7));
     printf("%d ints, %d doubles, first %d\n", nums.len, reals.len, nums.items[0]);
     printf("%d distinct\n", count_distinct());
     return 0;
