@@ -77,8 +77,7 @@ def run(p):
 
     # a body change in the package: the package's copy alone
     settle()
-    util = p.path('vendor/foo/util.c')
-    util.write_text(util.read_text().replace('add_int(x, x)', 'add_int(x, x) + 0'))
+    p.write('vendor/foo/util.c', p.read('vendor/foo/util.c').replace('add_int(x, x)', 'add_int(x, x) + 0'))
     p.hub('app.c', 'mid.c', 'plain.c', 'run.c')
     expect_rebuilt(p, '.automod/vendor/lib/util.o ')
     p.run(['make', '-s'])
@@ -86,7 +85,7 @@ def run(p):
 
     # a new public function: the package's signature changes, so its importers rebuild
     settle()
-    util.write_text(util.read_text() + 'int extra(void) { return 9; }\n')
+    p.write('vendor/foo/util.c', p.read('vendor/foo/util.c') + 'int extra(void) { return 9; }\n')
     p.hub('app.c', 'mid.c', 'plain.c', 'run.c')
     expect_rebuilt(p, '.automod/vendor/lib/util.o app.o mid.o run.o ')
     p.run(['make', '-s'])
@@ -130,12 +129,12 @@ def run(p):
         ('#define module bad\n#define import (package())\n#include "mod.h"\n', 'package takes a package name'),
         ('#define module bad\n#define export (package(lib))\n#include "mod.h"\n', 'export of package lib needs'),
     ]:
-        bad.write_text(text)
+        p.write('bad.c', text)
         refused(p, ['bad.c'], msg)
         bad.unlink()
     p.write('vendor/empty/only.h', 'int nothing;\n')
     p.write('automod.conf', 'out=mod.h\nvendor.lib=vendor/foo\nvendor.empty=vendor/empty\n')
-    bad.write_text('#define module bad\n#define import (package(empty))\n#include "mod.h"\n')
+    p.write('bad.c', '#define module bad\n#define import (package(empty))\n#include "mod.h"\n')
     refused(p, ['bad.c'], 'package empty has no modules')
     bad.unlink()
     p.write('automod.conf', 'out=mod.h\nvendor.lib=vendor/foo\n')

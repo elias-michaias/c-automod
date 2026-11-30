@@ -93,10 +93,10 @@ def run(p):
     multi = harness.Project(None, 'lsp-vendor-multi')
     for proj, extra in (('a', ''), ('b', 'int b_only(void) { return 2; }\n')):
         copy_pkg(multi.dir, f'{proj}/vendor/foo')
-        util = multi.path(proj, 'vendor/foo/util.c')
         if extra:
-            util.write_text(util.read_text().replace('return add_int(x, x); }', 'return add_int(x, x) + 1; }')
-                            + extra)
+            util = f'{proj}/vendor/foo/util.c'
+            multi.write(util, multi.read(util).replace('return add_int(x, x); }', 'return add_int(x, x) + 1; }')
+                        + extra)
         multi.write(f'{proj}/automod.conf', 'out=mod.h\nvendor.lib=vendor/foo\n')
     multi.write('a/app.c', '#define module app\n#define import (lib_util)\n#include "mod.h"\n'
                 'int a_run(void) { return lib_twice(4); }\n')

@@ -54,9 +54,8 @@ def run(p):
     p.note('vendor: copies built and run ok')
 
     # an edit to the package reaches the next run
-    util = p.path('vendor/foo/util.c')
-    util.write_text(util.read_text().replace('int twice(int x) { return add_int(x, x); }',
-                                             'int twice(int x) { return add_int(x, x) + x; }'))
+    p.write('vendor/foo/util.c', p.read('vendor/foo/util.c').replace(
+        'int twice(int x) { return add_int(x, x); }', 'int twice(int x) { return add_int(x, x) + x; }'))
     p.hub('app.c', 'run.c')
     p.check(build_and_run(p) == '19', 'an upstream edit should print 19')
     p.note('vendor: upstream edit reached the copy ok')
@@ -125,9 +124,9 @@ def run(p):
     multi = 'multi'
     copy_pkg(p, p.path(multi, 'a/vendor/foo'))
     copy_pkg(p, p.path(multi, 'b/vendor/foo'))
-    util_b = p.path(multi, 'b/vendor/foo/util.c')
-    util_b.write_text(util_b.read_text().replace('return add_int(x, x); }', 'return add_int(x, x) + 1; }')
-                      + 'int b_only(void) { return 2; }\n')
+    util_b = f'{multi}/b/vendor/foo/util.c'
+    p.write(util_b, p.read(util_b).replace('return add_int(x, x); }', 'return add_int(x, x) + 1; }')
+            + 'int b_only(void) { return 2; }\n')
     config(p, 'out=mod.h\nvendor.lib=vendor/foo\n', folder=f'{multi}/a')
     config(p, 'out=mod.h\nvendor.lib=vendor/foo\n', folder=f'{multi}/b')
     config(p, 'out=mod.h\n', folder=f'{multi}/a/inner')
