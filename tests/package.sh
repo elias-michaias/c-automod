@@ -68,6 +68,8 @@ expect_rebuilt() {
   got=$(rebuilt)
   if [ "$got" != "$1" ]; then
     echo "package: rebuilt [$got], expected [$1]"
+    make -n -d 2>&1 | grep 'newer than target' | head -20
+    ls -l --full-time mods stamps 2>/dev/null
     exit 1
   fi
 }
