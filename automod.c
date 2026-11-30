@@ -225,6 +225,8 @@ typedef struct {
   size_t len, off;
   int line;
   const struct HSet *hs; /* preprocessor: macros this token may not expand again */
+  const char *doc; /* doc comment immediately before this token, if any */
+  size_t doclen;
 } Tok;
 
 static int tis(const Tok *t, const char *s) {
@@ -259,12 +261,25 @@ static size_t skipblock(const char *s, size_t n, size_t j) { /* j after "/ *" */
   return (j + 1 < n) ? j + 2 : n;
 }
 
+/* doc comments start with two stars (or a bang), or with three slashes */
+static int doc_comment_at(const char *s, size_t n, size_t i) {
+  if (s[i + 1] == '*') {
+    if (i + 2 >= n || (s[i + 2] != '*' && s[i + 2] != '!'))
+      return 0;
+    return !(s[i + 2] == '*' && i + 3 < n && s[i + 3] == '/');
+  }
+  if (i + 2 >= n || s[i + 2] != '/')
+    return 0;
+  return !(i + 3 < n && s[i + 3] == '/');
+}
+
 static Tok *lex(const char *s, size_t n, size_t *cnt) {
   Tok *v = NULL;
   size_t nv = 0, cv = 0, i = 0, j;
   int ws = 0, bol = 1, flag = F_NONE;
   size_t lpos = 0;
-  int line = 1;
+  int line = 1, has_doc = 0;
+  const char *dstart = NULL, *dend = NULL;
   while (i < n) {
     unsigned char c = (unsigned char)s[i];
     Tok t;
@@ -291,6 +306,12 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
         j = i + 2;
         while (j < n && s[j] != '\n')
           j++;
+      }
+      if (doc_comment_at(s, n, i)) {
+        if (!has_doc)
+          dstart = s + i;
+        has_doc = 1;
+        dend = s + j;
       }
       if (bol) {
         if (has(s + i, j - i, "-- private") || has(s + i, j - i, "cmod:private"))
@@ -361,6 +382,9 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
         line++;
     t.line = line;
     t.hs = NULL;
+    t.doc = has_doc ? dstart : NULL;
+    t.doclen = has_doc ? (size_t)(dend - dstart) : 0;
+    has_doc = 0;
     t.s = s + i;
     t.len = j - i;
     t.off = i;
@@ -447,12 +471,46 @@ static void cs_pop(CS *cs) {
   if (cs->n)
     free(cs->c[--cs->n].p);
 }
-static void add_item(Mod *m, int kind, const CS *cs, const char *s, size_t n) {
+static void put_c_string(Buf *b, const char *s) {
+  bputc(b, '"');
+  for (; *s; s++) {
+    if (*s == '"' || *s == '\\')
+      bputc(b, '\\');
+    bputc(b, *s);
+  }
+  bputc(b, '"');
+}
+
+/* line > 0 emits "#line" so the header's errors and tools point at the source */
+static void add_item(Mod *m, int kind, const CS *cs, const char *s, size_t n,
+                     const Tok *at) {
   Buf o = {0};
   Item it;
   int k;
   for (k = 0; k < cs->n; k++)
     bput(&o, cs->c[k].p, cs->c[k].n);
+  if (at && at->line > 0) {
+    /* the doc block, when present, is written right before the declaration and
+     * takes its own lines; start the #line count that many lines earlier */
+    char nb[32];
+    int dl = 0, ln;
+    if (at->doc) {
+      size_t q;
+      for (q = 0; q < at->doclen; q++)
+        if (at->doc[q] == '\n')
+          dl++;
+      dl++;
+    }
+    ln = at->line - dl;
+    snprintf(nb, sizeof nb, "#line %d ", ln < 1 ? 1 : ln);
+    bputs(&o, nb);
+    put_c_string(&o, m->path);
+    bputc(&o, '\n');
+  }
+  if (at && at->doc) {
+    bput(&o, at->doc, at->doclen);
+    bputc(&o, '\n');
+  }
   bput(&o, s, n);
   if (!n || s[n - 1] != '\n')
     bputc(&o, '\n');
@@ -578,7 +636,7 @@ static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
   bputc(&o, ';');
   if (t[a].flag != F_PRIV)
     collect_tags(m, t, a, b);
-  add_item(m, I_BODY, cs, o.p, o.n);
+  add_item(m, I_BODY, cs, o.p, o.n, &t[a]);
   m->it[m->nit - 1].priv = t[a].flag == F_PRIV;
   free(o.p);
 }
@@ -664,7 +722,7 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
     {
       Buf tb = {0};
       emit_toks(&tb, t, a, semi + 1, 0);
-      add_item(m, I_BODY, cs, tb.p, tb.n);
+      add_item(m, I_BODY, cs, tb.p, tb.n, &t[a]);
     }
     it = &m->it[m->nit - 1];
     it->priv = t[a].flag == F_PRIV;
@@ -702,7 +760,7 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
   bputc(&o, ';');
   if (t[a].flag != F_PRIV)
     collect_tags(m, t, a, b);
-  add_item(m, I_BODY, cs, o.p, o.n);
+  add_item(m, I_BODY, cs, o.p, o.n, &t[a]);
   m->it[m->nit - 1].priv = t[a].flag == F_PRIV;
   free(o.p);
 }
@@ -749,7 +807,7 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
           stem_eq(inc.name, m->path))
         m->own_hdr = 1;
       PUSH(m->inc, m->ninc, m->cinc, inc);
-      add_item(m, I_INC, cs, k->s, k->len);
+      add_item(m, I_INC, cs, k->s, k->len, NULL);
       if (inc.quoted)
         m->it[m->nit - 1].inc = inc.name;
     }
@@ -803,7 +861,7 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         m->fid = xstrndup(s2, (size_t)(r - s2));
     } else if (k->flag != F_PRIV) {
       /* public macros are part of the module's interface */
-      add_item(m, I_MACRO, cs, k->s, k->len);
+      add_item(m, I_MACRO, cs, k->s, k->len, k);
       m->it[m->nit - 1].def1 = xstrndup(q, nl);
     }
   } else if (IS("undef")) {
@@ -1050,6 +1108,8 @@ static Tok make_str(const char *text, size_t n, const Tok *at) {
   t.kind = T_STR;
   t.flag = F_NONE;
   t.ws = 1;
+  t.doc = NULL;
+  t.doclen = 0;
   t.s = buf;
   t.len = n;
   t.off = at->off;
@@ -1151,6 +1211,8 @@ static void subst(Pp *pp, const Macro *m, TV *args, const Tok *at,
       c.off = at->off;
       c.line = at->line;
       c.flag = F_NONE;
+      c.doc = NULL;
+      c.doclen = 0;
       emit_one(out, c, paste, hs);
       paste = 0;
     }
@@ -1216,6 +1278,8 @@ static void expand_all(Pp *pp, const Tok *in, size_t n, TV *out) {
       if (rep.n) {
         rep.v[0].flag = t.flag;
         rep.v[0].ws = t.ws;
+        rep.v[0].doc = t.doc;
+        rep.v[0].doclen = t.doclen;
       }
       push_rep(&s, &rep);
       continue;
@@ -1328,6 +1392,8 @@ static Tok numtok(const char *v, const Tok *at) {
   t.kind = T_NUM;
   t.flag = F_NONE;
   t.ws = 1;
+  t.doc = NULL;
+  t.doclen = 0;
   t.s = v;
   t.len = strlen(v);
   t.off = at->off;
@@ -1532,9 +1598,11 @@ static void preprocess_cc(Mod *ms, size_t n, const char *hubdir) {
   TV *tvs;
   size_t *plen;
   char **priv;
+  const char ***dptr;
+  size_t **dlen;
   int curm = -1, curline = 0;
 
-  bfmt(&cmd, "cc -E -x c -I'%s' %s", hubdir, g_cppflags);
+  bfmt(&cmd, "cc -E -x c -DAUTOMOD_SCAN -I'%s' %s", hubdir, g_cppflags);
   for (k = 0; k < n; k++)
     bfmt(&cmd, " '%s'", ms[k].path);
   f = popen(cmd.p, "r");
@@ -1548,7 +1616,9 @@ static void preprocess_cc(Mod *ms, size_t n, const char *hubdir) {
   tvs = calloc(n ? n : 1, sizeof *tvs);
   plen = calloc(n ? n : 1, sizeof *plen);
   priv = calloc(n ? n : 1, sizeof *priv);
-  if (!tvs || !plen || !priv)
+  dptr = calloc(n ? n : 1, sizeof *dptr);
+  dlen = calloc(n ? n : 1, sizeof *dlen);
+  if (!tvs || !plen || !priv || !dptr || !dlen)
     die("out of memory", NULL);
   for (k = 0; k < n; k++) {
     size_t i, maxl = 0;
@@ -1557,9 +1627,16 @@ static void preprocess_cc(Mod *ms, size_t n, const char *hubdir) {
         maxl = (size_t)ms[k].tok[i].line;
     plen[k] = maxl + 2;
     priv[k] = calloc(plen[k], 1);
-    for (i = 0; i < ms[k].ntok; i++)
+    dptr[k] = calloc(plen[k], sizeof **dptr);
+    dlen[k] = calloc(plen[k], sizeof **dlen);
+    for (i = 0; i < ms[k].ntok; i++) {
       if (ms[k].tok[i].flag == F_PRIV)
         priv[k][ms[k].tok[i].line] = 1;
+      if (ms[k].tok[i].doc) {
+        dptr[k][ms[k].tok[i].line] = ms[k].tok[i].doc;
+        dlen[k][ms[k].tok[i].line] = ms[k].tok[i].doclen;
+      }
+    }
   }
 
   for (p = 0; p < ob.n;) {
@@ -1589,6 +1666,10 @@ static void preprocess_cc(Mod *ms, size_t n, const char *hubdir) {
         t.line = curline;
         if (i == 0 && (size_t)curline < plen[curm] && priv[curm][curline])
           t.flag = F_PRIV;
+        if (i == 0 && (size_t)curline < plen[curm] && dptr[curm][curline]) {
+          t.doc = dptr[curm][curline];
+          t.doclen = dlen[curm][curline];
+        }
         TVPUSH(&tvs[curm], t);
       }
       curline++;
@@ -1859,6 +1940,37 @@ static void append_aliased(Buf *o, const char *text, const Mod *ms, size_t lo,
   const char *p = text;
   int after_tag = 0;
   while (*p) {
+    if (p[0] == '/' && p[1] == '*') {
+      const char *st = p;
+      p += 2;
+      while (*p && !(p[0] == '*' && p[1] == '/'))
+        p++;
+      if (*p)
+        p += 2;
+      bput(o, st, (size_t)(p - st));
+      continue;
+    }
+    if (p[0] == '/' && p[1] == '/') {
+      const char *st = p;
+      while (*p && *p != '\n')
+        p++;
+      bput(o, st, (size_t)(p - st));
+      continue;
+    }
+    if (*p == '"' || *p == '\'') {
+      const char *st = p;
+      char q = *p++;
+      while (*p && *p != q) {
+        if (*p == '\\' && p[1])
+          p++;
+        p++;
+      }
+      if (*p)
+        p++;
+      bput(o, st, (size_t)(p - st));
+      after_tag = 0;
+      continue;
+    }
     if (idstart((unsigned char)*p)) {
       const char *s = p;
       const Alias *al;
@@ -2110,6 +2222,9 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
     dir = xstrdup(".");
   }
 
+  /* The system-preprocessor scan (--cpp=cc) defines AUTOMOD_SCAN, so the hub
+   * expands to nothing and its #line directives don't reach the scan. */
+  bputs(&h, "#ifndef AUTOMOD_SCAN\n");
   bputs(&h, "/* generated by automod hub - do not edit.\n"
             " * In each file:  #define module <name>   [#define import (<a>, "
             "<b>)]   #include \"");
@@ -2196,6 +2311,7 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
        "#error \"automod: #define %s <name> before including %s\"\n#endif\n"
        "#if defined(__GNUC__)\n#pragma GCC diagnostic pop\n#endif\n",
        g_mname, g_iname, g_mname, g_hub);
+  bputs(&h, "#endif /* AUTOMOD_SCAN */\n");
   write_str(out, &h);
 
   bputs(&d, "# generated by automod hub - do not edit\n");
@@ -2328,15 +2444,15 @@ int main(int argc, char **argv) {
 
   if (g_cpp == CPP_CC) {
     const char *hubdir = !strcmp(cmd, "hub") ? dirof(out) : "";
-    FILE *hf = !strcmp(cmd, "hub") ? fopen(out, "r") : NULL;
-    if (!strcmp(cmd, "hub") && hf == NULL) {
-      hf = fopen(out, "w");
+    /* An old header next to the sources would be read by the scan, so an empty
+     * placeholder replaces it first; the real header is written after the scan. */
+    if (!strcmp(cmd, "hub")) {
+      FILE *hf = fopen(out, "w");
       if (hf) {
         fputs("/* placeholder until automod hub writes this file */\n", hf);
         fclose(hf);
       }
-    } else if (hf)
-      fclose(hf);
+    }
     preprocess_cc(ms, n, *hubdir ? hubdir : ".");
   } else {
     for (k = 0; k < n; k++)

@@ -32,6 +32,8 @@ automod lsp                                   stub, not implemented
 
 - C is public by default: every non-`static` function, global, typedef, struct, union, and enum is exported.
 - A line comment `// -- private` directly above a declaration keeps it out of the generated header.
+- Doc comments (`/** */`, `/*! */`, and `///`) directly above a public declaration, type, or macro are copied into `module.h` just above it, so editors show them on hover.
+- Every copied item is preceded by `#line <origin line> "<origin file>"`, so compiler errors and tools point at the source file, not the header.
 - Macros are part of the interface too. A `#define` in a module's own file is copied into the header under the same `#if` context, so importers see it. `#define module`, `#define import`, and `#define fileid` are the only exceptions. A macro later `#undef`'d in its file is not exported.
 - Type bodies (`struct`/`typedef`/`enum`) are emitted into every file that does not define them. A file that defines types other files use by value declares `#define fileid <name>` before `#include "module.h"`. Its types' bodies are then emitted into every other file of the project. Without `fileid`, a file's types are visible only to importers of its module. Bodies are sorted so a type comes after the types it uses by value.
 - `fileid` names must be unique across the project. `fileid` is a macro in that file, so do not use `fileid` as an identifier there.
