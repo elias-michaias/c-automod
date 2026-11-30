@@ -1,6 +1,6 @@
 <p align="center">
   <h1 align="center">c-automod</h1>
-  <p align="center">A module system for C. Forget about forward declarations, include order, and package collisions. Stop missing out on generics, interfaces, and module composition.</p>
+  <p align="center">A module system for C. Forget about forward declarations, include order, and package collisions. Stop missing out on encapsulation, generics, interfaces, and module composition.</p>
 </p>
 
 <p align="center">
@@ -20,7 +20,7 @@
 
 ---
 
-automod is a module system for C. Each file says which module it belongs to and what it imports, and automod writes one `mod.h` that declares everything the project exports. There are no prototypes to keep in sync and no per-module headers. On top of that, it adds generics, interfaces, and functors, the parts C never had.
+automod is a module system for C. Each file says which module it belongs to and what it imports, and automod writes one `mod.h` that declares everything the project exports. There are no prototypes to keep in sync and no per-module headers. On top of that, it adds generics, interfaces, and functors in good ole C.
 
 ## Quick start
 
