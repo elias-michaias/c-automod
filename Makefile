@@ -18,11 +18,11 @@ test: automod
 	./example/c99/app
 	rm -f $(C99_SRCS:.c=.o) example/c99/app
 
-# example/c11: --typedefs=c11, the header repeats identical typedefs, which C11
-# allows. Built as C99 without -Wpedantic, the way a user would opt in.
+# example/c11: --typedefs=c11, the header repeats identical typedefs, which C11 allows.
+# Built as C11 with -Wpedantic -Werror: as C99, clang rejects the repeat (see doc/language.md).
 test-c11: automod
 	./automod hub --typedefs=c11 -o example/c11/mod.h $(C11_SRCS)
-	for f in $(C11_SRCS); do $(CC) -std=c99 -Wall -Wextra -Werror -O2 -Iexample/c11 -c $$f -o $${f%.c}.o || exit 1; done
+	for f in $(C11_SRCS); do $(CC) -std=c11 -Wpedantic -Wall -Wextra -Werror -O2 -Iexample/c11 -c $$f -o $${f%.c}.o || exit 1; done
 	$(CC) -o example/c11/app $(C11_SRCS:.c=.o)
 	./example/c11/app
 	rm -f $(C11_SRCS:.c=.o) example/c11/app

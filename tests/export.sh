@@ -66,10 +66,8 @@ fi
 
 # a template exported by a module: its instance is visible to the module's importers
 mkdir functor
-cp /home/elias/Projects/c-automod/tests/functor/ordered.c \
-   /home/elias/Projects/c-automod/tests/functor/setS.c \
-   /home/elias/Projects/c-automod/tests/functor/intord.c \
-   /home/elias/Projects/c-automod/tests/functor/set.c functor/
+cp "$here"/functor/ordered.c "$here"/functor/setS.c "$here"/functor/intord.c \
+   "$here"/functor/set.c functor/
 cat > functor/lib.c << 'EOF'
 #define module lib
 #define import (Set, IntOrd)

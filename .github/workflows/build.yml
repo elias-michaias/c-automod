@@ -34,9 +34,12 @@ jobs:
       - name: Name the tools the tests call (Windows)
         if: matrix.os == 'windows-latest'
         run: |
-          # the tests call cc and python3; MSYS2 installs them as gcc and python
-          cp "$(which gcc)" "$(dirname "$(which gcc)")/cc.exe"
-          cp "$(which python)" "$(dirname "$(which python)")/python3.exe"
+          # the tests call cc and python3; MSYS2 installs gcc and python, and may already
+          # provide the names
+          command -v cc >/dev/null || cp "$(which gcc)" "$(dirname "$(which gcc)")/cc.exe"
+          command -v python3 >/dev/null || cp "$(which python)" "$(dirname "$(which python)")/python3.exe"
+          cc --version | head -1
+          python3 --version
 
       - name: Build
         run: make CC=gcc
