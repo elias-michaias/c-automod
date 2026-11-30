@@ -94,20 +94,14 @@ else
   echo "build: meson not installed, skipped"
 fi
 
-# bazel: the BUILD.bazel is written; bazel itself isn't run here, so only its contents are checked
-printf 'out=mod.h\ntemplates=source\nunity=on\nunity_group=1\nbuild=bazel\n' > automod.conf
-"$exe" hub vec.c app.c main.c
-grep -q 'name = "automod"' BUILD.bazel
-grep -q 'textual_hdrs' BUILD.bazel
-grep -q 'load("@rules_cc//cc:defs.bzl"' BUILD.bazel
-echo "build: bazel file written"
-
-# a file of the user's with the same name is never replaced
-printf '# mine\n' > BUILD.bazel
+# a meson file of the user's is never replaced
+printf 'out=mod.h\ntemplates=source\nunity=on\nunity_group=1\nbuild=meson\n' > automod.conf
+mkdir -p automod
+printf '# mine\n' > automod/meson.build
 ! "$exe" hub vec.c app.c main.c 2>/dev/null
-grep -q '^# mine$' BUILD.bazel
-rm BUILD.bazel
-echo "build: a bazel file of the user's is kept"
+grep -q '^# mine$' automod/meson.build
+rm -rf automod
+echo "build: a meson file of the user's is kept"
 
 printf 'out=mod.h\ntemplates=source\nunity=on\nunity_group=1\nbuild=json\n' > automod.conf
 printf '# my own deps file\n' > deps.mk

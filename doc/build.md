@@ -20,13 +20,12 @@ Compile the module files only. A template's or signature's file isn't a program.
 | `ninja` | `automod.ninja` | ninja, through `subninja` |
 | `cmake` | `automod.cmake` | CMake, through `include` |
 | `meson` | `automod/meson.build` | Meson, through `subdir` |
-| `bazel` | `BUILD.bazel` | Bazel, as a `cc_library` |
 | `just` | `automod.just` | just, through `import` |
 | `json` | `automod.json` | any other tool, or a script that writes its own rules |
 
-Automod writes and removes these files on each run. A format you leave out is removed on the next run. The Meson and Bazel files are never replaced if you wrote them yourself, and the run stops before it writes anything.
+Automod writes and removes these files on each run. A format you leave out is removed on the next run. The Meson file is never replaced if you wrote it yourself, and the run stops before it writes anything.
 
-Tested with GNU make, ninja, CMake, Meson 1.11, and just 1.59. Bazel isn't installed in the test environment, so its file is only checked for its contents. Treat Bazel as the least proven format.
+Tested with GNU make, ninja, CMake, Meson 1.11, and just 1.59.
 
 ### make
 
@@ -69,19 +68,6 @@ executable('app', dependencies: dependency('automod'))
 
 `subdir('automod')` defines the sources and the include folder, and `dependency('automod')` is what targets use. If some of your sources aren't module files, add them to the `executable` line: `executable('app', 'main.c', dependencies: dependency('automod'))`.
 
-### Bazel
-
-Bazel needs `rules_cc` for `cc_library`. Add `bazel_dep(name = "rules_cc", version = "...")` to `MODULE.bazel`, with a version you use. Then depend on the generated library from a `BUILD.bazel`:
-
-```starlark
-cc_binary(
-    name = "app",
-    deps = ["//:automod"],  # or the label of the folder automod wrote into
-)
-```
-
-The generated `cc_library` is named `automod`, and it exports its folder, so other packages can `#include "mod.h"`. Every module file has to be in that folder's package. A subfolder with its own `BUILD` file isn't part of the library.
-
 ### just
 
 ```just
@@ -115,8 +101,6 @@ Make, ninja, and just record those per-module dependencies. CMake and Meson make
 |---|---|---|
 | body only | `foo` | `foo` |
 | public (a new declaration) | `foo`, `bar` | all four |
-
-Bazel wasn't run, but its library lists every header as an input to each compile, so expect the CMake and Meson behavior.
 
 The cost of a rebuild is the cost of the objects it recompiles. Compile times for specific projects are in [performance.md](performance.md).
 

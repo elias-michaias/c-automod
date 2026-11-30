@@ -22,9 +22,9 @@ A bad value for a key is an error, and the run stops. An unknown key is reported
 | `unity` | `off`, `on` | `off` | Compile module files in groups. See [Unity builds](build.md#unity-builds). |
 | `unity_group` | a number; `0` for one unit | `16` | Modules per unity group. |
 | `unity_exclude` | comma-separated module names | none | Modules that keep their own file in a unity build. |
-| `build` | comma-separated: `make`, `ninja`, `cmake`, `meson`, `bazel`, `just`, `json` | `make` | Which build files the hub writes. See [Build tools](build.md#build-tools). |
+| `build` | comma-separated: `make`, `ninja`, `cmake`, `meson`, `just`, `json` | `make` | Which build files the hub writes. See [Build tools](build.md#build-tools). |
 | `cc` | a compiler | `cc` | The compiler in the generated ninja and just rules. |
-| `cflags` | flags | `-std=gnu11` | The flags in the generated ninja and just rules, and the bazel `copts`. |
+| `cflags` | flags | `-std=gnu11` | The flags in the generated ninja and just rules. |
 
 `out` is the one setting that differs between the hub and the editor: the editor server writes the same file, so set it to where your editor expects the header.
 

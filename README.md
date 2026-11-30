@@ -93,7 +93,7 @@ For the editor, see [Editor](doc/editor.md): the server rewrites `mod.h` as you 
 
 **Visibility you control.** `// -- private` keeps a declaration out of the header. `#define export (geom)` lets a module's importers see one of its own imports, so a dependency reaches only the code that needs it. [Re-exporting](doc/language.md#re-exporting)
 
-**Any build system.** The hub writes build files for make, ninja, CMake, Meson, just, Bazel, and JSON for your own tool. make, ninja, and just recompile only the files a change touches. [Building](doc/build.md)
+**Any build system.** The hub writes build files for make, ninja, CMake, Meson, just, and JSON for your own tool. make, ninja, and just recompile only the files a change touches. [Building](doc/build.md)
 
 **Small and fast.** automod is one C file, a 179 KiB binary linked only against the C library. A 50-module project regenerates its header in about 13 ms. [Performance](doc/performance.md)
 
