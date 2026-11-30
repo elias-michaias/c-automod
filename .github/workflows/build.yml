@@ -23,12 +23,12 @@ jobs:
         if: matrix.os == 'windows-latest'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: false
-          install: make mingw-w64-x86_64-gcc
+          install: make mingw-w64-ucrt-x86_64-gcc
 
       - name: Build
-        run: make
+        run: make CC=gcc
 
       - name: Smoke test
         run: ./automod help

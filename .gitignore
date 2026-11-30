@@ -1,0 +1,8 @@
+automod
+automod.exe
+*.o
+example/*/app
+example/*/module.h
+example/*/module.h.symbols
+example/*/deps.mk
+example/*/mods/

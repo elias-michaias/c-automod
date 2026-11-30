@@ -3251,19 +3251,29 @@ static int lsp_main(int argc, char **argv) {
   return L.shutdown ? 0 : 1;
 }
 
-static void usage(void) {
+static void print_usage(FILE *f) {
   fputs(
       "usage: automod hub   [-o .cmod/module.h] [-m module] [-i import] [--typedefs=expand|c11|forbid]\n"
       "                     [--cpp=local|cc] [--cpp-flags=STRING] files...\n"
       "       automod gen   [-r root] [-o outdir] files...\n"
       "       automod print file.c\n"
-      "       automod link  [-r root] [-e ext] entry.c files...\n",
-      stderr);
+      "       automod link  [-r root] [-e ext] entry.c files...\n"
+      "       automod lsp   [-o module.h] [files...]\n",
+      f);
+}
+
+static void usage(void) {
+  print_usage(stderr);
   exit(2);
 }
 
 int main(int argc, char **argv) {
   const char *cmd, *root = "", *out = NULL, *ext = NULL;
+  if (argc == 2 && (!strcmp(argv[1], "help") || !strcmp(argv[1], "--help") ||
+                    !strcmp(argv[1], "-h"))) {
+    print_usage(stdout);
+    return 0;
+  }
   int i = 2;
   size_t n = 0, c = 0, k;
   Mod *ms = NULL;
