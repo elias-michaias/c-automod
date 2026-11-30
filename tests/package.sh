@@ -59,25 +59,40 @@ rebuilt() {
 edit() {
   sed "$1" "$2" > "$2.tmp" && mv "$2.tmp" "$2"
 }
+# some make versions compare whole seconds: an edit made in the second of the last build
+# wouldn't count as newer, so the test waits before each edit
+settle() {
+  sleep 2
+}
+expect_rebuilt() {
+  got=$(rebuilt)
+  if [ "$got" != "$1" ]; then
+    echo "package: rebuilt [$got], expected [$1]"
+    exit 1
+  fi
+}
 
 # a body change in the package: the package's copy alone
+settle
 edit 's/add_int(x, x)/add_int(x, x) + 0/' vendor/foo/util.c
 "$exe" hub app.c mid.c plain.c run.c
-test "$(rebuilt)" = ".cmod/vendor/lib/util.o "
+expect_rebuilt ".cmod/vendor/lib/util.o "
 make -s
 echo "package: a body change rebuilds the package's copy alone ok"
 
 # a new public function: the package's signature changes, so its importers rebuild
+settle
 printf 'int extra(void) { return 9; }\n' >> vendor/foo/util.c
 "$exe" hub app.c mid.c plain.c run.c
-test "$(rebuilt)" = ".cmod/vendor/lib/util.o app.o mid.o run.o "
+expect_rebuilt ".cmod/vendor/lib/util.o app.o mid.o run.o "
 make -s
 echo "package: a signature change rebuilds its importers ok"
 
 # a project module's body: that object alone, and not the modules that import it
+settle
 edit 's/return 7;/return 8;/' plain.c
 "$exe" hub app.c mid.c plain.c run.c
-test "$(rebuilt)" = "plain.o "
+expect_rebuilt "plain.o "
 make -s
 test "$(./demo)" = 20
 echo "package: a body change in a project module rebuilds that module alone ok"
