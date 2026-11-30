@@ -99,7 +99,7 @@ For the editor, see [Editor](doc/editor.md): the server rewrites `mod.h` as you 
 
 **Small and fast.** automod is one C file, a 179 KiB binary linked only against the C library. A 50-module project regenerates its header in about 13 ms. [Performance](doc/performance.md)
 
-**Standard C.** Strict C99 by default, so `-std=c99 -Wpedantic -Werror` builds work. When a public declaration needs a function-pointer typedef name, the `c11` typedef mode keeps it. [Typedef modes](doc/language.md#typedef-modes)
+**Standard C.** Strict C99 by default, so `-std=c99 -Wpedantic -Werror` builds work, but there are caveats. For many projects, you'll want `c11` mode. [Typedef modes](doc/language.md#typedef-modes)
 
 ## Documentation
 
