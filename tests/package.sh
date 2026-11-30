@@ -10,7 +10,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/vendor/foo"
-cp "$here"/vendor/pkg/*.c "$work/vendor/foo/"
+# LF line endings whatever the checkout did: the edits below change bytes, and a changed
+# carriage return in a copied macro is a change the hub rightly rebuilds for
+for f in "$here"/vendor/pkg/*.c; do
+  tr -d '\r' < "$f" > "$work/vendor/foo/$(basename "$f")"
+done
 cd "$work"
 
 printf 'out=mod.h\nvendor.lib=vendor/foo\n' > automod.conf
@@ -63,17 +67,12 @@ edit() {
 # wouldn't count as newer, so the test waits before each edit
 settle() {
   sleep 2
-  rm -rf snap && mkdir snap && cp -r mods stamps snap/
 }
 expect_rebuilt() {
   got=$(rebuilt)
   if [ "$got" != "$1" ]; then
     echo "package: rebuilt [$got], expected [$1]"
     make -n -d 2>&1 | grep 'newer than target' | head -20
-    for f in snap/mods/lib_util.pub.sig mods/lib_util.pub.sig snap/stamps/package-lib.stamp stamps/package-lib.stamp; do
-      echo "== $f"
-      cat -A "$f"
-    done
     exit 1
   fi
 }
