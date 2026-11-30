@@ -7,3 +7,4 @@ example/*/mod.h.symbols
 example/*/deps.mk
 example/*/mods/
 __pycache__/
+example/param/vec_*.c

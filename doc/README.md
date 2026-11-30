@@ -99,6 +99,52 @@ Limits:
 - Importing a module doesn't import the modules it uses. If `stats` has a `Counter` member, a file importing only `stats` can't declare a `Histo` by value.
 - `fileid` is a macro in its file, so don't use it as an identifier there.
 
+## Parametric modules
+
+A template is a module with type parameters. It isn't compiled on its own:
+
+```c
+/* vec.c */
+#define module vec(T)
+#include "mod.h" // IWYU pragma: keep
+
+// -- private
+#define T int   /* default for editing; every instance replaces it */
+
+struct vec { T items[16]; int len; };
+int vec_push(struct vec *v, T x) { /* ... */ }
+```
+
+The include is marked `// IWYU pragma: keep`: a template often uses none of the header's names, and clangd would otherwise warn that the include is unused.
+
+A file declares its instances with one `#define instance` line, and imports the template by name:
+
+```c
+#define module app
+#define instance (vec(int), vec(const char *))
+#define import (vec)
+#include "mod.h"
+```
+
+`import (vec)` brings in every instance of `vec` in the project, so `vec_int_push` and `vec_const_char_ptr_push` are visible. The declaring file doesn't have to be the only importer.
+
+The two lines can come in either order. Both are needed: the instance line tells automod what to build, and the import line is what the compiler sees. A file with only the instance line gets the instances built, but can't use them.
+
+- **Names.** An instance's name is the template name plus the arguments, joined with `_`: `vec(int)` is `vec_int`, and `vec(const char *)` is `vec_const_char_ptr`. `*` becomes `ptr` and `-` becomes `m`. Other punctuation separates words: `int[4]` is `int_4`.
+- **Renaming.** Each name the template declares is renamed: `vec` becomes `vec_int`, and `vec_push` becomes `vec_int_push`. Those names must start with the template's name, `vec` or `vec_`. Anything else is an error, since two instances would define the same name.
+- **Files.** Each instance is written to `mod.h`'s directory as `<name>.c`, and the build compiles it like any other module. Its `#line` directives point at the template, so errors and go-to-definition land there. The file's first line marks it as generated, so `automod hub *.c` and the language server skip it instead of loading it as a module.
+- **Sharing.** Two files that declare the same instance get one module. Two different arguments with the same name, such as `vec(int *)` and `vec(int_ptr)`, are an error.
+- **Declaring instances.** One `#define instance` per file. Separate the instances with commas, optionally in parentheses. `vec(int) as ints` names an instance yourself.
+- **Importing.** Import a template by name, `(vec)`, or an instance by name, `(vec_int)`. Write `import (vec(int))` with arguments in the import line is an error, because the C compiler reads that line too.
+- **`// -- private #define T int`** is the default for editing, so clangd can open the template alone. Instances drop it.
+
+Limits:
+
+- A parameter name is reserved inside the template: don't use it for a field or a variable.
+- Parameters are types only, and a template can't declare instances.
+- `automod hub` and `automod lsp` build instances. `gen`, `link`, and `print` refuse templates.
+- A relative `#include` inside a template is resolved from the header's directory, where the instance is written. Keep the header beside the template, or move the included file next to the header.
+
 ## Preprocessing
 
 By default (`--cpp=local`), a built-in preprocessor expands macros, `#if`, `defined`, `#` and `##`, and reads project headers for their macros. It doesn't read system headers, so a macro from one (such as `INT_MAX` in an array size) is unknown to it. For those projects use `--cpp=cc`, which runs the system preprocessor once with `--cpp-flags`; pass the same `-I` and `-D` flags the build uses.
