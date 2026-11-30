@@ -12,15 +12,66 @@ Declarations, types, and macros are visible to importers. `// -- private` above 
 
 ## Typedefs
 
-Every `struct`, `union`, and `enum` gets a generated typedef of its own name. Write `struct Vec2 { ... };` and use `Vec2`; don't typedef your own aggregates.
+Structs, unions, and enums don't need a typedef. Write `struct Vec2 { int x, y; };` and automod adds `typedef struct Vec2 Vec2;` to `mod.h`, so `Vec2` works in every file that imports the module. Don't write that typedef yourself: `typedef struct X { ... } X;` is an error, and so is repeating the generated `typedef struct X X;`.
 
-`--typedefs=` (or `typedefs=` in `automod.conf`) picks how other typedefs are handled:
+Every other typedef (scalar, function-pointer, array) is handled by the mode set with `--typedefs=` or `typedefs=` in `automod.conf`.
 
-- **`expand`** (default): works in strict C99 with `-Wpedantic`. Scalar typedefs such as `typedef unsigned int u32;` are replaced by their underlying type in the header. Function-pointer and array typedefs can't be used in public signatures, and aggregate typedefs are an error.
-- **`c11`**: the header keeps scalar and function-pointer typedef names, and your `.c` file may repeat them. C11 allows identical redefinition. Under `-std=c99`, GCC accepts the repeat without `-Wpedantic`; Clang needs `-Wno-typedef-redefinition` with `-Werror`. Use `-std=c11` for a conforming build.
-- **`forbid`**: any typedef in a module source is an error.
+### `expand` (default)
 
-In every mode, redefining a typedef with a different type is an error. Struct bodies are never repeated.
+Builds as strict C99 with `-std=c99 -Wpedantic -Werror`, on both gcc and clang.
+
+- A scalar typedef is replaced by its underlying type in public declarations. `u32 get(void)` becomes `unsigned int get(void);` in `mod.h`. Importers also get `typedef unsigned int u32;`, so they can still write `u32` themselves. The defining file doesn't need it, because its own source declares it.
+- A function-pointer or array typedef can't be expanded into a public signature. automod stops with `public signature uses a function-pointer or array typedef`. Pick one fix:
+  - use `c11` mode,
+  - put the declaration behind `// -- private`, which keeps it out of the header, or
+  - wrap the type in a struct.
+
+### `c11`
+
+Use this mode when public signatures need typedef names, such as `void reg(cb f);` where `cb` is a function-pointer typedef. The header keeps the names.
+
+The catch is in the defining file. `mod.h` is included at the top of every file, including the one that defines the typedef, and the header's prototypes need the typedef before the source line that defines it. So the defining file declares the typedef twice: once from `mod.h` and once from its own source. C11 allows an identical repeat. C99 doesn't, and the compilers disagree about how to report it:
+
+| Compiler | Flags | Result |
+|----------|-------|--------|
+| gcc | `-std=c99` | builds, no warning |
+| gcc | `-std=c99 -Wall -Wextra -Werror` | builds |
+| gcc | `-std=c99 -Wpedantic` | warning |
+| gcc | `-std=c99 -Wpedantic -Werror` | error |
+| clang | `-std=c99` | warning: redefinition is a C11 feature |
+| clang | `-std=c99 -Wall -Wextra -Werror` | error |
+| clang | `-std=c99 -Wall -Wextra -Werror -Wno-typedef-redefinition` | builds |
+| gcc or clang | `-std=c11 -Wpedantic -Werror` | builds |
+
+For strict C99 builds, put a pragma in each defining file, before the include. It silences the repeat only for that compiler:
+
+```c
+#define module geom
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wtypedef-redefinition"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
+#include "mod.h"
+
+typedef unsigned int u32;
+```
+
+The GCC pragma turns off `-Wpedantic` for that one file. The clang pragma is narrower and only silences the repeat. Both compile under `-std=gnu99 -Wpedantic -Werror` too. The `example/c11` project doesn't use the pragma; it builds as `-std=c99` without `-Wpedantic`, so clang prints warnings there and no errors.
+
+### `forbid`
+
+Any typedef in a module source is an error (`typedef not allowed (--typedefs=forbid)`). Structs, unions, and enums still get their generated typedefs. Use this when the project should have no typedefs of its own.
+
+### In every mode
+
+Redefining a typedef with a different type is an error. automod passes it through and the compiler reports it in the defining file (`conflicting types`).
+
+### Which mode
+
+- Strict C99, and no function-pointer names in public APIs: `expand`, the default.
+- Function-pointer names in public APIs: `c11`. For strict C99 builds, add the pragma above to the defining files.
+- No typedefs in module sources at all: `forbid`.
 
 ## Ownership and `fileid`
 

@@ -2,6 +2,12 @@
 
 `automod lsp` regenerates `mod.h` from your unsaved buffers. Every change in the editor rewrites the header, so importers see new declarations while you type, without saving. It also answers go-to-definition for top-level names (functions, types, macros, typedefs, globals). It does not do diagnostics, completion, or hover; run clangd alongside it for those.
 
+## Small and fast
+
+The server is not a separate program. `automod lsp` is the generator's own executable, about 97 KB on Linux x86-64 with `-O2`. It links only against libc, with no runtime or daemon, so it starts in about a millisecond and is cheap to leave running.
+
+Each edit regenerates the whole header from the open buffers, and the server finishes that before it answers the next request. On the test machine (AMD Ryzen 5 3600, Linux), a 50-module project (4,600 lines) regenerates in about 15 ms and a 200-module project (18,400 lines) in about 60 ms. Go-to-definition answers in under a millisecond at both sizes. [`bench/`](../bench/README.md) has the scripts behind these numbers, so you can measure your own project.
+
 ## Configuration
 
 `automod.conf` in the workspace root, `key=value` per line, `#` for comments:
