@@ -15,3 +15,12 @@ int vec_push(struct vec *v, T x) {
 }
 
 int vec_size(const struct vec *v) { return v->len; }
+
+/* the instance is the second argument */
+int vec_scale(int k, struct vec *v) {
+    (void)v;
+    return k + (int)sizeof(T);
+}
+
+/* the instance is passed by value */
+int vec_total(struct vec v) { return v.len + (int)sizeof(T); }

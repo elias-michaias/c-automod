@@ -1,0 +1,314 @@
+{
+  "label": "c7b00b2",
+  "machine": "AMD Ryzen 5 3600 6-Core Processor, Linux 7.0.5-2-cachyos",
+  "binary_bytes": 140640,
+  "scenarios": {
+    "plain": [
+      {
+        "files": 10,
+        "tus": 10,
+        "instances": 0,
+        "source_lines": 919,
+        "header_bytes": 71227,
+        "header_lines": 1839,
+        "hub_seconds": {
+          "median": 0.00376322100055404,
+          "p95": 0.0037821570003870875,
+          "min": 0.003342784009873867,
+          "max": 0.0037821570003870875
+        },
+        "peak_bytes": 5361664,
+        "compile_seconds": 0.24146728499908932,
+        "scenario": "plain",
+        "size": 10
+      },
+      {
+        "files": 50,
+        "tus": 50,
+        "instances": 0,
+        "source_lines": 4599,
+        "header_bytes": 348907,
+        "header_lines": 8919,
+        "hub_seconds": {
+          "median": 0.01675078200059943,
+          "p95": 0.016862410004250705,
+          "min": 0.016624243988189846,
+          "max": 0.016862410004250705
+        },
+        "peak_bytes": 19759104,
+        "compile_seconds": 1.3115471869241446,
+        "scenario": "plain",
+        "size": 50
+      },
+      {
+        "files": 200,
+        "tus": 200,
+        "instances": 0,
+        "source_lines": 18399,
+        "header_bytes": 1425007,
+        "header_lines": 35469,
+        "hub_seconds": {
+          "median": 0.06964194198371843,
+          "p95": 0.07084273899090476,
+          "min": 0.06938378000631928,
+          "max": 0.07084273899090476
+        },
+        "peak_bytes": 73064448,
+        "compile_seconds": 6.855944312061183,
+        "scenario": "plain",
+        "size": 200
+      }
+    ],
+    "templates": [
+      {
+        "files": 2,
+        "tus": 1,
+        "instances": 10,
+        "source_lines": 34,
+        "header_bytes": 12835,
+        "header_lines": 337,
+        "hub_seconds": {
+          "median": 0.0013873349817004055,
+          "p95": 0.0013968540006317198,
+          "min": 0.0013712049985770136,
+          "max": 0.0013968540006317198
+        },
+        "peak_bytes": 2596864,
+        "compile_seconds": 0.021969605004414916,
+        "scenario": "templates",
+        "size": 10,
+        "lsp": {
+          "edit_seconds": {
+            "median": 0.0011792709992732853,
+            "p95": 0.0012995509896427393,
+            "min": 0.0011535489757079631,
+            "max": 0.0012995509896427393
+          },
+          "edits_visible": true
+        }
+      },
+      {
+        "files": 6,
+        "tus": 5,
+        "instances": 50,
+        "source_lines": 130,
+        "header_bytes": 49623,
+        "header_lines": 1397,
+        "hub_seconds": {
+          "median": 0.007674018008401617,
+          "p95": 0.007740703003946692,
+          "min": 0.007663349009817466,
+          "max": 0.007740703003946692
+        },
+        "peak_bytes": 6578176,
+        "compile_seconds": 0.1187566639855504,
+        "scenario": "templates",
+        "size": 50,
+        "lsp": {
+          "edit_seconds": {
+            "median": 0.00852098799077794,
+            "p95": 0.00902150000911206,
+            "min": 0.008228576014516875,
+            "max": 0.00902150000911206
+          },
+          "edits_visible": true
+        }
+      },
+      {
+        "files": 21,
+        "tus": 20,
+        "instances": 200,
+        "source_lines": 490,
+        "header_bytes": 190279,
+        "header_lines": 5372,
+        "hub_seconds": {
+          "median": 0.09065084002213553,
+          "p95": 0.09078517099260353,
+          "min": 0.09059286100091413,
+          "max": 0.09078517099260353
+        },
+        "peak_bytes": 30695424,
+        "compile_seconds": 0.6060668430291116,
+        "scenario": "templates",
+        "size": 200,
+        "lsp": {
+          "edit_seconds": {
+            "median": 0.10036368199507706,
+            "p95": 0.10176904100808315,
+            "min": 0.0994101380056236,
+            "max": 0.10176904100808315
+          },
+          "edits_visible": true
+        }
+      }
+    ],
+    "functors": [
+      {
+        "files": 23,
+        "tus": 20,
+        "instances": 10,
+        "source_lines": 103,
+        "header_bytes": 24457,
+        "header_lines": 772,
+        "hub_seconds": {
+          "median": 0.0027675480232574046,
+          "p95": 0.0028883240011055022,
+          "min": 0.002705281018279493,
+          "max": 0.0028883240011055022
+        },
+        "peak_bytes": 3686400,
+        "compile_seconds": 0.3191108629689552,
+        "scenario": "functors",
+        "size": 10
+      },
+      {
+        "files": 103,
+        "tus": 100,
+        "instances": 50,
+        "source_lines": 423,
+        "header_bytes": 109257,
+        "header_lines": 3572,
+        "hub_seconds": {
+          "median": 0.025947888992959633,
+          "p95": 0.026229385985061526,
+          "min": 0.025914557016221806,
+          "max": 0.026229385985061526
+        },
+        "peak_bytes": 9584640,
+        "compile_seconds": 1.8533904039650224,
+        "scenario": "functors",
+        "size": 50
+      },
+      {
+        "files": 403,
+        "tus": 400,
+        "instances": 200,
+        "source_lines": 1623,
+        "header_bytes": 434458,
+        "header_lines": 14072,
+        "hub_seconds": {
+          "median": 0.483774855005322,
+          "p95": 0.4847670519957319,
+          "min": 0.4826725820021238,
+          "max": 0.4847670519957319
+        },
+        "peak_bytes": 35291136,
+        "compile_seconds": 11.414094725012546,
+        "scenario": "functors",
+        "size": 200
+      }
+    ],
+    "signatures": [
+      {
+        "files": 11,
+        "tus": 10,
+        "instances": 0,
+        "source_lines": 88,
+        "header_bytes": 15178,
+        "header_lines": 439,
+        "hub_seconds": {
+          "median": 0.001153799006715417,
+          "p95": 0.0011544500011950731,
+          "min": 0.0011365970131009817,
+          "max": 0.0011544500011950731
+        },
+        "peak_bytes": 2539520,
+        "compile_seconds": 0.1333733179490082,
+        "scenario": "signatures",
+        "size": 10
+      },
+      {
+        "files": 51,
+        "tus": 50,
+        "instances": 0,
+        "source_lines": 408,
+        "header_bytes": 62538,
+        "header_lines": 1919,
+        "hub_seconds": {
+          "median": 0.0035345729847904295,
+          "p95": 0.003757519996725023,
+          "min": 0.0033941199944820255,
+          "max": 0.003757519996725023
+        },
+        "peak_bytes": 4460544,
+        "compile_seconds": 0.6664299520780332,
+        "scenario": "signatures",
+        "size": 50
+      },
+      {
+        "files": 201,
+        "tus": 200,
+        "instances": 0,
+        "source_lines": 1608,
+        "header_bytes": 245638,
+        "header_lines": 7469,
+        "hub_seconds": {
+          "median": 0.012936003011418507,
+          "p95": 0.013110619998769835,
+          "min": 0.012784880003891885,
+          "max": 0.013110619998769835
+        },
+        "peak_bytes": 11681792,
+        "compile_seconds": 2.6606461688352283,
+        "scenario": "signatures",
+        "size": 200
+      }
+    ],
+    "dispatch": [
+      {
+        "files": 2,
+        "tus": 1,
+        "instances": 10,
+        "source_lines": 79,
+        "header_bytes": 29425,
+        "header_lines": 468,
+        "hub_seconds": {
+          "median": 0.002146295999409631,
+          "p95": 0.0021518660068977624,
+          "min": 0.0021172120177652687,
+          "max": 0.0021518660068977624
+        },
+        "peak_bytes": 3403776,
+        "compile_seconds": 0.041070801991736516,
+        "scenario": "dispatch",
+        "size": 10
+      },
+      {
+        "files": 6,
+        "tus": 5,
+        "instances": 50,
+        "source_lines": 335,
+        "header_bytes": 130969,
+        "header_lines": 1968,
+        "hub_seconds": {
+          "median": 0.015013830998213962,
+          "p95": 0.015364585997303948,
+          "min": 0.015013318974524736,
+          "max": 0.015364585997303948
+        },
+        "peak_bytes": 9027584,
+        "compile_seconds": 0.24913560401182622,
+        "scenario": "dispatch",
+        "size": 50
+      },
+      {
+        "files": 21,
+        "tus": 20,
+        "instances": 200,
+        "source_lines": 1295,
+        "header_bytes": 519465,
+        "header_lines": 7593,
+        "hub_seconds": {
+          "median": 0.1736225720087532,
+          "p95": 0.17386013598297723,
+          "min": 0.1726770020031836,
+          "max": 0.17386013598297723
+        },
+        "peak_bytes": 40124416,
+        "compile_seconds": 1.6197067430184688,
+        "scenario": "dispatch",
+        "size": 200
+      }
+    ]
+  }
+}

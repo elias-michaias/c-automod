@@ -152,18 +152,9 @@ cc -o demo app.o main.o
 - **Helper macros.** A macro in a `// -- private` region, or one the template `#undef`s, is a helper. It isn't checked against the template's name, so a helper like `#define For vec(T)`, used by a definition after it, is fine. A helper whose name starts with the template's name is still renamed per instance. Any other macro must start with the template's name, like the names above.
 - **Static helpers.** A `static` function or variable in a template is renamed per instance too, so `static int vec_clamp` becomes `vec_int_clamp`. The same prefix rule applies. Like any `static` function, one that a file never uses warns there under `-Wunused-function`; make it `static inline` to silence that.
 - **Macros that define functions.** A macro call can define a function, such as `DEFINE_GETTER(length)`, and automod doesn't check its name. The macro has to make a name per instance: a `#define For vec(T)` before it, in a `// -- private` region, does that. Put any such `#define`s in a private region too, since a public macro must start with the template's name.
-- **Forwarding macros.** `dispatch=c11` or `dispatch=builtin` in `automod.conf` adds one macro per template function, named as the function: `vec_push(&v, x)` calls the instance whose pointer type `v` has. The template's own file skips them, since it declares the functions under those names. `c11` selects with `_Generic`; `builtin` uses GCC/Clang's `__builtin_choose_expr`, for C99. `dispatch=off` (the default) adds none. A type no instance has is a compile error. The first argument of an operation must be a pointer to the instance's type, such as `vec_int *`.
+- **Forwarding macros.** `dispatch=c11` or `dispatch=builtin` in `automod.conf` adds one macro per template function, named as the function: `vec_push(&v, x)` calls the instance whose pointer type `v` has. The template's own file skips them, since it declares the functions under those names. `c11` selects with `_Generic`; `builtin` uses GCC/Clang's `__builtin_choose_expr`, for C99. `dispatch=off` (the default) adds none. A type no instance has is a compile error. The instance is selected by the first argument whose type is the template, in any position and as a pointer or by value: `vec_scale(2, &v)` and `vec_total(v)` both dispatch.
 
-> **Dispatch macros need more work.** They're the least finished part of the template support:
-> - They dispatch only on the first argument, and only when it's a pointer to the instance's type (`vec_int *`, or `struct vec_int *`, and their `const` forms). A value rather than a pointer gets the `automod_no_instance` error.
-> - Operations with no arguments get no macro.
-> - They're global macros, so one can shadow an unrelated function of the same name.
-> - `c11` needs `_Generic`, which is C11, and `builtin` needs GCC or Clang. Neither mode is checked against the `-std` you compile with, so a mismatch shows up as a compiler error rather than a clear message.
-> - The macro takes exactly the template's arity, so a call with extra arguments breaks.
-- **Pruning.** Each run removes what an older run wrote: the instance sources from before the header-only layout, and module signatures that are gone. It only removes files marked as generated for the same header, so your own files and other headers' output stay. The language server prunes the same way, as it regenerates.
-- **Aliases.** A type used as an argument must be declared in a header the template includes. The header needs an include guard, since `mod.h` includes it too.
-- **`#define T int` under `// -- private`** is the default for editing, so clangd can open the template alone. Instances drop it.
-- **Go-to-definition.** On `vec` it goes to the template's module line, and on `vec_push` (a forwarding macro or the template's function) to the template's declaration of it.
+> **Limits of the dispatch macros.** An operation with no argument of the template's type gets no macro, since nothing selects its instance. The macros are global, so one can shadow an unrelated function of the same name. `c11` needs `_Generic`, which is C11, and `builtin` needs GCC or Clang, and neither is checked against the `-std` you compile with, so a mismatch shows up as a compiler error. The macro takes exactly the operation's arity.
 
 Limits:
 
@@ -204,6 +195,7 @@ int IntOrd_compare(const IntOrd_t *x, const IntOrd_t *y) { return *x < *y ? -1 :
 - **Applying.** A call like `Set(IntOrd)` works wherever a template call does: in code, or inside a `#define`. Its arguments must be modules, and a file that calls it imports the functor, `#define import (Set)`.
 - **`type` is reserved.** It's the kind of a type parameter, so a signature can't be named `type`.
 - **Several.** `#define module foo: A, B` asserts both.
+- **A module that asserts a signature can't include `mod.h`.** `module` is an ordinary C macro, so in a compiled file it expands to `foo: Sig`, and the `#if CMOD_EQ(module, ...)` gates in `mod.h` break. The file then fails to compile with errors that point into the header, not at the assertion. Such a file has to declare the types and functions it uses itself, and it can't see other modules' declarations. A template or a functor file is never compiled, so it can include `mod.h` as usual. Templates and functors are fine, and so is a module that doesn't assert a signature.
 
 ## Preprocessing
 

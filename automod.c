@@ -460,6 +460,7 @@ typedef struct {
 typedef struct {
   char *name;
   int arity, line; /* where the template declares it */
+  int dpos; /* the parameter whose type is the template: it selects the instance; -1 if none */
 } Op;
 typedef struct {
   char *path, *rel, *noext, *src;
@@ -2425,6 +2426,44 @@ static int fn_arity(const Item *it, const char *name) {
   return -1;
 }
 
+/* The position of the first parameter of a function whose type mentions the template
+ * (vec, in struct vec * or by value), or -1 if none does. */
+static int dispatch_pos(const Item *it, const char *tmpl) {
+  size_t cnt = 0, i, depth = 0, open = 0, tl = strlen(tmpl);
+  int cur = 0, hit = 0, found = -1;
+  Tok *t = lex(it->text, strlen(it->text), &cnt);
+  for (i = 0; i < cnt; i++)
+    if (t[i].kind != T_PP && tp(&t[i], '(')) {
+      open = i;
+      break;
+    }
+  if (i >= cnt) {
+    free(t);
+    return -1;
+  }
+  for (i = open + 1; i < cnt; i++) {
+    if (t[i].kind == T_PP)
+      continue;
+    if (depth == 0 && tp(&t[i], ')'))
+      break;
+    if (tp(&t[i], '('))
+      depth++;
+    else if (tp(&t[i], ')'))
+      depth--;
+    else if (depth == 0 && tp(&t[i], ',')) {
+      if (hit && found < 0)
+        found = cur;
+      cur++;
+      hit = 0;
+    } else if (t[i].kind == T_ID && t[i].len == tl && !memcmp(t[i].s, tmpl, tl))
+      hit = 1;
+  }
+  if (hit && found < 0)
+    found = cur;
+  free(t);
+  return found;
+}
+
 /* Every template call in a non-template file becomes an instance, named by its
  * expansion. The templates are then dropped: only their instances are compiled. */
 /* The parsed bodies of the functors in this run: a functor's result signature is checked
@@ -2510,6 +2549,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
             op.name = xstrdup(names[0]);
             op.arity = ar;
             op.line = t.it[j].oline;
+            op.dpos = dispatch_pos(&t.it[j], ms[i].modname);
             PUSH(ms[i].ops, ms[i].nops, ms[i].cops, op);
           }
         }
@@ -2593,6 +2633,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
               op.name = xstrdup(ms[req[q].tmpl].ops[o].name);
               op.arity = ms[req[q].tmpl].ops[o].arity;
               op.line = ms[req[q].tmpl].ops[o].line;
+              op.dpos = ms[req[q].tmpl].ops[o].dpos;
               PUSH(im.ops, im.nops, im.cops, op);
             }
           }
@@ -3388,6 +3429,80 @@ static int sees_instance(const Mod *ms, size_t n, const Mod *i, const Mod *m) {
  * dispatch=builtin with GCC/Clang's __builtin_choose_expr. A type no instance has
  * names automod_no_instance, an int, so calling it is the error. The template's own
  * file skips them, since it declares the operations under those names. */
+static char *dispatch_type(const Mod *k, const char *fname, size_t dpos, int *isptr) {
+  size_t f;
+  for (f = 0; f < k->nit; f++) {
+    const Item *it = &k->it[f];
+    size_t cnt = 0, i, depth = 0, cur = 0, st, en = (size_t)-1, q, nidx = 0, cidx = 0;
+    size_t *idx = NULL;
+    Tok *t;
+    Buf b = {0};
+    int ptr = 0;
+    if (it->is_type || !it->name || strcmp(it->name, fname) || !it->text || !*it->text)
+      continue;
+    t = lex(it->text, strlen(it->text), &cnt);
+    for (i = 0; i < cnt; i++)
+      if (t[i].kind != T_PP && tp(&t[i], '('))
+        break;
+    if (i >= cnt) {
+      free(t);
+      continue;
+    }
+    st = i + 1;
+    for (i = st; i < cnt; i++) {
+      if (t[i].kind == T_PP)
+        continue;
+      if (depth == 0 && (tp(&t[i], ',') || tp(&t[i], ')'))) {
+        if (cur == dpos) {
+          en = i;
+          break;
+        }
+        if (tp(&t[i], ')'))
+          break;
+        cur++;
+        st = i + 1;
+        continue;
+      }
+      if (tp(&t[i], '('))
+        depth++;
+      else if (tp(&t[i], ')'))
+        depth--;
+    }
+    if (en == (size_t)-1) {
+      free(t);
+      continue;
+    }
+    for (q = st; q < en; q++)
+      if (t[q].kind != T_PP && !tis(&t[q], "const")) {
+        PUSH(idx, nidx, cidx, q);
+        if (tp(&t[q], '*'))
+          ptr = 1;
+      }
+    /* a trailing name goes: after a '*', or after a type name that isn't a tag keyword */
+    if (nidx >= 2 && t[idx[nidx - 1]].kind == T_ID) {
+      const Tok *pv = &t[idx[nidx - 2]];
+      if (tp(pv, '*') || (pv->kind == T_ID && !tis(pv, "struct") && !tis(pv, "union") &&
+                          !tis(pv, "enum")))
+        nidx--;
+    }
+    for (q = 0; q < nidx; q++) {
+      if (q)
+        bputc(&b, ' ');
+      bput(&b, t[idx[q]].s, t[idx[q]].len);
+    }
+    free(idx);
+    free(t);
+    if (!b.n) {
+      free(b.p);
+      continue;
+    }
+    bputc(&b, 0);
+    *isptr = ptr;
+    return b.p;
+  }
+  return NULL;
+}
+
 static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
   size_t i, j, k;
   if (g_dispatch == DISP_OFF)
@@ -3401,28 +3516,37 @@ static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
       const char *suffix = op->name + strlen(ms[i].tmpl) + 1;
       size_t ar = (size_t)op->arity, a, closers = 0;
       Buf e = {0}, params = {0}, args = {0};
-      if (ar == 0)
+      if (ar == 0 || op->dpos < 0)
         continue;
       if (g_dispatch == DISP_C11)
-        bputs(&e, "_Generic((v), ");
+        bfmt(&e, "_Generic((a%d), ", op->dpos + 1);
       for (k = 0; k < n; k++) {
+        Buf fnb = {0};
+        char *base;
+        int isptr = 0;
         size_t x;
         if (!ms[k].is_inst || strcmp(ms[k].tmpl, ms[i].tmpl))
           continue;
-        for (x = 0; x < 2; x++) {
-          Buf ty = {0}, fn = {0};
-          bfmt(&ty, "%sstruct %s *", x ? "const " : "", ms[k].modname);
-          bfmt(&fn, "%s_%s", ms[k].modname, suffix);
-          if (g_dispatch == DISP_C11)
-            bfmt(&e, "%s: %s, ", ty.p, fn.p);
-          else {
-            bfmt(&e, "__builtin_choose_expr(__builtin_types_compatible_p(__typeof__(v), %s), %s, ",
-                 ty.p, fn.p);
-            closers++;
+        bfmt(&fnb, "%s_%s", ms[k].modname, suffix);
+        base = dispatch_type(&ms[k], fnb.p, (size_t)op->dpos, &isptr);
+        if (base) {
+          for (x = 0; x < (isptr ? 2u : 1u); x++) {
+            Buf ty = {0};
+            bfmt(&ty, "%s%s", x ? "const " : "", base);
+            if (g_dispatch == DISP_C11)
+              bfmt(&e, "%s: %s, ", ty.p, fnb.p);
+            else {
+              bfmt(&e,
+                   "__builtin_choose_expr(__builtin_types_compatible_p(__typeof__(a%d), %s), "
+                   "%s, ",
+                   op->dpos + 1, ty.p, fnb.p);
+              closers++;
+            }
+            free(ty.p);
           }
-          free(ty.p);
-          free(fn.p);
+          free(base);
         }
+        free(fnb.p);
       }
       if (g_dispatch == DISP_C11)
         bputs(&e, "default: automod_no_instance)");
@@ -3431,8 +3555,8 @@ static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
         for (a = 0; a < closers; a++)
           bputc(&e, ')');
       }
-      bputs(&params, "v");
-      bputs(&args, "v");
+      bputs(&params, "a1");
+      bputs(&args, "a1");
       for (a = 2; a <= ar; a++) {
         bfmt(&params, ", a%lu", (unsigned long)a);
         bfmt(&args, ", a%lu", (unsigned long)a);

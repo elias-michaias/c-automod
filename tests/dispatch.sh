@@ -1,6 +1,7 @@
 #!/bin/sh
 # Forwarding macros under one dispatch mode. With a working mode the program prints
-# 4; with dispatch=off the macros must not exist, so the program must not compile.
+# 35 (the instance is picked by the argument whose type is the template: first, second,
+# by value, or by pointer); with dispatch=off the macros must not exist, so the program must not compile.
 set -e
 exe=$1
 mode=$2
@@ -23,5 +24,5 @@ if [ "$mode" = off ]; then
 fi
 cc $std -Wpedantic -Wall -Wextra -Werror -I. -c app.c run.c
 cc -o demo app.o run.o
-test "$(./demo)" = 4
+test "$(./demo)" = 35
 echo "dispatch=$mode: ok"

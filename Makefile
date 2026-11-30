@@ -110,6 +110,11 @@ test-sig: automod
 test-functor: automod
 	sh tests/functor.sh $(CURDIR)/automod
 
+# The feature benchmarks at a tiny size, so the scripts and their reports keep working.
+test-bench: automod
+	python3 bench/features.py --sizes 2 --repeat 1 --lsp --edits 2 --label check --json /tmp/automod-bench-check.json > /dev/null
+	python3 bench/report.py /tmp/automod-bench-check.json > /dev/null
+
 # automod.conf in the current directory sets typedefs and out; command-line options win.
 test-conf: automod
 	rm -rf /tmp/automod-conf && mkdir -p /tmp/automod-conf && cp example/c11/counter.c /tmp/automod-conf/
@@ -117,9 +122,9 @@ test-conf: automod
 	cd /tmp/automod-conf && ! $(CURDIR)/automod hub counter.c 2>/dev/null
 	cd /tmp/automod-conf && $(CURDIR)/automod hub --typedefs=c11 counter.c && test -f gen/mod.h
 
-check: test test-c11 test-cpp test-negative test-lsp test-conf test-param test-param-negative test-lsp-param test-dispatch test-prune test-sig test-functor
+check: test test-c11 test-cpp test-negative test-lsp test-conf test-param test-param-negative test-lsp-param test-dispatch test-prune test-sig test-functor test-bench
 
 clean:
 	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv /tmp/automod-lsp /tmp/automod-conf /tmp/automod-pneg example/param/mod.h example/param/mod.h.symbols example/param/deps.mk example/param/mods example/param/vec_int.c example/param/vec_cstr.c example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/mod.h example/c11/mod.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk
 
-.PHONY: all test test-c11 test-cpp test-lsp test-lsp-param test-negative test-conf test-param test-param-negative test-dispatch test-prune test-trait test-trait-generic test-trait-multi test-sig test-functor check clean
+.PHONY: all test test-c11 test-cpp test-lsp test-lsp-param test-negative test-conf test-param test-param-negative test-dispatch test-prune test-trait test-trait-generic test-trait-multi test-sig test-functor test-bench check clean
