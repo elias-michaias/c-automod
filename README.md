@@ -1,6 +1,6 @@
 <p align="center">
   <h1 align="center">c-automod</h1>
-  <p align="center">Generate your C headers from your sources, and keep them current as you type.</p>
+  <p align="center">A module system for C.</p>
 </p>
 
 <p align="center">

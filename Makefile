@@ -54,9 +54,16 @@ test-negative: automod
 	./automod hub -o /tmp/automod-priv/mod.h $(addprefix /tmp/automod-priv/,$(EX_FILES))
 	! $(CC) -std=c99 -I/tmp/automod-priv -c /tmp/automod-priv/app.c -o /dev/null 2>/dev/null
 
-check: test test-c11 test-cpp test-negative test-lsp
+# automod.conf in the current directory sets typedefs and out; command-line options win.
+test-conf: automod
+	rm -rf /tmp/automod-conf && mkdir -p /tmp/automod-conf && cp example/c11/counter.c /tmp/automod-conf/
+	printf 'out=gen/mod.h\ntypedefs=forbid\n' > /tmp/automod-conf/automod.conf
+	cd /tmp/automod-conf && ! $(CURDIR)/automod hub counter.c 2>/dev/null
+	cd /tmp/automod-conf && $(CURDIR)/automod hub --typedefs=c11 counter.c && test -f gen/mod.h
+
+check: test test-c11 test-cpp test-negative test-lsp test-conf
 
 clean:
-	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv /tmp/automod-lsp example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/mod.h example/c11/mod.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk
+	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv /tmp/automod-lsp /tmp/automod-conf example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/mod.h example/c11/mod.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk
 
-.PHONY: all test test-c11 test-cpp test-lsp test-negative check clean
+.PHONY: all test test-c11 test-cpp test-lsp test-negative test-conf check clean

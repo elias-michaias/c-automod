@@ -3170,7 +3170,7 @@ static void scan_c(const char *dir, char ***files, size_t *n, size_t *c) {
 #endif
 
 /* automod.conf: one key=value per line; # starts a comment.
- * keys: out, typedefs. Command-line options win over the file. */
+ * keys: out, typedefs. Options given on the command line win over the file. */
 static char *conf_trim(const char *s, size_t n) {
   size_t a = 0;
   while (a < n && isspace((unsigned char)s[a]))
@@ -3179,13 +3179,14 @@ static char *conf_trim(const char *s, size_t n) {
     n--;
   return xstrndup(s + a, n - a);
 }
-static void lsp_load_conf(Lsp *L) {
-  char *path = join(L->root, "automod.conf");
+/* Reads automod.conf in dir. Returns its out value (malloc'd), or NULL. */
+static char *load_conf(const char *dir, int out_given, int td_given) {
+  char *path = join(dir, "automod.conf");
   size_t len = 0, i, ls = 0;
-  char *text = slurp(path, &len);
+  char *text = slurp(path, &len), *out = NULL;
   free(path);
   if (!text)
-    return;
+    return NULL;
   for (i = 0; i <= len; i++) {
     if (i == len || text[i] == '\n') {
       size_t e = i;
@@ -3210,27 +3211,33 @@ static void lsp_load_conf(Lsp *L) {
       }
       key = conf_trim(line, (size_t)(eq - line));
       val = conf_trim(eq + 1, strlen(eq + 1));
-      if (!strcmp(key, "out") && !L->out_given) {
-        L->out = val;
-      } else if (!strcmp(key, "typedefs") && !L->td_given) {
-        if (!strcmp(val, "expand"))
-          g_typedefs = TD_EXPAND;
-        else if (!strcmp(val, "c11"))
-          g_typedefs = TD_C11;
-        else if (!strcmp(val, "forbid"))
-          g_typedefs = TD_FORBID;
-        else
-          fprintf(stderr, "automod: automod.conf: bad typedefs value: %s\n", val);
-      } else if (strcmp(key, "out") && strcmp(key, "typedefs")) {
+      if (!strcmp(key, "out")) {
+        if (!out_given) {
+          free(out);
+          out = val;
+          val = NULL;
+        }
+      } else if (!strcmp(key, "typedefs")) {
+        if (!td_given) {
+          if (!strcmp(val, "expand"))
+            g_typedefs = TD_EXPAND;
+          else if (!strcmp(val, "c11"))
+            g_typedefs = TD_C11;
+          else if (!strcmp(val, "forbid"))
+            g_typedefs = TD_FORBID;
+          else
+            fprintf(stderr, "automod: automod.conf: bad typedefs value: %s\n", val);
+        }
+      } else {
         fprintf(stderr, "automod: automod.conf: unknown key: %s\n", key);
       }
       free(key);
-      if (val != L->out)
-        free(val);
+      free(val);
       free(line);
     }
   }
   free(text);
+  return out;
 }
 
 static char *abs_path(const char *root, const char *rel) {
@@ -3252,7 +3259,11 @@ static void lsp_dispatch(Lsp *L, const char *method, const JV *id, const JV *par
     char *sl;
     L->root = ru ? uri_to_path(ru) : (rp ? xstrdup(rp) : xstrdup("."));
     L->root = normpath(L->root);
-    lsp_load_conf(L);
+    {
+      char *co = load_conf(L->root, L->out_given, L->td_given);
+      if (co)
+        L->out = co;
+    }
     L->out = abs_path(L->root, L->out ? L->out : ".cmod/mod.h");
     sl = strrchr(L->out, '/');
     g_hub = sl ? sl + 1 : L->out;
@@ -3383,10 +3394,10 @@ int main(int argc, char **argv) {
     print_usage(stdout);
     return 0;
   }
-  int i = 2;
+  int i = 2, td_given = 0;
   size_t n = 0, c = 0, k;
   Mod *ms = NULL;
-  char *nroot;
+  char *nroot, *conf_out;
   if (argc < 2)
     usage();
   cmd = argv[1];
@@ -3413,6 +3424,7 @@ int main(int argc, char **argv) {
     }
     if (!strncmp(argv[i], "--typedefs=", 11)) {
       const char *v = argv[i] + 11;
+      td_given = 1;
       if (!strcmp(v, "expand"))
         g_typedefs = TD_EXPAND;
       else if (!strcmp(v, "c11"))
@@ -3442,6 +3454,11 @@ int main(int argc, char **argv) {
   }
   if (i >= argc)
     usage();
+  conf_out = load_conf(".", out != NULL, td_given);
+  if (!out && !strcmp(cmd, "hub"))
+    out = conf_out;
+  else
+    free(conf_out);
   if (!strcmp(cmd, "hub")) {
     const char *sl;
     out = normpath(out ? out : ".cmod/mod.h");

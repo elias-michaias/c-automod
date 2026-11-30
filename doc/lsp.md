@@ -10,14 +10,14 @@ Each edit regenerates the whole header from the open buffers, and the server fin
 
 ## Configuration
 
-`automod.conf` in the workspace root, `key=value` per line, `#` for comments:
+`automod.conf` in the workspace root (read by the server) or in the current directory (read by `automod hub`, `gen`, and `link`). It is `key=value` per line, with `#` for comments:
 
 ```
 out=mod.h
 typedefs=c11  # the header repeats identical typedefs
 ```
 
-`out` defaults to `.cmod/mod.h`; `typedefs` defaults to `expand`. Command-line options override the file.
+`out` defaults to `.cmod/mod.h` and is used by `hub` when `-o` is absent. `typedefs` defaults to `expand`. Command-line options override the file.
 
 ## Editor setup
 
