@@ -58,12 +58,6 @@ add_executable(app ${AUTOMOD_SOURCES})
 
 `AUTOMOD_SOURCES` is every object's source, and `AUTOMOD_UNITY_SOURCES` is the groups when `unity=on`.
 
-## Stamps
-
-A module's object depends on the signature of each module it imports or sees. A file that imports a template sees every instance of it, and a file that imports a vendored package sees every module of it. Naming each of those would make `.automod/deps.mk` grow as files times instances, so the hub names a stamp instead: `stamps/<template>.stamp`, or `stamps/package-<NAME>.stamp` for a package. A stamp holds a hash of its members' names and signatures, and the hub writes it only when that hash changes. An object rebuilds when a stamp changes, which is when one of the members changes, so it rebuilds exactly when it would have with one dependency per member.
-
-A file that sees only some of a template's instances still names those instances' signatures. A stamp is used only when a file sees all of its members. A stamp that no build file names is removed on the next run.
-
 ### Meson
 
 ```meson
@@ -109,6 +103,12 @@ Make, ninja, and just record those per-module dependencies. CMake and Meson make
 | public (a new declaration) | `foo`, `bar` | all four |
 
 The cost of a rebuild is the cost of the objects it recompiles. Compile times for specific projects are in [performance.md](performance.md).
+
+## Stamps
+
+A module's object depends on the signature of each module it imports or sees. A file that imports a template sees every instance of it, and a file that imports a vendored package sees every module of it. Naming each of those would make `.automod/deps.mk` grow as files times instances, so the hub names a stamp instead: `stamps/<template>.stamp`, or `stamps/package-<NAME>.stamp` for a package. A stamp holds a hash of its members' names and signatures, and the hub writes it only when that hash changes. An object rebuilds when a stamp changes, which is when one of the members changes, so it rebuilds exactly when it would have with one dependency per member.
+
+A file that sees only some of a template's instances still names those instances' signatures. A stamp is used only when a file sees all of its members. A stamp that no build file names is removed on the next run.
 
 ## Unity builds
 
