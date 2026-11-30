@@ -1,11 +1,11 @@
 # automod
 
-Single-file ISO C99 tool (`automod.c`) that generates one `module.h` for a C project. Each source file declares its module and imports, then includes the generated header:
+Single-file ISO C99 tool (`automod.c`) that generates one `mod.h` for a C project. Each source file declares its module and imports, then includes the generated header:
 
 ```c
 #define module math
 #define import (vec)
-#include "module.h"
+#include "mod.h"
 ```
 
 ## Build and test
@@ -22,7 +22,7 @@ make test-lsp # drives automod lsp with a scripted client
 ## Commands
 
 ```
-automod hub   [-o .cmod/module.h] [--typedefs=expand|c11|forbid] [--cpp=local|cc] [--cpp-flags=STRING] files...
+automod hub   [-o .cmod/mod.h] [--typedefs=expand|c11|forbid] [--cpp=local|cc] [--cpp-flags=STRING] files...
 automod gen   [-r root] [-o outdir] files...  per-module headers + deps.mk
 automod print file.c                          print one file's header
 automod link  [-r root] [-e ext] entry.c files...
@@ -33,10 +33,10 @@ automod lsp                                   stub, not implemented
 
 - C is public by default: every non-`static` function, global, typedef, struct, union, and enum is exported.
 - A line comment `// -- private` directly above a declaration keeps it out of the generated header.
-- Doc comments (`/** */`, `/*! */`, and `///`) directly above a public declaration, type, or macro are copied into `module.h` just above it, so editors show them on hover.
+- Doc comments (`/** */`, `/*! */`, and `///`) directly above a public declaration, type, or macro are copied into `mod.h` just above it, so editors show them on hover.
 - Every copied item is preceded by `#line <origin line> "<origin file>"`, so compiler errors and tools point at the source file, not the header.
 - Macros are part of the interface too. A `#define` in a module's own file is copied into the header under the same `#if` context, so importers see it. `#define module`, `#define import`, and `#define fileid` are the only exceptions. A macro later `#undef`'d in its file is not exported.
-- Type bodies (`struct`/`typedef`/`enum`) are emitted into every file that does not define them. A file that defines types other files use by value declares `#define fileid <name>` before `#include "module.h"`. Its types' bodies are then emitted into every other file of the project. Without `fileid`, a file's types are visible only to importers of its module. Bodies are sorted so a type comes after the types it uses by value.
+- Type bodies (`struct`/`typedef`/`enum`) are emitted into every file that does not define them. A file that defines types other files use by value declares `#define fileid <name>` before `#include "mod.h"`. Its types' bodies are then emitted into every other file of the project. Without `fileid`, a file's types are visible only to importers of its module. Bodies are sorted so a type comes after the types it uses by value.
 - `fileid` names must be unique across the project. `fileid` is a macro in that file, so do not use `fileid` as an identifier there.
 - Files in the same module see each other's symbols without importing.
 - `import (a, b)` brings in the public symbols of modules `a` and `b`. A module's types must be imported too: importing `math` alone does not bring in `vec`'s types.
@@ -80,13 +80,24 @@ The union gives the public type the alignment of the private one. C99 has no `_A
 
 ## Language server
 
-`automod lsp [-o module.h] [files...]` speaks LSP over stdio. Without file arguments it scans the workspace for `.c` files.
+`automod lsp` speaks LSP over stdio. It reads `automod.conf` from the workspace root; it can also take `-o` and `--typedefs=`, and command-line options win over the file. Without file arguments it scans the workspace for `.c` files.
+
+`automod.conf` is one `key=value` per line, and `#` starts a comment:
+
+```
+# automod.conf
+out=mod.h
+typedefs=c11  # the header repeats identical typedefs
+```
 
 - It keeps unsaved buffers. Every edit regenerates the header from them, so importers see new declarations before anything is saved.
-- `textDocument/definition` answers with the source location of the symbol (function, type, macro, or variable) and never with `module.h`. The answer comes from the `<module.h>.symbols` file written with the header.
-- Identifiers declared only inside one file, such as locals, get no answer. Other servers handle those.
-- It does not run other features (diagnostics, completion, hover), and it doesn't proxy to clangd. Two servers answering the same request still depend on the editor.
-- It forks a child to regenerate, so memory is freed each time. It uses POSIX calls (`fork`, `waitpid`, `opendir`).
+- It answers `textDocument/definition` for top-level names (functions, types, macros, typedefs, globals) with their source location, from a symbol file written next to the header. It doesn't guess at fields or locals, which are ambiguous from the header alone.
+- Every item in the header carries a `#line` directive pointing at its source, so any position in `mod.h` maps back to a source line.
+
+For `gd` in an editor, clangd is the better resolver: it knows about locals, fields, and shadowing. The recommended setup asks clangd first and rewrites any answer that lands in `mod.h` through the `#line` map. It falls back to automod's symbol table only when clangd has nothing. A stale `mod.h` in clangd is caught by checking that the identifier at the mapped position is the one under the cursor.
+
+- The server forks a child to regenerate, so memory is freed each time. It uses POSIX calls (`fork`, `waitpid`, `opendir`) on POSIX systems, and the Windows build regenerates in-process.
+- It doesn't run other features (diagnostics, completion, hover).
 
 `make test-lsp` drives the server with a scripted client (`tests/lsp_check.py`).
 

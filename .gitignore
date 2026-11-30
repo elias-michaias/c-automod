@@ -2,7 +2,7 @@ automod
 automod.exe
 *.o
 example/*/app
-example/*/module.h
-example/*/module.h.symbols
+example/*/mod.h
+example/*/mod.h.symbols
 example/*/deps.mk
 example/*/mods/

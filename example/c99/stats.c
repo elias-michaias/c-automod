@@ -1,6 +1,6 @@
 #define module stats
 #define import (counter, vec)
-#include "module.h"
+#include "mod.h"
 
 /* Counter and Vec2 are used by value, from imported modules */
 struct Histo {

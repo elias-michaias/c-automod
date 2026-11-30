@@ -1,5 +1,5 @@
 #define module counter
-#include "module.h"
+#include "mod.h"
 
 typedef unsigned int u32;
 

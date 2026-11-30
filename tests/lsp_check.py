@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Drives `automod lsp` over stdio and checks definitions skip module.h,
+"""Drives `automod lsp` over stdio and checks definitions skip mod.h,
 and that unsaved buffers are used when the header is regenerated."""
 import json, os, subprocess, sys, tempfile
 
 repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 exe = 'automod.exe' if os.name == 'nt' else './automod'
-out = os.path.join(tempfile.gettempdir(), 'automod-lsp', 'module.h')
+out = os.path.join(tempfile.gettempdir(), 'automod-lsp', 'mod.h')
 os.makedirs(os.path.dirname(out), exist_ok=True)
 proc = subprocess.Popen([exe, 'lsp', '-o', out, 'example/c99/vec.c', 'example/c99/math_a.c',
                          'example/c99/math_b.c', 'example/c99/app.c', 'example/c99/geom_pt.c',
@@ -74,7 +74,7 @@ def expect(label, got, want_file, want_text):
     if text is None:
         text = open(path).read()
     src = text.split('\n')[line]
-    ok = target.endswith(want_file) and want_text in src and 'module.h' not in target
+    ok = target.endswith(want_file) and want_text in src and 'mod.h' not in target
     print(f"{'ok  ' if ok else 'FAIL'} {label}: {os.path.relpath(target[len('file://'):], repo)}:{line + 1}")
     if not ok:
         failures.append(label)

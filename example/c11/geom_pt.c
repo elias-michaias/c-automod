@@ -1,7 +1,7 @@
 #define module geom
 #define import (vec)
 #define fileid geom_pt_c
-#include "module.h"
+#include "mod.h"
 
 struct Pt {
   int x;

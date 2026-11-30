@@ -1,6 +1,6 @@
 #define module math
 #define import (vec)
-#include "module.h"
+#include "mod.h"
 
 int math_g(void) {
     return magnitude2(vec2_make(3, 4));

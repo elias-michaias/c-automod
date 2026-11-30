@@ -1,5 +1,5 @@
 #define module vec
-#include "module.h"
+#include "mod.h"
 
 /** A two-dimensional integer vector. */
 struct Vec2 {

@@ -1,6 +1,6 @@
 #define module geom
 #define import (vec)
-#include "module.h"
+#include "mod.h"
 
 /* Pt is defined in geom_pt.c, another file of this module, and is used by value
  * here */

@@ -1,5 +1,5 @@
 #define module main
 #define import (app)
-#include "module.h"
+#include "mod.h"
 
 int main(void) { return run() == 62 ? 0 : 1; }

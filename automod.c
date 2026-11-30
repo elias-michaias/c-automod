@@ -14,7 +14,7 @@
  *   and writes that to <outdir>/<module>.h. Your sources are never touched.
  *
  * Commands
- *   automod hub   [-o .cmod/module.h] files...     ONE module.h, see "Hub mode"
+ *   automod hub   [-o .cmod/mod.h] files...     ONE mod.h, see "Hub mode"
  *   automod gen   [-r root] [-o outdir] files...   headers + outdir/deps.mk
  *   automod print file.c                           show the header on stdout
  *   automod link  [-r root] [-e ext] entry.c files...
@@ -24,8 +24,8 @@
  *   Each file says what it is, then includes the generated hub:
  *       #define module net
  *       #define import (core, log)
- *       #include "module.h"
- *   module.h picks, via #if on token-pasted macros, the declarations of the
+ *       #include "mod.h"
+ *   mod.h picks, via #if on token-pasted macros, the declarations of the
  *   file's own module (public + cmod:private) and of each imported module
  *   (public only), then #undefs module/import. -m/-i rename those macros.
  *
@@ -468,7 +468,7 @@ typedef struct {
   char *fid; /* from "#define fileid <name>" */
 } Mod;
 
-static const char *g_mname = "module", *g_iname = "import", *g_hub = "module.h";
+static const char *g_mname = "module", *g_iname = "import", *g_hub = "mod.h";
 
 enum { TD_EXPAND, TD_C11, TD_FORBID };
 static int g_typedefs = TD_EXPAND;
@@ -1911,7 +1911,7 @@ static void emit_deps(const Mod *ms, size_t n, const char *out, Buf *o) {
   }
 }
 
-/* ---------- hub mode: one module.h, selected by "#define module X" ----------
+/* ---------- hub mode: one mod.h, selected by "#define module X" ----------
  */
 
 #define CMOD_MAXIMP 32
@@ -2168,6 +2168,12 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
       if (in_list(seen, ns, s))
         free(s);
       else {
+        /* point the typedef at the type's own line, so header positions map back */
+        char nb[32];
+        snprintf(nb, sizeof nb, "#line %d ", it->oline);
+        bputs(pub, nb);
+        put_c_string(pub, it->ofile);
+        bputc(pub, '\n');
         bputs(pub, s);
         PUSH(seen, ns, cs, s);
       }
@@ -2414,7 +2420,7 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
 /* ---------- language server (automod lsp) ----------
  * Speaks LSP over stdio. It keeps unsaved buffers, regenerates the header from
  * them, and answers textDocument/definition with source locations instead of
- * module.h. Regeneration runs in a forked child, so its memory goes away with it. */
+ * mod.h. Regeneration runs in a forked child, so its memory goes away with it. */
 
 static void usage(void);
 
@@ -2840,6 +2846,7 @@ typedef struct {
   char **files;
   size_t nfiles, cfiles;
   int shutdown;
+  int out_given, td_given; /* set from the command line */
 } Lsp;
 
 static Doc *lsp_doc(const Lsp *L, const char *path) {
@@ -2977,29 +2984,54 @@ static void lsp_regenerate(Lsp *L) {
 }
 #endif
 
-static int lsp_lookup(const Lsp *L, const char *name, char **file, int *line) {
+/* first symbol named `name`, preferring one declared in file `from` */
+static int lsp_lookup(const Lsp *L, const char *name, const char *from, char **file,
+                      int *line) {
   size_t len = 0, i, ls = 0, nl = strlen(name);
   char *path = xrealloc(NULL, strlen(L->out) + 9), *text;
+  int have_any = 0, have_here = 0;
+  char *any_file = NULL, *here_file = NULL;
+  int any_line = 0, here_line = 0;
   snprintf(path, strlen(L->out) + 9, "%s.symbols", L->out);
   text = slurp(path, &len);
   free(path);
   if (!text)
     return 0;
-  for (i = 0; i <= len; i++) {
+  for (i = 0; i <= len && !have_here; i++) {
     if (i == len || text[i] == '\n') {
       const char *a = text + ls, *e = text + i, *t1, *t2;
       t1 = (const char *)memchr(a, '\t', (size_t)(e - a));
       t2 = t1 ? (const char *)memchr(t1 + 1, '\t', (size_t)(e - t1 - 1)) : NULL;
       if (t1 && t2 && (size_t)(t1 - a) == nl && !memcmp(a, name, nl)) {
-        *file = xstrndup(t1 + 1, (size_t)(t2 - t1 - 1));
-        *line = atoi(t2 + 1);
-        free(text);
-        return 1;
+        char *f = xstrndup(t1 + 1, (size_t)(t2 - t1 - 1));
+        int ln = atoi(t2 + 1);
+        if (!strcmp(f, from)) {
+          have_here = 1;
+          here_file = f;
+          here_line = ln;
+        } else if (!have_any) {
+          have_any = 1;
+          any_file = f;
+          any_line = ln;
+        } else {
+          free(f);
+        }
       }
       ls = i + 1;
     }
   }
   free(text);
+  if (have_here) {
+    *file = here_file;
+    *line = here_line;
+    free(any_file);
+    return 1;
+  }
+  if (have_any) {
+    *file = any_file;
+    *line = any_line;
+    return 1;
+  }
   return 0;
 }
 
@@ -3062,7 +3094,7 @@ static void lsp_definition(const Lsp *L, const JV *id, const JV *params) {
   path = uri_to_path(uri);
   text = lsp_text(L, path, &len);
   name = text ? ident_at(text, len, (int)lv->num, (int)cv->num) : NULL;
-  if (!name || !lsp_lookup(L, name, &tfile, &tline)) {
+  if (!name || !lsp_lookup(L, name, path, &tfile, &tline)) {
     lsp_reply(id, "null");
     return;
   }
@@ -3137,6 +3169,70 @@ static void scan_c(const char *dir, char ***files, size_t *n, size_t *c) {
 }
 #endif
 
+/* automod.conf: one key=value per line; # starts a comment.
+ * keys: out, typedefs. Command-line options win over the file. */
+static char *conf_trim(const char *s, size_t n) {
+  size_t a = 0;
+  while (a < n && isspace((unsigned char)s[a]))
+    a++;
+  while (n > a && isspace((unsigned char)s[n - 1]))
+    n--;
+  return xstrndup(s + a, n - a);
+}
+static void lsp_load_conf(Lsp *L) {
+  char *path = join(L->root, "automod.conf");
+  size_t len = 0, i, ls = 0;
+  char *text = slurp(path, &len);
+  free(path);
+  if (!text)
+    return;
+  for (i = 0; i <= len; i++) {
+    if (i == len || text[i] == '\n') {
+      size_t e = i;
+      char *line, *eq, *key, *val;
+      size_t k;
+      for (k = ls; k < i; k++)
+        if (text[k] == '#') {
+          e = k;
+          break;
+        }
+      line = conf_trim(text + ls, e - ls);
+      ls = i + 1;
+      if (!line[0]) {
+        free(line);
+        continue;
+      }
+      eq = strchr(line, '=');
+      if (!eq) {
+        fprintf(stderr, "automod: automod.conf: expected key=value: %s\n", line);
+        free(line);
+        continue;
+      }
+      key = conf_trim(line, (size_t)(eq - line));
+      val = conf_trim(eq + 1, strlen(eq + 1));
+      if (!strcmp(key, "out") && !L->out_given) {
+        L->out = val;
+      } else if (!strcmp(key, "typedefs") && !L->td_given) {
+        if (!strcmp(val, "expand"))
+          g_typedefs = TD_EXPAND;
+        else if (!strcmp(val, "c11"))
+          g_typedefs = TD_C11;
+        else if (!strcmp(val, "forbid"))
+          g_typedefs = TD_FORBID;
+        else
+          fprintf(stderr, "automod: automod.conf: bad typedefs value: %s\n", val);
+      } else if (strcmp(key, "out") && strcmp(key, "typedefs")) {
+        fprintf(stderr, "automod: automod.conf: unknown key: %s\n", key);
+      }
+      free(key);
+      if (val != L->out)
+        free(val);
+      free(line);
+    }
+  }
+  free(text);
+}
+
 static char *abs_path(const char *root, const char *rel) {
   if (rel[0] == '/' || (isalpha((unsigned char)rel[0]) && rel[1] == ':'))
     return normpath(rel);
@@ -3156,7 +3252,8 @@ static void lsp_dispatch(Lsp *L, const char *method, const JV *id, const JV *par
     char *sl;
     L->root = ru ? uri_to_path(ru) : (rp ? xstrdup(rp) : xstrdup("."));
     L->root = normpath(L->root);
-    L->out = abs_path(L->root, L->out ? L->out : ".cmod/module.h");
+    lsp_load_conf(L);
+    L->out = abs_path(L->root, L->out ? L->out : ".cmod/mod.h");
     sl = strrchr(L->out, '/');
     g_hub = sl ? sl + 1 : L->out;
     if (L->nfiles == 0)
@@ -3228,9 +3325,21 @@ static int lsp_main(int argc, char **argv) {
   _setmode(_fileno(stdout), _O_BINARY);
 #endif
   for (i = 2; i < argc; i++) {
-    if (!strcmp(argv[i], "-o") && i + 1 < argc)
+    if (!strcmp(argv[i], "-o") && i + 1 < argc) {
       L.out = argv[++i];
-    else if (argv[i][0] == '-')
+      L.out_given = 1;
+    } else if (!strncmp(argv[i], "--typedefs=", 11)) {
+      L.td_given = 1;
+      const char *v = argv[i] + 11;
+      if (!strcmp(v, "expand"))
+        g_typedefs = TD_EXPAND;
+      else if (!strcmp(v, "c11"))
+        g_typedefs = TD_C11;
+      else if (!strcmp(v, "forbid"))
+        g_typedefs = TD_FORBID;
+      else
+        usage();
+    } else if (argv[i][0] == '-')
       usage();
     else
       PUSH(L.files, L.nfiles, L.cfiles, argv[i]);
@@ -3253,12 +3362,12 @@ static int lsp_main(int argc, char **argv) {
 
 static void print_usage(FILE *f) {
   fputs(
-      "usage: automod hub   [-o .cmod/module.h] [-m module] [-i import] [--typedefs=expand|c11|forbid]\n"
+      "usage: automod hub   [-o .cmod/mod.h] [-m module] [-i import] [--typedefs=expand|c11|forbid]\n"
       "                     [--cpp=local|cc] [--cpp-flags=STRING] files...\n"
       "       automod gen   [-r root] [-o outdir] files...\n"
       "       automod print file.c\n"
       "       automod link  [-r root] [-e ext] entry.c files...\n"
-      "       automod lsp   [-o module.h] [files...]\n",
+      "       automod lsp   [-o mod.h] [files...]\n",
       f);
 }
 
@@ -3335,7 +3444,7 @@ int main(int argc, char **argv) {
     usage();
   if (!strcmp(cmd, "hub")) {
     const char *sl;
-    out = normpath(out ? out : ".cmod/module.h");
+    out = normpath(out ? out : ".cmod/mod.h");
     sl = strrchr(out, '/');
     g_hub = sl ? sl + 1 : out;
   } else if (!out)

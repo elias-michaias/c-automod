@@ -1,5 +1,5 @@
 #define module bad
-#include "module.h"
+#include "mod.h"
 
 typedef struct Foo {
     int x;

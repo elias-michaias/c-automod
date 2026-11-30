@@ -1,6 +1,6 @@
 #define module app
 #define import (counter, geom, mac, math, stats, vec)
-#include "module.h"
+#include "mod.h"
 
 int run(void) {
   Vec2 a = vec2_make(1, 2);
