@@ -8,3 +8,13 @@ example/*/deps.mk
 example/*/mods/
 __pycache__/
 example/param/vec_*.c
+
+# the server writes these into each project folder
+.cmod/
+tests/*/mod.h
+tests/*/mod.h.symbols
+tests/*/mods/
+tests/*/deps.mk
+
+tests/*/bad/mod.h
+tests/param/mod.h

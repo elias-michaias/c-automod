@@ -1,4 +1,4 @@
-#define module Into(T: type)
+#define module Into, (T: type)
 #include "mod.h" // IWYU pragma: keep
 #include "trait.h" // IWYU pragma: keep
 

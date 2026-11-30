@@ -47,11 +47,17 @@ test-lsp-param: automod
 test-lsp-features: automod
 	python3 tests/lsp_features_check.py
 
+# clang reads a template file on its own: the comma form parses, and dispatch leaves it alone.
+test-clang: automod
+	sh tests/clang.sh $(CURDIR)/automod
+
 # These must be rejected.
 test-negative: automod
 	./automod hub -o example/c99/mod.h $(C99_SRCS)
 	! ./automod hub -o /tmp/automod-neg.h tests/aggregate_typedef.c 2>/dev/null
 	! ./automod hub -o /tmp/automod-neg.h tests/fnptr_signature.c 2>/dev/null
+	! ./automod hub -o /tmp/automod-neg.h tests/annotation.c 2>/dev/null
+	./automod hub -o /tmp/automod-prose.h tests/annotation_prose.c
 	! ./automod hub --typedefs=forbid -o /tmp/automod-neg.h $(C99_SRCS) 2>/dev/null
 	rm -rf /tmp/automod-nofid && mkdir -p /tmp/automod-nofid && cp example/c99/*.c /tmp/automod-nofid/
 	sed -i '/#define fileid/d' /tmp/automod-nofid/geom_pt.c
@@ -142,7 +148,7 @@ test-conf: automod
 	cd /tmp/automod-conf && ! $(CURDIR)/automod hub counter.c 2>/dev/null
 	cd /tmp/automod-conf && $(CURDIR)/automod hub --typedefs=c11 counter.c && test -f gen/mod.h
 
-check: test test-c11 test-cpp test-negative test-lsp test-conf test-param test-param-negative test-lsp-param test-lsp-features test-dispatch test-prune test-fragments test-unity test-build test-sig test-functor test-bench test-source
+check: test test-c11 test-cpp test-negative test-lsp test-conf test-param test-param-negative test-lsp-param test-lsp-features test-clang test-dispatch test-prune test-fragments test-unity test-build test-sig test-functor test-bench test-source
 
 clean:
 	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv /tmp/automod-lsp /tmp/automod-conf /tmp/automod-pneg example/param/mod.h example/param/mod.h.symbols example/param/deps.mk example/param/mods example/param/vec_int.c example/param/vec_cstr.c example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/mod.h example/c11/mod.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk

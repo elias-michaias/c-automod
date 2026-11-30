@@ -1,4 +1,4 @@
-#define module vec(T: type)
+#define module vec, (T: type)
 #include "mod.h" // IWYU pragma: keep
 #include "trait.h" // IWYU pragma: keep
 #define import (Into)

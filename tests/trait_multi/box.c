@@ -1,4 +1,4 @@
-#define module box(T: type, U: type)
+#define module box, (T: type, U: type)
 #include "mod.h" // IWYU pragma: keep
 #include "trait.h" // IWYU pragma: keep
 #define import (Conv)

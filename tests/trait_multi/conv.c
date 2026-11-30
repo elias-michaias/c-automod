@@ -1,4 +1,4 @@
-#define module Conv(From: type, To: type)
+#define module Conv, (From: type, To: type)
 #include "mod.h" // IWYU pragma: keep
 #include "trait.h" // IWYU pragma: keep
 

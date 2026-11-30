@@ -73,9 +73,9 @@ Use the editor integration described in [doc/lsp.md](doc/lsp.md) to regenerate `
 | **Go-to-definition that skips headers** | Jump-to-definition goes to the `.c` file, never into the generated header. clangd still handles everything else. |
 | **Macros and doc comments travel** | `#define`s and doc comments reach the files that import them, and compiler errors point at your source. |
 | **Typedef modes** | Strict C99 by default. A C11 mode keeps typedef names in the header. See [typedefs](doc/README.md#typedefs). |
-| **Template modules** | One module, many types. `#define module vec(t: type)` generates `vec_int`, `vec_cstr`, and so on, each with its own functions in `mod.h`. See [parametric modules](doc/README.md#parametric-modules). |
+| **Template modules** | One module, many types. `#define module vec, (t: type)` generates `vec_int`, `vec_cstr`, and so on, each with its own functions in `mod.h`. See [parametric modules](doc/README.md#parametric-modules). |
 | **Signatures** | `#define signature Ordered` declares what a module must define. `#define module IntOrd: Ordered` checks that `IntOrd_t` and `IntOrd_compare` exist with matching types, and reports what's missing. See [signatures](doc/README.md#signatures). |
-| **Functors** | Modules that take modules. `#define module Set(O: Ordered): SetS` builds a set for any `O` that satisfies `Ordered`. `#define IntSet Set(IntOrd)` names the instance, so you call `IntSet_insert`. See [parametric modules](doc/README.md#parametric-modules). |
+| **Functors** | Modules that take modules. `#define module Set, (O: Ordered): SetS` builds a set for any `O` that satisfies `Ordered`. `#define IntSet Set(IntOrd)` names the instance, so you call `IntSet_insert`. See [parametric modules](doc/README.md#parametric-modules). |
 
 ## Editor integration
 

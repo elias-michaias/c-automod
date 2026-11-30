@@ -10,7 +10,7 @@ Each edit regenerates the whole header from the open buffers, and the server fin
 
 ## Configuration
 
-`automod.conf` in the workspace root (read by the server) or in the current directory (read by `automod hub`, `gen`, and `link`). It is `key=value` per line, with `#` for comments:
+`automod.conf` in the project's folder (read by the server and by `automod hub`, `gen`, and `link`). It is `key=value` per line, with `#` for comments:
 
 ```
 out=mod.h
@@ -23,9 +23,23 @@ The server regenerates the header from the templates, the same as `automod hub` 
 
 ## Running it
 
-Start `automod lsp` for C files, with the workspace root set to the directory that holds `automod.conf`. The server runs without the file, using the defaults, but keep the file in the project root so `out` and `typedefs` are where you expect.
+Start `automod lsp` with the editor's workspace open. The server finds projects by their `automod.conf` files:
+
+- **A project is a folder with an `automod.conf`.** Each file belongs to the nearest folder above it that has one, so a monorepo can hold many projects, each with its own `out`, settings, and header. Folders below a project that have their own `automod.conf` are projects of their own.
+- **Without a config, the workspace is the project.** A file with no `automod.conf` above it belongs to the workspace root, with the defaults.
+- **Each project gets its header when the editor starts,** and again when one of its files changes. Only that project is rebuilt, so one project's errors don't stop another's header.
+- **Only module files take part.** A C file with no `#define module` or `#define signature` line is ignored, so an ordinary `.c` file with syntax the generator doesn't read can't break its project.
+- **`-o` overrides every project's `out`.**
+
+A project whose build fails writes no header, so its files show `mod.h` not found until the error is fixed. Run `automod hub` in that folder to see the message.
 
 clangd needs the same `-std` and `-I` flags as your build, for example in `compile_flags.txt`. After the first generation, restart clangd once so it reads the new `mod.h`.
+
+## Templates and functors in an editor
+
+Write a template's module line in the comma form, `#define module vec, (T: type)`, and a functor's as `#define module Set, (O: Ordered): SetS`. Clangd and clang read the header the same way as the compiler, and the call form, `vec(T: type)`, breaks the header's `#if` gates when a file is read on its own. `tests/clang.sh` checks that the comma form parses and that dispatch leaves a template's own definitions alone.
+
+A template's placeholder types go in a `// -- private` region, as `vec` does with `T`. A functor's parameter names (`O_t`, `O_compare`) need placeholders in a `// -- private begin` / `// -- private end` region too.
 
 ## Go-to-definition
 

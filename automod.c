@@ -510,7 +510,7 @@ typedef struct {
   Alias *al;
   size_t nal, cal; /* scalar typedefs expanded in --typedefs=expand */
   char *fid; /* from "#define fileid <name>" */
-  char **par; /* parameters, from "#define module vec(t: type)" */
+  char **par; /* parameters, from "#define module vec, (t: type)" */
   size_t npar, cpar;
   char **parsig; /* per parameter: the signature it must satisfy, or NULL for a type */
   size_t nparsig, cparsig;
@@ -520,7 +520,7 @@ typedef struct {
   char *ispec; /* for an instance: "vec(int)", to spot a name used twice */
   char *tmpl; /* for an instance: the template it comes from */
   char *tmacro; /* for an instance: the template's own macro, "#define vec(T) ..." */
-  int aline; /* a template: the line of its // -- template annotation */
+  int aline; /* a template: the line of its module declaration, #define module vec, (T: type) */
   Op *ops; /* the template's operations: functions named vec_*, and their arity */
   size_t nops, cops;
   char **fargs, **fsigs; /* for an instance of a functor: each argument, and its signature */
@@ -939,14 +939,23 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
   free(o.p);
 }
 
-/* "#define module vec(T, U)": the parameter names, from r just past the '(' */
+/* "#define module vec, (T, U)": the parameter names, from r just past the '(' */
 /* After "#define module name": the parameters, "(t: type, O: Ordered)", then the
  * signatures the module asserts, ": Sig, Sig". A parameter's kind is type for a type,
  * or a signature for a module. */
 static void module_head(Mod *m, const Tok *k, const char *r, const char *e) {
-  const char *bad = "a parameter is a name and a kind: vec(t: type) or Set(O: Ordered)";
+  const char *bad = "a parameter is a name and a kind: vec, (t: type) or Set, (O: Ordered)";
   while (r < e && isspace((unsigned char)*r))
     r++;
+  /* the comma form, #define module vec, (T: type), is what an editor's preprocessor reads
+   * (see CMOD_THIS in the header); the call form, vec(T: type), is the same */
+  if (r < e && *r == ',') {
+    r++;
+    while (r < e && isspace((unsigned char)*r))
+      r++;
+    if (r >= e || *r != '(')
+      fail_at(m, k->line, bad);
+  }
   if (r < e && *r == '(') {
     r++;
     m->aline = k->line;
@@ -2056,19 +2065,31 @@ static Mod load_text_off(const char *file, char *src, size_t n, const char *root
   return m;
 }
 
-/* "// -- template vec(T, U)" makes the file a template with those parameters. Its
- * module name must match the annotation's. */
-/* Templates are declared on the module line, #define module vec(t: type), so the old
- * "// -- template" annotation is an error. */
+/* Templates are declared on the module line, #define module vec, (t: type), so the old
+ * "// -- template" annotation, from before templates were declared on the module line, is
+ * an error: the message says where the parameters go now. */
 static void reject_template_annotation(const Mod *m) {
   const char *pat = "-- template";
-  size_t i, pl = strlen(pat), line = 1;
-  for (i = 0; i + pl <= m->srclen; i++) {
-    if (m->src[i] == '\n')
-      line++;
-    if (!memcmp(m->src + i, pat, pl))
-      fail_at(m, (int)line,
-              "templates are declared on the module line: #define module vec(t: type)");
+  size_t i = 0, line = 1;
+  /* the annotation is a line comment: "//" then the marker, first on its line. Text that
+   * only mentions it (in a string or a comment's prose) is not one. */
+  while (i < m->srclen) {
+    size_t b = i, e;
+    while (b < m->srclen && (m->src[b] == ' ' || m->src[b] == '\t'))
+      b++;
+    e = b;
+    while (e < m->srclen && m->src[e] != '\n')
+      e++;
+    if (e - b >= 2 && m->src[b] == '/' && m->src[b + 1] == '/') {
+      size_t c = b + 2;
+      while (c < e && m->src[c] == ' ')
+        c++;
+      if (e - c >= strlen(pat) && !memcmp(m->src + c, pat, strlen(pat)))
+        fail_at(m, (int)line,
+                "templates are declared on the module line: #define module vec, (t: type)");
+    }
+    i = e + 1;
+    line++;
   }
 }
 
@@ -3455,7 +3476,7 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
     if (LF[x]->fid)
       bfmt(&cond, "!CMOD_EQ(fileid, %s)", LF[x]->fid);
     else
-      bfmt(&cond, "!CMOD_EQ(%s, %s)", g_mname, ms[lo].modname);
+      bfmt(&cond, "!CMOD_EQ(CMOD_THIS, %s)", ms[lo].modname);
     if (g_unity == UNITY_ON) {
       if (LF[x]->fid)
         bfmt(&cond, " && !defined(CMOD_IN_UNIT_F_%s)", LF[x]->fid);
@@ -3905,7 +3926,7 @@ static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
         bfmt(&params, ", a%lu", (unsigned long)a);
         bfmt(&args, ", a%lu", (unsigned long)a);
       }
-      bfmt(h, "#if !CMOD_EQ(%s, %s)\n#line %d ", g_mname, ms[i].tmpl, op->line);
+      bfmt(h, "#if !CMOD_EQ(CMOD_THIS, %s)\n#line %d ", ms[i].tmpl, op->line);
       put_c_string(h, ms[i].path);
       bfmt(h, "\n#define %s(%s) %s(%s)\n#endif\n", op->name, params.p, e.p, args.p);
       free(e.p);
@@ -4074,7 +4095,7 @@ static void prune(const char *dir, const Mod *ms, size_t n, int sigs, size_t ng)
 static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t first,
                     const char *name, int depth) {
   size_t x, k;
-  bfmt(g, "CMOD_EQ(%s, %s) || CMOD_HAS(%s, %s)", g_mname, name, name, g_iname);
+  bfmt(g, "CMOD_EQ(CMOD_THIS, %s) || CMOD_HAS(%s, %s)", name, name, g_iname);
   for (x = first; x < n; x++) {
     if (!ms[x].is_inst || !ms[x].modname || strcmp(ms[x].modname, name))
       continue;
@@ -4928,6 +4949,8 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
   bputs(&h, "#ifndef CMOD_HUB_DEFS\n#define CMOD_HUB_DEFS\n"
             "#define CMOD_EQ(a, b) CMOD_EQ_(a, b)\n"
             "#define CMOD_EQ_(a, b) CMOD_EQ__##a##_##b\n"
+            "#define CMOD_MOD_NAME(...) CMOD_MOD_NAME_(__VA_ARGS__, ~)\n"
+            "#define CMOD_MOD_NAME_(m, ...) m\n"
             "#define CMOD_STRIP(...) __VA_ARGS__\n"
             "#define CMOD_HAS(m, tup) CMOD_HAS_A(m, CMOD_STRIP tup)\n"
             "#define CMOD_HAS_A(m, rest) CMOD_HAS_B(m, rest)\n"
@@ -4954,6 +4977,7 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
   for (i = first; i < n; i++)
     if (ms[i].is_inst && first_of_tmpl(ms, first, i))
       bfmt(&h, "#define CMOD_EQ__%s_%s 1\n", ms[i].tmpl, ms[i].tmpl);
+  bfmt(&h, "#define CMOD_THIS CMOD_MOD_NAME(%s)\n", g_mname);
   bputs(&h, "#endif\n");
   for (i = first; i < n; i++)
     if (ms[i].is_inst && ms[i].tmacro && first_of_tmpl(ms, first, i)) {
@@ -5519,12 +5543,25 @@ typedef struct {
   char *text;
   size_t len;
 } Doc;
+/* A project: the folder with an automod.conf, its header (out), and its module files. */
+static void conf_reset(int td_given);
+static char *load_conf(const char *dir, int out_given, int td_given);
+static char *abs_path(const char *root, const char *rel);
+
 typedef struct {
-  Doc *docs;
-  size_t ndocs, cdocs;
   char *root, *out;
   char **files;
   size_t nfiles, cfiles;
+} Proj;
+typedef struct {
+  Doc *docs;
+  size_t ndocs, cdocs;
+  char *root;            /* the workspace: the folder the editor opened */
+  Proj **projs;
+  size_t nprojs, cprojs;
+  char *cli_out;         /* -o, which overrides every project's out */
+  char **cli_files;      /* files named on the command line */
+  size_t ncli, ccli;
   int shutdown;
   int out_given, td_given; /* set from the command line */
 } Lsp;
@@ -5540,13 +5577,28 @@ static int has_c_suffix(const char *p) {
   size_t n = strlen(p);
   return n > 2 && !strcmp(p + n - 2, ".c");
 }
-static int lsp_has_file(const Lsp *L, const char *path) {
+/* whether dir is a project: it has an automod.conf */
+static int has_conf(const char *dir) {
+  Buf b = {0};
+  FILE *f;
+  bfmt(&b, "%s/automod.conf", dir);
+  f = fopen(b.p, "r");
+  free(b.p);
+  if (f) {
+    fclose(f);
+    return 1;
+  }
+  return 0;
+}
+
+static int proj_has_file(const Proj *p, const char *path) {
   size_t i;
-  for (i = 0; i < L->nfiles; i++)
-    if (!strcmp(L->files[i], path))
+  for (i = 0; i < p->nfiles; i++)
+    if (!strcmp(p->files[i], path))
       return 1;
   return 0;
 }
+static Proj *lsp_proj_of(Lsp *L, const char *path);
 /* text of a file as the editor has it: the unsaved buffer if open, else the disk */
 static char *lsp_text(const Lsp *L, const char *path, size_t *len) {
   Doc *d = lsp_doc(L, path);
@@ -5557,7 +5609,7 @@ static char *lsp_text(const Lsp *L, const char *path, size_t *len) {
   }
   return slurp(path, len);
 }
-static void lsp_set_doc(Lsp *L, const char *path, const char *text, size_t len) {
+static Proj *lsp_set_doc(Lsp *L, const char *path, const char *text, size_t len) {
   Doc *d = lsp_doc(L, path);
   if (!d) {
     if (L->ndocs >= L->cdocs) {
@@ -5571,8 +5623,12 @@ static void lsp_set_doc(Lsp *L, const char *path, const char *text, size_t len) 
   free(d->text);
   d->text = xstrndup(text, len);
   d->len = len;
-  if (has_c_suffix(path) && !lsp_has_file(L, path))
-    PUSH(L->files, L->nfiles, L->cfiles, xstrdup(path));
+  {
+    Proj *p = lsp_proj_of(L, path);
+    if (has_c_suffix(path) && !proj_has_file(p, path))
+      PUSH(p->files, p->nfiles, p->cfiles, xstrdup(path));
+    return p;
+  }
 }
 static void lsp_drop_doc(Lsp *L, const char *path) {
   size_t i;
@@ -5620,43 +5676,75 @@ static void write_symbols(const Mod *ms, size_t n, const char *out) {
   free(b.p);
 }
 
-static int lsp_build(Lsp *L) {
+/* whether text has a module or signature declaration at the start of a line: only such files
+ * take part in a project, so a C file that isn't automod's can't break it */
+static int has_module_line(const char *text, size_t len) {
+  size_t i = 0;
+  while (i < len) {
+    size_t b = i, e;
+    while (b < len && (text[b] == ' ' || text[b] == '\t'))
+      b++;
+    e = b;
+    while (e < len && text[e] != '\n')
+      e++;
+    if (e - b > 7 && !memcmp(text + b, "#define", 7) && (text[b + 7] == ' ' || text[b + 7] == '\t')) {
+      size_t k = b + 7;
+      while (k < e && (text[k] == ' ' || text[k] == '\t'))
+        k++;
+      if (e - k > 6 && (!memcmp(text + k, "module", 6) || !memcmp(text + k, "signature", 9)) &&
+          (text[k + 6] == ' ' || text[k + 6] == '\t' || text[k + 6] == '\r' || text[k + 6] == '\0' ||
+           (e - k > 9 && text[k + 9] == ' ')))
+        return 1;
+    }
+    i = e + 1;
+  }
+  return 0;
+}
+
+/* Builds one project's header and symbols. It runs with the project's own automod.conf:
+ * the settings are reset first, since they are the globals the last project set. */
+static int lsp_build(Lsp *L, Proj *p) {
   Mod *ms = NULL;
   size_t n = 0, c = 0, i;
-  for (i = 0; i < L->nfiles; i++) {
+  char *co;
+  conf_reset(L->td_given);
+  co = load_conf(p->root, L->out_given, L->td_given);
+  free(co);
+  g_hub = strrchr(p->out, '/') ? strrchr(p->out, '/') + 1 : p->out;
+  for (i = 0; i < p->nfiles; i++) {
     size_t len = 0;
-    char *text = lsp_text(L, L->files[i], &len);
+    char *text = lsp_text(L, p->files[i], &len);
     Mod m;
     if (!text) /* gone since the scan, e.g. a generated source that was pruned */
       continue;
-    if (is_generated(text, len)) {
+    if (is_generated(text, len) || !has_module_line(text, len)) {
       free(text);
       continue;
     }
-    m = load_text(L->files[i], text, len, L->root);
+    m = load_text(p->files[i], text, len, p->root);
     PUSH(ms, n, c, m);
   }
   {
-    char *gd = source_dir(L->out);
-    expand_templates(&ms, &n, &c, gd, L->root);
+    char *gd = source_dir(p->out);
+    expand_templates(&ms, &n, &c, gd, p->root);
     free(gd);
   }
   for (i = 0; i < n; i++)
     preprocess_local(&ms[i]);
   for (i = 0; i < n; i++)
     parse(&ms[i]);
-  run_hub(ms, n, L->out);
-  write_symbols(ms, n, L->out);
+  run_hub(ms, n, p->out);
+  write_symbols(ms, n, p->out);
   return 0;
 }
 
 #if defined(_WIN32)
 /* No fork here: this memory is not freed until the server exits. */
-static void lsp_regenerate(Lsp *L) {
+static void lsp_regenerate(Lsp *L, Proj *p) {
   volatile int ok = 0;
   if (setjmp(g_fail_jb) == 0) {
     g_fail_armed = 1;
-    lsp_build(L);
+    lsp_build(L, p);
     ok = 1;
   }
   g_fail_armed = 0;
@@ -5664,7 +5752,7 @@ static void lsp_regenerate(Lsp *L) {
     fprintf(stderr, "automod: header generation failed\n");
 }
 #else
-static void lsp_regenerate(Lsp *L) {
+static void lsp_regenerate(Lsp *L, Proj *p) {
   pid_t pid;
   int status = 0;
   pid = fork();
@@ -5673,21 +5761,21 @@ static void lsp_regenerate(Lsp *L) {
     return;
   }
   if (pid == 0)
-    _exit(lsp_build(L));
+    _exit(lsp_build(L, p));
   if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
     fprintf(stderr, "automod: header generation failed\n");
 }
 #endif
 
 /* first symbol named `name`, preferring one declared in file `from` */
-static int lsp_lookup(const Lsp *L, const char *name, const char *from, char **file,
+static int lsp_lookup(const char *out, const char *name, const char *from, char **file,
                       int *line) {
   size_t len = 0, i, ls = 0, nl = strlen(name);
-  char *path = xrealloc(NULL, strlen(L->out) + 9), *text;
+  char *path = xrealloc(NULL, strlen(out) + 9), *text;
   int have_any = 0, have_here = 0;
   char *any_file = NULL, *here_file = NULL;
   int any_line = 0, here_line = 0;
-  snprintf(path, strlen(L->out) + 9, "%s.symbols", L->out);
+  snprintf(path, strlen(out) + 9, "%s.symbols", out);
   text = slurp(path, &len);
   free(path);
   if (!text)
@@ -5774,7 +5862,7 @@ static int name_col(const char *t, size_t n, int line, const char *name) {
   return 0;
 }
 
-static void lsp_definition(const Lsp *L, const JV *id, const JV *params) {
+static void lsp_definition(Lsp *L, const JV *id, const JV *params) {
   const char *uri = jv_strv(jv_get(jv_get(params, "textDocument"), "uri"));
   const JV *pos = jv_get(params, "position");
   const JV *lv = jv_get(pos, "line"), *cv = jv_get(pos, "character");
@@ -5789,7 +5877,7 @@ static void lsp_definition(const Lsp *L, const JV *id, const JV *params) {
   path = uri_to_path(uri);
   text = lsp_text(L, path, &len);
   name = text ? ident_at(text, len, (int)lv->num, (int)cv->num) : NULL;
-  if (!name || !lsp_lookup(L, name, path, &tfile, &tline)) {
+  if (!name || !lsp_lookup(lsp_proj_of(L, path)->out, name, path, &tfile, &tline)) {
     lsp_reply(id, "null");
     return;
   }
@@ -5815,7 +5903,8 @@ static void lsp_definition(const Lsp *L, const JV *id, const JV *params) {
 }
 
 #if defined(_WIN32)
-static void scan_c(const char *dir, char ***files, size_t *n, size_t *c) {
+/* the .c files under dir; with skip, the folders of other projects (those with an automod.conf) are left out */
+static void scan_c(const char *dir, char ***files, size_t *n, size_t *c, int skip) {
   struct _finddata_t fd;
   intptr_t h;
   char *pat = join(dir, "*");
@@ -5829,7 +5918,8 @@ static void scan_c(const char *dir, char ***files, size_t *n, size_t *c) {
       continue;
     p = join(dir, fd.name);
     if (fd.attrib & _A_SUBDIR) {
-      scan_c(p, files, n, c);
+      if (!skip || !has_conf(p))
+        scan_c(p, files, n, c, skip);
       free(p);
     } else if (has_c_suffix(p)) {
       PUSH(*files, *n, *c, p);
@@ -5840,7 +5930,8 @@ static void scan_c(const char *dir, char ***files, size_t *n, size_t *c) {
   _findclose(h);
 }
 #else
-static void scan_c(const char *dir, char ***files, size_t *n, size_t *c) {
+/* the .c files under dir; with skip, the folders of other projects (those with an automod.conf) are left out */
+static void scan_c(const char *dir, char ***files, size_t *n, size_t *c, int skip) {
   DIR *d = opendir(dir);
   struct dirent *e;
   if (!d)
@@ -5852,7 +5943,8 @@ static void scan_c(const char *dir, char ***files, size_t *n, size_t *c) {
       continue;
     p = join(dir, e->d_name);
     if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
-      scan_c(p, files, n, c);
+      if (!skip || !has_conf(p))
+        scan_c(p, files, n, c, skip);
       free(p);
     } else if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && has_c_suffix(p)) {
       PUSH(*files, *n, *c, p);
@@ -5863,6 +5955,88 @@ static void scan_c(const char *dir, char ***files, size_t *n, size_t *c) {
   closedir(d);
 }
 #endif
+
+/* the folder of path's project: the nearest folder above it, inside the workspace, that has
+ * an automod.conf; the workspace itself when none does */
+static char *project_root_of(const Lsp *L, const char *path) {
+  char *d = dirof(path);
+  size_t rl = strlen(L->root);
+  for (;;) {
+    char *up;
+    if (has_conf(d))
+      return d;
+    if (strlen(d) <= rl || strncmp(d, L->root, rl))
+      break;
+    up = dirof(d);
+    free(d);
+    d = up;
+  }
+  free(d);
+  return xstrdup(L->root);
+}
+
+/* the project rooted at root, made the first time one of its files is opened */
+static Proj *lsp_proj_for_root(Lsp *L, const char *root) {
+  size_t k;
+  Proj *p;
+  char *co;
+  for (k = 0; k < L->nprojs; k++)
+    if (!strcmp(L->projs[k]->root, root))
+      return L->projs[k];
+  if (L->nprojs >= L->cprojs) {
+    L->cprojs = L->cprojs ? L->cprojs * 2 : 4;
+    L->projs = xrealloc(L->projs, L->cprojs * sizeof *L->projs);
+  }
+  p = calloc(1, sizeof *p);
+  if (!p)
+    die("out of memory", NULL);
+  L->projs[L->nprojs++] = p;
+  p->root = xstrdup(root);
+  co = load_conf(root, L->out_given, L->td_given);
+  p->out = abs_path(root, L->cli_out ? L->cli_out : co ? co : ".cmod/mod.h");
+  free(co);
+  scan_c(root, &p->files, &p->nfiles, &p->cfiles, 1);
+  for (k = 0; k < p->nfiles; k++)
+    p->files[k] = abs_path(root, p->files[k]);
+  for (k = 0; k < L->ncli; k++) {
+    char *f = abs_path(L->root, L->cli_files[k]), *r = project_root_of(L, f);
+    if (!strcmp(r, root) && !proj_has_file(p, f))
+      PUSH(p->files, p->nfiles, p->cfiles, f);
+    else
+      free(f);
+    free(r);
+  }
+  return p;
+}
+
+static Proj *lsp_proj_of(Lsp *L, const char *path) {
+  char *r = project_root_of(L, path);
+  Proj *p = lsp_proj_for_root(L, r);
+  free(r);
+  return p;
+}
+
+/* the settings a project starts from, before its automod.conf is read on top of them */
+static void conf_reset(int td_given) {
+  size_t k;
+  if (!td_given)
+    g_typedefs = TD_EXPAND;
+  free(g_gen);
+  g_gen = NULL;
+  g_templates = TPL_INLINE;
+  g_dispatch = DISP_OFF;
+  g_fragments = FRAG_OFF;
+  g_unity = UNITY_OFF;
+  g_unity_group = 16;
+  for (k = 0; k < g_nunity_ex; k++)
+    free(g_unity_ex[k]);
+  g_nunity_ex = 0;
+  g_build = BLD_MAKE;
+  free(g_cc);
+  g_cc = NULL;
+  free(g_cflags);
+  g_cflags = NULL;
+}
 
 /* automod.conf: one key=value per line; # starts a comment.
  * keys: out, typedefs. Options given on the command line win over the file. */
@@ -6071,29 +6245,25 @@ static void lsp_dispatch(Lsp *L, const char *method, const JV *id, const JV *par
   if (!strcmp(method, "initialize")) {
     const char *ru = jv_strv(jv_get(params, "rootUri"));
     const char *rp = jv_strv(jv_get(params, "rootPath"));
-    size_t k;
-    char *sl;
     L->root = ru ? uri_to_path(ru) : (rp ? xstrdup(rp) : xstrdup("."));
     L->root = normpath(L->root);
-    {
-      char *co = load_conf(L->root, L->out_given, L->td_given);
-      if (co)
-        L->out = co;
-    }
-    L->out = abs_path(L->root, L->out ? L->out : ".cmod/mod.h");
-    sl = strrchr(L->out, '/');
-    g_hub = sl ? sl + 1 : L->out;
-    if (L->nfiles == 0)
-      scan_c(L->root, &L->files, &L->nfiles, &L->cfiles);
-    for (k = 0; k < L->nfiles; k++)
-      L->files[k] = abs_path(L->root, L->files[k]);
     lsp_reply(id,
               "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1},"
               "\"definitionProvider\":true},\"serverInfo\":{\"name\":\"automod\"}}");
     return;
   }
   if (!strcmp(method, "initialized")) {
-    lsp_regenerate(L);
+    /* every project that has module files gets its header now, as the editor opens them */
+    char **all = NULL;
+    size_t na = 0, ca = 0, k;
+    scan_c(L->root, &all, &na, &ca, 0);
+    for (k = 0; k < na; k++) {
+      char *f = abs_path(L->root, all[k]);
+      lsp_proj_of(L, f);
+      free(f);
+    }
+    for (k = 0; k < L->nprojs; k++)
+      lsp_regenerate(L, L->projs[k]);
     return;
   }
   if (!strcmp(method, "shutdown")) {
@@ -6117,10 +6287,13 @@ static void lsp_dispatch(Lsp *L, const char *method, const JV *id, const JV *par
     }
     if (!uri || !text)
       return;
-    path = uri_to_path(uri);
-    lsp_set_doc(L, path, text, strlen(text));
-    free(path);
-    lsp_regenerate(L);
+    {
+      Proj *p;
+      path = uri_to_path(uri);
+      p = lsp_set_doc(L, path, text, strlen(text));
+      free(path);
+      lsp_regenerate(L, p);
+    }
     return;
   }
   if (!strcmp(method, "textDocument/didClose")) {
@@ -6128,10 +6301,14 @@ static void lsp_dispatch(Lsp *L, const char *method, const JV *id, const JV *par
     char *path;
     if (!uri)
       return;
-    path = uri_to_path(uri);
-    lsp_drop_doc(L, path);
-    free(path);
-    lsp_regenerate(L);
+    {
+      Proj *p;
+      path = uri_to_path(uri);
+      lsp_drop_doc(L, path);
+      p = lsp_proj_of(L, path);
+      free(path);
+      lsp_regenerate(L, p);
+    }
     return;
   }
   if (!strcmp(method, "textDocument/definition")) {
@@ -6153,7 +6330,7 @@ static int lsp_main(int argc, char **argv) {
 #endif
   for (i = 2; i < argc; i++) {
     if (!strcmp(argv[i], "-o") && i + 1 < argc) {
-      L.out = argv[++i];
+      L.cli_out = argv[++i];
       L.out_given = 1;
     } else if (!strncmp(argv[i], "--typedefs=", 11)) {
       L.td_given = 1;
@@ -6169,7 +6346,7 @@ static int lsp_main(int argc, char **argv) {
     } else if (argv[i][0] == '-')
       usage();
     else
-      PUSH(L.files, L.nfiles, L.cfiles, argv[i]);
+      PUSH(L.cli_files, L.ncli, L.ccli, argv[i]);
   }
   for (;;) {
     size_t len = 0;

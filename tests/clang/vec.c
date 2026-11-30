@@ -1,0 +1,26 @@
+#define module vec, (T: type)
+#include "mod.h" // IWYU pragma: keep
+#include "types.h" // IWYU pragma: keep
+
+// -- private
+#define T int
+
+struct vec { T items[16]; int len; };
+
+int vec_push(struct vec *v, T x) {
+    if (v->len == 16)
+        return 0;
+    v->items[v->len++] = x;
+    return 1;
+}
+
+int vec_size(const struct vec *v) { return v->len; }
+
+/* the instance is the second argument */
+int vec_scale(int k, struct vec *v) {
+    (void)v;
+    return k + (int)sizeof(T);
+}
+
+/* the instance is passed by value */
+int vec_total(struct vec v) { return v.len + (int)sizeof(T); }

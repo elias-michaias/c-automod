@@ -105,7 +105,7 @@ A template is a module with type parameters. The parameters are on the module li
 
 ```c
 /* vec.c */
-#define module vec(T: type)
+#define module vec, (T: type)
 #include "mod.h" // IWYU pragma: keep
 #include "types.h" // IWYU pragma: keep
 
@@ -115,6 +115,8 @@ A template is a module with type parameters. The parameters are on the module li
 struct vec { T items[16]; int len; };
 int vec_push(struct vec *v, T x) { /* ... */ }
 ```
+
+Write the module line in the comma form, `vec, (T: type)`, as above. The call form, `vec(T: type)`, means the same to automod, but an editor's preprocessor (clangd, or clang on the file alone) can't read it inside the header's `#if` gates, and reports errors. The comma form reads as a plain name followed by a parameter list, so every file parses on its own. A functor uses the same form: `#define module Set, (O: Ordered): SetS`.
 
 A file uses a template by calling it, and imports the template to see its instances:
 
@@ -142,7 +144,7 @@ cc -o demo app.o main.o
 
 - **Calls.** Every `vec(...)` in a project file is a call. Each argument must be one identifier, so typedef a compound type first (`typedef const char *cstr;`). The call's name is the template's name and the arguments joined with `_`: `vec(int)` is `vec_int`.
 - **Macro.** Automod writes the template's macro into `mod.h`: `#define vec(T) vec_##T`, or `map_##K##_##V` for two parameters. Don't write it yourself.
-- **Several parameters.** `#define module box(T: type, U: type)` takes two arguments: `box(int, float)` is `box_int_float`, and the macro is `#define box(T, U) box_##T##_##U`. Two calls whose names would be the same, such as `box(a_b, c)` and `box(a, b_c)`, are an error.
+- **Several parameters.** `#define module box, (T: type, U: type)` takes two arguments: `box(int, float)` is `box_int_float`, and the macro is `#define box(T, U) box_##T##_##U`. Two calls whose names would be the same, such as `box(a_b, c)` and `box(a, b_c)`, are an error.
 - **Names.** Each name the template declares is renamed per instance: `vec` becomes `vec_int`, and `vec_push` becomes `vec_int_push`. Those names must start with the template's name, `vec` or `vec_`. Anything else is an error, since two instances would define the same name.
 - **Imports.** A file sees an instance only if it imports the template (`(vec)`), or the instance's name (`(vec_int)`). A call without an import is an error, so the import line says what the file depends on.
 - **Nested calls.** A call inside a template's body, or inside a `#define`, instantiates the other template too. A `vec(T)` whose impl is `#define Impl Into(T)` creates `Into_int` for `vec(int)`. A template calling itself is fine.
@@ -223,9 +225,11 @@ int IntOrd_compare(const IntOrd_t *x, const IntOrd_t *y) { return *x < *y ? -1 :
 - **Types.** The module must define the type, as a typedef or a struct tag.
 - **Functions.** The module must define the function with external linkage, and its type must match after the signature's names are mapped and typedefs are expanded. Parameter names don't matter.
 - **Not imported.** A signature is found by name across the input files. `#define import (Ordered)` is an error, since a signature is asserted, not imported.
-- **Templates.** `#define module box(T: type): Sized` on a template asserts the signature on each instance, so `box_int` must define `box_int_t`.
-- **Functors.** A parameter whose kind is a signature takes a module: `#define module Set(O: Ordered)` takes a module that satisfies `Ordered`. The body refers to the argument by its parameter prefix, so `O_t` and `O_compare` become `IntOrd_t` and `IntOrd_compare` for `Set(IntOrd)`. A `#define` names the instance: `#define IntSet Set(IntOrd)` makes the instance `IntSet`, so its symbols are `IntSet_insert` and `IntSet_t`. Without a name, `Set(IntOrd)` is `Set_IntOrd`. Two names for one call give two separate instances, and a name can't be used for two different calls. Only a project file's `#define` names an instance: a template's own defines, such as `#define For vec(T)`, are helpers. The name is also a C macro, so a bare `IntSet` in code expands to `Set_IntOrd`; reach the symbols as `IntSet_insert` and so on.
-- **Functor results.** `#define module Set(O: Ordered): SetS` also asserts the result signature. It's checked on the functor's own names, before any application, and again on each instance.
+- **Templates.** `#define module box, (T: type): Sized` on a template asserts the signature on each instance, so `box_int` must define `box_int_t`.
+- **Functors.** A parameter whose kind is a signature takes a module: `#define module Set, (O: Ordered)` takes a module that satisfies `Ordered`. The body refers to the argument by its parameter prefix, so `O_t` and `O_compare` become `IntOrd_t` and `IntOrd_compare` for `Set(IntOrd)`. A `#define` names the instance: `#define IntSet Set(IntOrd)` makes the instance `IntSet`, so its symbols are `IntSet_insert` and `IntSet_t`. Without a name, `Set(IntOrd)` is `Set_IntOrd`. Two names for one call give two separate instances, and a name can't be used for two different calls. Only a project file's `#define` names an instance: a template's own defines, such as `#define For vec(T)`, are helpers. The name is also a C macro, so a bare `IntSet` in code expands to `Set_IntOrd`; reach the symbols as `IntSet_insert` and so on.
+- **Functor results.** `#define module Set, (O: Ordered): SetS` also asserts the result signature. It's checked on the functor's own names, before any application, and again on each instance.
+
+A functor's body names the argument's types and functions (`O_t`, `O_compare`), which exist only in an instance. An editor reading the file alone doesn't know them, so give them placeholders in a `// -- private begin` / `// -- private end` region, as the test in `tests/clang/set.c` does: `#define O_t int` and `#define O_compare(a, b) ...`. Instances replace them, and the region keeps the hub from renaming them.
 - **Functor arguments.** Each argument is checked against its signature at the call, so `Set(Other)` reports the missing function at the call. The instance imports its arguments, so a file importing only `(Set)` still sees `IntOrd`.
 - **Applying.** A call like `Set(IntOrd)` works wherever a template call does: in code, or inside a `#define`. Its arguments must be modules, and a file that calls it imports the functor, `#define import (Set)`.
 - **`type` is reserved.** It's the kind of a type parameter, so a signature can't be named `type`.

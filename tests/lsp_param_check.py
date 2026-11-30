@@ -89,7 +89,7 @@ assert not Path(work, 'vec_gone.c').exists(), 'the server should prune a stale i
 texts = {n: Path(work, n).read_text() for n in ('vec.c', 'app.c')}
 app = texts['app.c']
 expect('vec (the generated macro)', definition('app.c', app, 'vec(int) a', 'vec'),
-       'vec.c', '#define module vec(T: type)', lambda n: texts[n])
+       'vec.c', '#define module vec, (T: type)', lambda n: texts[n])
 expect('vec_int_push', definition('app.c', app, 'vec_int_push(&a, 1)', 'vec_int_push'),
        'vec.c', 'int vec_push', lambda n: texts[n])
 

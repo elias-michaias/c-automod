@@ -1,5 +1,5 @@
 #!/bin/sh
-# Functors: #define module Set(O: Ordered): SetS takes a module that satisfies Ordered.
+# Functors: #define module Set, (O: Ordered): SetS takes a module that satisfies Ordered.
 # #define IntSet Set(IntOrd) names the instance IntSet, so its symbols are IntSet_insert
 # and so on, with O_ replaced by IntOrd_. The argument is checked at the call, and the
 # functor's own result signature is checked on its body.
