@@ -20,10 +20,8 @@ The trick is that it gets most of its work from C's own preprocessor, and from C
 | Type inference. | Each instance is named where it's called, and an operation is dispatched by the type of its argument. |
 | Namespaces. Every name is global. | Each module's names carry its prefix. A template's names are renamed for each instance. |
 | A way to test which module a file is, or what it imports. | Macro existence. `CMOD_EQ` is true when a macro with a given name is defined. |
-| Macros with an unlimited number of arguments. | An import list is counted with a chain of macros, up to 32 names. |
 | Prototypes, or the knowledge of what's declared where. | The header declares every public name, so no prototypes are needed. |
-| Errors that point at the code you wrote. | Instances carry `#line` directives back to the template. |
-| Build systems that know which header a file depends on. | Each object depends on the signatures of what it sees. |
+| Build systems that don't know which edits matter. | make, ninja, and just recompile each file that depends on what changed: a body edit recompiles one file, and a public change recompiles its importers. |
 
 ## Generics without a parser
 
