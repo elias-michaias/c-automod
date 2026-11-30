@@ -95,7 +95,9 @@ A rebuild recompiles the objects that depend on what changed. Two kinds of chang
 - **A body change** in a module, with its public declarations the same. Only that module's file is compiled again.
 - **A public change**, such as a new declaration, a type, or a macro. The module's importers are compiled again too. Their dependencies are recorded per module, so a change to `foo` doesn't rebuild a file that never uses `foo`.
 
-Make, ninja, and just record those per-module dependencies. CMake and Meson make every object depend on `mod.h` instead, so a public change rebuilds every object, which is slower in a large project and never misses a rebuild. Measured on a four-module project, `foo` ← `bar` ← `app`, plus an unrelated `qux`:
+Make, ninja, and just record those per-module dependencies. With the default `fragments=off`, CMake and Meson depend on `mod.h` instead, so a public change rebuilds every object that includes it. That's slower in a large project, but it never misses a rebuild. With `fragments=on`, each module's code is in its own file under `.automod/mods/`, and `mod.h` only includes those files. CMake and Meson then record the same per-module dependencies as make, so incremental builds work with them too. `fragments=on` is still off by default, because it was slower in the functor benchmark (see [config.md](config.md#layout)).
+
+Measured on a four-module project, `foo` ← `bar` ← `app`, plus an unrelated `qux`, with the default layout:
 
 | Edit to `foo` | make, ninja, just | CMake, Meson |
 |---|---|---|
