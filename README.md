@@ -4,6 +4,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/elias-michaias/c-automod/actions/workflows/build.yml"><img src="https://github.com/elias-michaias/c-automod/actions/workflows/build.yml/badge.svg?branch=main" alt="build status"></a>
   <img src="https://img.shields.io/badge/implementation-single--file-brightgreen" alt="single file">
   <img src="https://img.shields.io/badge/standard-ISO%20C99-blue" alt="ISO C99">
   <a href="https://github.com/elias-michaias/c-automod"><img src="https://img.shields.io/github/stars/elias-michaias/c-automod?style=social" alt="GitHub stars"></a>
