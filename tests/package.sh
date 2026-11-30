@@ -63,13 +63,15 @@ edit() {
 # wouldn't count as newer, so the test waits before each edit
 settle() {
   sleep 2
+  rm -rf snap && mkdir snap && cp -r mods stamps snap/
 }
 expect_rebuilt() {
   got=$(rebuilt)
   if [ "$got" != "$1" ]; then
     echo "package: rebuilt [$got], expected [$1]"
     make -n -d 2>&1 | grep 'newer than target' | head -20
-    ls -l --full-time mods stamps 2>/dev/null
+    diff -r snap/mods mods | cat -A | head -30
+    diff -r snap/stamps stamps | cat -A | head -10
     exit 1
   fi
 }
