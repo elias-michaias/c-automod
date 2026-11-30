@@ -12,11 +12,18 @@ Declarations, types, and macros are visible to importers. `// -- private` above 
 
 ## Typedefs
 
-C keeps struct names in their own namespace. After `struct Vec2 { int x, y; };`, the bare name `Vec2` is an error until you add `typedef struct Vec2 Vec2;`, and every file that uses the type needs that line. Most projects write it by hand, once per type, in each header. automod writes it for you: each `struct`, `union`, and `enum` in a module gets a generated typedef of its own name in `mod.h`, so `Vec2` works in any file that includes the header. Which files can use the type by value is a separate question, covered in [Ownership and `fileid`](#ownership-and-fileid).
+automod has three typedef modes, set with `--typedefs=` or `typedefs=` in `automod.conf`. Start with the default, `expand`: it generates a typedef for every struct, union, and enum, so don't write those yourself. The other two modes, `c11` and `forbid`, are described below.
 
-Don't write that typedef yourself. `typedef struct X { ... } X;` is an error, and so is repeating the generated `typedef struct X X;`.
+C keeps struct names in their own namespace. After `struct Vec2 { int x, y; };`, the bare name `Vec2` is an error until a typedef exists, and every file that uses the type needs one. Most projects write `typedef struct Vec2 Vec2;` by hand, once per type, in each header. automod writes it into `mod.h`, so `Vec2` works in any file that includes the header. Which files can use the type by value is covered in [Ownership and `fileid`](#ownership-and-fileid).
 
-Other typedefs (scalar, function-pointer, array) are not generated. You write them as usual, and the mode set with `--typedefs=` or `typedefs=` in `automod.conf` decides how the header carries them.
+In `expand` mode, these are errors:
+
+- `typedef struct X { ... } X;`, a typedef of a struct body. Write `struct X { ... };` instead.
+- `typedef struct X X;`, which repeats the generated typedef.
+
+`c11` mode accepts both. Under strict C99, its repeat hits the same redefinition problem described under [c11](#c11). `forbid` rejects every typedef in a module source.
+
+Other typedefs (scalar, function-pointer, array) are not generated. You write them as usual, and the mode decides how the header carries them.
 
 ### `expand` (default)
 
