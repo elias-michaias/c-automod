@@ -42,7 +42,7 @@ int cache_slot(int key) { return key & 15; }
 #include "mod.h"
 ```
 
-A file that imports `shapes` sees `geom`, but not `stats`. Each exported name must be one of the module's own imports. Exports pass on transitively: if `top` imports `shapes`, and `shapes` exports `geom`, `top` sees `geom` too.
+A file that imports `shapes` sees `geom`, but not `stats`. Each exported name must be one of the module's own imports, or a functor instance the module applies itself (see [Functors](#functors)). Exports pass on transitively: if `top` imports `shapes`, and `shapes` exports `geom`, `top` sees `geom` too.
 
 ## Types
 
@@ -238,9 +238,8 @@ The body names its argument's types and functions as `O_t` and `O_compare`. A ca
 /* app.c */
 #define module app
 #define import (Set, IntOrd)
-#include "mod.h"
-
 #define IntSet Set(IntOrd)
+#include "mod.h"
 
 int app_count(void) {
     IntSet_t s = 0;
@@ -253,7 +252,11 @@ int app_count(void) {
 
 `#define IntSet Set(IntOrd)` names the instance, so its symbols are `IntSet_insert` and `IntSet_t`. Without a name, `Set(IntOrd)` is `Set_IntOrd`. Two names for one call give two separate instances, and a name can't be used for two different calls. The name is also a macro, so a bare `IntSet` in code means `Set(IntOrd)`.
 
+The name can be defined above or below `#include "mod.h"`. Above it, the module line, the imports, and the instances of what it applies sit together, and the export above can name an instance defined below it.
+
 The call checks its argument. `Set(Other)` reports which function is missing, at the call. The instance imports its arguments, so a file that imports only `(Set)` still sees `IntOrd`. The file that calls a functor imports it: `#define import (Set)`.
+
+A functor can take several modules, `#define module Table, (K: Ordered, V: Showable)`, applied as `Table(IntOrd, Name)`. Each argument is checked against its own signature, and each parameter is replaced by its own argument. A file can export an instance it applies itself: with `#define export (IntSet)` and `#define IntSet Set(IntOrd)`, importers of the file see `IntSet_insert` and `IntSet_t`, and the file doesn't import `IntSet`. The export is refused if the name is an instance some other file applied, or a name the file doesn't define.
 
 A functor can also assert a result signature, `#define module Set, (O: Ordered): SetS`. The hub checks the functor's own body against `SetS`, and checks every instance too. Its own file sees the parameter names declared, so the editor reads the body without placeholders.
 

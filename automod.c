@@ -2814,9 +2814,9 @@ static void expand_names(Mod *ms, size_t n, char ***lp, size_t *np, size_t *cp) 
   *cp = cni;
 }
 
-/* An export must be one of the module's imports, and only a module exports: not a
- * template (import it where it's used) and not a signature. Runs before the imports are
- * expanded, so the names are as written. */
+/* An export must be one of the module's imports, or a functor instance the module applies
+ * itself, and only a module exports: not a template (import it where it's used) and not a
+ * signature. Runs after the instances are made, so an applied name is one of them. */
 static void check_exports(const Mod *ms, size_t n) {
   size_t i, k, x;
   for (i = 0; i < n; i++) {
@@ -2835,6 +2835,10 @@ static void check_exports(const Mod *ms, size_t n) {
       char msg[256];
       for (x = 0; x < m->nimp; x++)
         if (!strcmp(m->imp[x], m->exp[k]))
+          imported = 1;
+      for (x = 0; !imported && x < n; x++)
+        if (ms[x].is_inst && ms[x].callpath && ms[x].modname &&
+            !strcmp(ms[x].modname, m->exp[k]) && !strcmp(ms[x].callpath, m->path))
           imported = 1;
       if (!imported) {
         snprintf(msg, sizeof msg, "export of %s needs #define import (%s)", m->exp[k],

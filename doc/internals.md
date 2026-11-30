@@ -75,6 +75,8 @@ A functor is a module with a signature parameter: `#define module Set, (O: Order
 - The functor's import list is rewritten the same way. The instance's `O` becomes an import of `IntOrd`, so it sees `IntOrd`, and nothing else is imported for it.
 - The argument is checked against the signature. The hub compares the names and the types of the items the scanner found in `IntOrd` with those of `Ordered`, and reports the line where they disagree.
 - `#define IntSet Set(IntOrd)` names the instance. The hub reads the alias from the `#define`, so the instance's functions are `IntSet_insert` and so on, and the alias is local to the file that writes it.
+- A functor takes one parameter per module, `#define module Table, (K: Ordered, V: Showable)`, and each argument is checked against its own signature. The instance is the functor's text with each parameter replaced by its argument, so `Table(IntOrd, Name)` calls `IntOrd_compare` and `Name_show`.
+- A file can export an instance it applies itself, without importing that name. Each instance records the file that asked for it, so the export check accepts the name when that file is the same one. An instance another file applied, or a name the file doesn't define, is still refused.
 
 ## Visibility is preprocessor state
 
