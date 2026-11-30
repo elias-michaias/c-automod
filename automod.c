@@ -4162,7 +4162,44 @@ static int first_line_has(const char *path, const char *needle) {
   return strstr(line, needle) != NULL;
 }
 
-#if !defined(_WIN32)
+/* The names in dir, without "." and "..", for prune. A folder that can't be read has none.
+ * Free them with free_names. */
+static char **dir_names(const char *dir, size_t *n) {
+  char **v = NULL;
+  size_t c = 0;
+  *n = 0;
+#if defined(_WIN32)
+  struct _finddata_t fd;
+  intptr_t h;
+  char *pat = join(dir, "*");
+  h = _findfirst(pat, &fd);
+  free(pat);
+  if (h != -1) {
+    do {
+      if (fd.name[0] != '.')
+        PUSH(v, *n, c, xstrdup(fd.name));
+    } while (_findnext(h, &fd) == 0);
+    _findclose(h);
+  }
+#else
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  while (d && (e = readdir(d)) != NULL)
+    if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+      PUSH(v, *n, c, xstrdup(e->d_name));
+  if (d)
+    closedir(d);
+#endif
+  return v;
+}
+
+static void free_names(char **v, size_t n) {
+  size_t i;
+  for (i = 0; i < n; i++)
+    free(v[i]);
+  free(v);
+}
+
 /* whether unity/group<k>.c is one of the ng groups this run writes */
 static int unity_keep(const char *name, size_t ng) {
   size_t k;
@@ -4181,18 +4218,18 @@ static int unity_keep(const char *name, size_t ng) {
  * module that is gone, and with sigs the .pub.sig files of older runs. Only files that
  * carry this header's marker are removed; the rest is the user's. */
 static void prune(const char *dir, const Mod *ms, size_t n, int sigs, size_t ng) {
-  DIR *d;
-  struct dirent *e;
+  size_t i, k, nn;
+  char **names;
   Buf pat = {0}, md = {0};
-  size_t k;
   bfmt(&pat, "automod: instance for %s,", g_hub);
-  d = opendir(dir);
-  while (d && (e = readdir(d)) != NULL) {
-    size_t L = strlen(e->d_name), len = 0, eol = 0;
+  names = dir_names(dir, &nn);
+  for (i = 0; i < nn; i++) {
+    const char *nm = names[i];
+    size_t L = strlen(nm), len = 0, eol = 0;
     char *p, *text, *line;
-    if (L < 3 || strcmp(e->d_name + L - 2, ".c"))
+    if (L < 3 || strcmp(nm + L - 2, ".c"))
       continue;
-    p = join(dir, e->d_name);
+    p = join(dir, nm);
     text = slurp(p, &len);
     if (text) {
       while (eol < len && text[eol] != '\n')
@@ -4203,7 +4240,7 @@ static void prune(const char *dir, const Mod *ms, size_t n, int sigs, size_t ng)
         if (g_templates == TPL_SOURCE)
           for (k = 0; k < n; k++)
             if (ms[k].is_inst && strlen(ms[k].modname) + 2 == L &&
-                !memcmp(e->d_name, ms[k].modname, L - 2))
+                !memcmp(nm, ms[k].modname, L - 2))
               live = 1;
         if (!live)
           remove(p);
@@ -4213,59 +4250,56 @@ static void prune(const char *dir, const Mod *ms, size_t n, int sigs, size_t ng)
     }
     free(p);
   }
-  if (d)
-    closedir(d);
+  free_names(names, nn);
+  bfmt(&md, "%s/mods", dir);
   if (sigs) {
     /* signatures from older runs: a module's fragment is its signature now */
-    bfmt(&md, "%s/mods", dir);
-    d = opendir(md.p);
-    while (d && (e = readdir(d)) != NULL) {
-      size_t L = strlen(e->d_name);
+    names = dir_names(md.p, &nn);
+    for (i = 0; i < nn; i++) {
+      const char *nm = names[i];
+      size_t L = strlen(nm);
       int keep = 0;
-      if (L <= 8 || strcmp(e->d_name + L - 8, ".pub.sig"))
+      if (L <= 8 || strcmp(nm + L - 8, ".pub.sig"))
         continue;
       for (k = 0; k < n; k++)
         if (ms[k].modname && strlen(ms[k].modname) == L - 8 &&
-            !memcmp(e->d_name, ms[k].modname, L - 8))
+            !memcmp(nm, ms[k].modname, L - 8))
           keep = 1;
       /* with fragments on, no signature is written, so any left over goes */
       if (g_fragments == FRAG_ON || !keep) {
-        char *p = join(md.p, e->d_name);
+        char *p = join(md.p, nm);
         remove(p);
         free(p);
       }
     }
-    if (d)
-      closedir(d);
+    free_names(names, nn);
   }
   /* mods/: a module's fragment (<name>.h) goes when its module does. Only fragments
    * with this header's marker on their first line are removed, so a file of the user's
    * in mods/ stays. */
   {
-    Buf fm = {0}, fpat = {0};
-    bfmt(&fm, "%s/mods", dir);
+    Buf fpat = {0};
     bfmt(&fpat, "automod: fragment of %s,", g_hub);
-    d = opendir(fm.p);
-    while (d && (e = readdir(d)) != NULL) {
-      size_t L = strlen(e->d_name);
+    names = dir_names(md.p, &nn);
+    for (i = 0; i < nn; i++) {
+      const char *nm = names[i];
+      size_t L = strlen(nm);
       int live = 0;
       char *p;
-      if (L < 3 || strcmp(e->d_name + L - 2, ".h"))
+      if (L < 3 || strcmp(nm + L - 2, ".h"))
         continue;
-      p = join(fm.p, e->d_name);
+      p = join(md.p, nm);
       if (first_line_has(p, fpat.p)) {
         for (k = 0; k < n; k++)
           if (ms[k].modname && strlen(ms[k].modname) == L - 2 &&
-              !memcmp(e->d_name, ms[k].modname, L - 2))
+              !memcmp(nm, ms[k].modname, L - 2))
             live = 1;
         if (g_fragments == FRAG_OFF || !live)
           remove(p);
       }
       free(p);
     }
-    if (d)
-      closedir(d);
-    free(fm.p);
+    free_names(names, nn);
     free(fpat.p);
   }
   /* unity/: a group file of an older run goes unless this run writes it */
@@ -4273,34 +4307,25 @@ static void prune(const char *dir, const Mod *ms, size_t n, int sigs, size_t ng)
     Buf ud = {0}, upat = {0};
     bfmt(&ud, "%s/unity", dir);
     bfmt(&upat, "automod: unity group of %s,", g_hub);
-    d = opendir(ud.p);
-    while (d && (e = readdir(d)) != NULL) {
-      size_t L = strlen(e->d_name);
+    names = dir_names(ud.p, &nn);
+    for (i = 0; i < nn; i++) {
+      const char *nm = names[i];
+      size_t L = strlen(nm);
       char *p;
-      if (L < 3 || strcmp(e->d_name + L - 2, ".c"))
+      if (L < 3 || strcmp(nm + L - 2, ".c"))
         continue;
-      p = join(ud.p, e->d_name);
-      if (!unity_keep(e->d_name, ng) && first_line_has(p, upat.p))
+      p = join(ud.p, nm);
+      if (!unity_keep(nm, ng) && first_line_has(p, upat.p))
         remove(p);
       free(p);
     }
-    if (d)
-      closedir(d);
+    free_names(names, nn);
     free(ud.p);
     free(upat.p);
   }
   free(pat.p);
   free(md.p);
 }
-#else
-static void prune(const char *dir, const Mod *ms, size_t n, int sigs, size_t ng) {
-  (void)dir;
-  (void)ms;
-  (void)n;
-  (void)sigs;
-  (void)ng;
-}
-#endif
 
 /* The condition under which module `name` is in a translation unit (the #if of its
  * header block): its own file, an import of it, and for an instance an import of its
