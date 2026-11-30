@@ -47,4 +47,4 @@ A `#define` in a module's own file is exported under the same `#if` context. Exc
 
 ## Building the examples
 
-`make check` builds and runs `example/c99` (default mode), `example/c11` (c11 mode, no `-Wpedantic`), the `--cpp=cc` path, the LSP test, and the negative tests.
+`make check` builds and runs [`example/c99`](../example/c99/) (default mode), [`example/c11`](../example/c11/) (c11 mode, no `-Wpedantic`), the `--cpp=cc` path, the LSP test, and the negative tests.
