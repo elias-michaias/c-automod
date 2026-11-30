@@ -103,6 +103,32 @@ try:
     check('an open file of the package adds no unprefixed name to the header',
           'twice(' not in header.replace('lib_twice(', '') and 'vec_push' not in header.replace('lib_vec', ''))
     s.close()
+
+    # a project with no vendor, next to one that has: each project's config is its own
+    other = root / 'plain'
+    other.mkdir()
+    (other / 'automod.conf').write_text('out=mod.h\n')
+    (other / 'own.c').write_text('#define module own\n#include "mod.h"\nint own_f(void) { return 1; }\n')
+    s = Server(root)
+    s.open('vendor/foo/util.c')
+    s.open('plain/own.c')
+    check('a project without vendor builds next to one with it',
+          'own_f' in (other / 'mod.h').read_text() if (other / 'mod.h').exists() else False)
+    s.close()
+
+    # a vendored folder that's missing fails that project's header, and nothing else: the
+    # server keeps answering (on Windows, the build runs inside the server)
+    broken = root / 'broken'
+    broken.mkdir()
+    (broken / 'automod.conf').write_text('out=mod.h\nvendor.gone=vendor/nowhere\n')
+    (broken / 'own.c').write_text('#define module own\n#include "mod.h"\nint own_f(void) { return 1; }\n')
+    s = Server(root)
+    s.open('broken/own.c')
+    s.open('app.c')
+    res = s.definition('app.c', 'lib_vec_int_push')
+    check('a missing vendored folder leaves the server answering',
+          s.proc.poll() is None and len(res) == 1)
+    s.close()
 finally:
     shutil.rmtree(work, ignore_errors=True)
 

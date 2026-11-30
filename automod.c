@@ -121,6 +121,11 @@
 /* With the server regenerating in-process (Windows), errors jump back to it. */
 static jmp_buf g_fail_jb;
 static int g_fail_armed = 0;
+static void automod_bail(void) {
+  if (g_fail_armed)
+    longjmp(g_fail_jb, 1);
+  exit(1);
+}
 
 static void die(const char *m, const char *a) {
   fprintf(stderr, "automod: %s%s%s\n", m, a ? ": " : "", a ? a : "");
@@ -6578,6 +6583,7 @@ static Proj *lsp_proj_for_root(Lsp *L, const char *root) {
     die("out of memory", NULL);
   L->projs[L->nprojs++] = p;
   p->root = xstrdup(root);
+  conf_reset(L->td_given);
   co = load_conf(root, L->out_given, L->td_given);
   p->out = abs_path(root, L->cli_out ? L->cli_out : co ? co : ".cmod/mod.h");
   free(co);
@@ -6633,7 +6639,7 @@ static void vendor_add(const char *prefix, const char *dir, const char *root) {
   if (!rn_prefix_ok(prefix) || !dir[0]) {
     fprintf(stderr, "automod: automod.conf: vendor.PREFIX=DIR needs an identifier as the prefix, "
                     "e.g. vendor.lib=./vendor/foo\n");
-    exit(1);
+    automod_bail();
   }
   v.prefix = xstrdup(prefix);
   v.dir = xstrdup(dir);
@@ -6643,13 +6649,13 @@ static void vendor_add(const char *prefix, const char *dir, const char *root) {
     size_t al = strlen(a), bl = strlen(b);
     if (!strcmp(a, b)) {
       fprintf(stderr, "automod: automod.conf: vendor.%s is given twice\n", a);
-      exit(1);
+      automod_bail();
     }
     if ((al < bl && !strncmp(a, b, al) && b[al] == '_') ||
         (bl < al && !strncmp(a, b, bl) && a[bl] == '_')) {
       fprintf(stderr, "automod: automod.conf: vendor prefixes '%s' and '%s' would name the same things\n",
               a, b);
-      exit(1);
+      automod_bail();
     }
   }
   PUSH(g_vendor, g_nvendor, g_cvendor, v);
@@ -7235,7 +7241,7 @@ static int rn_has(const RnSet *s, const char *name) {
 
 static void rn_fail(const char *path, int line, const char *msg) {
   fprintf(stderr, "automod: %s:%d: %s\n", path, line, msg);
-  exit(1);
+  automod_bail();
 }
 
 /* the index of the token that closes the group opened at p[i], or n */
@@ -8050,7 +8056,7 @@ static void rn_clash_toks(const RnFile *f, const Tok *t, size_t n, const RnSet *
       fprintf(stderr,
               "automod: rename: '%s' would become '%s', which the package already uses (%s:%d)\n",
               *hit + strlen(prefix) + 1, *hit, f->path, t[i].line);
-      exit(1);
+      automod_bail();
     }
   }
 }
@@ -8161,7 +8167,7 @@ static void rn_package(const char *prefix, const char **names, size_t nfiles,
     for (j = 0; j < k; j++)
       if (!strcmp(rn_base(names[j]), rn_base(names[k]))) {
         fprintf(stderr, "automod: rename: %s and %s have the same file name\n", names[j], names[k]);
-        exit(1);
+        automod_bail();
       }
   }
   rn_check_includes(fs, names, nfiles);
@@ -8353,7 +8359,7 @@ static void vendor_refresh(const char *confdir, char ***paths, size_t *np, size_
         PUSH(up, nsrc, cs, xstrdup(names[i]));
     if (!nsrc) {
       fprintf(stderr, "automod: vendor folder %s is missing, or has no .c or .h files\n", V->dir);
-      exit(1);
+      automod_bail();
     }
     qsort(up, nsrc, sizeof *up, vendor_cmp);
     upstream = xrealloc(NULL, nsrc * sizeof *upstream);
@@ -8371,7 +8377,7 @@ static void vendor_refresh(const char *confdir, char ***paths, size_t *np, size_
         fprintf(stderr,
                 "automod: %s is yours, not a vendored copy; move it, or change the prefix of %s\n",
                 target, V->dir);
-        exit(1);
+        automod_bail();
       }
       free(target);
     }

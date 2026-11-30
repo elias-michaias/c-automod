@@ -32,7 +32,7 @@ test "$(build_and_run)" = 15
 echo "vendor: copies built and run ok"
 
 # an edit to the package reaches the next run
-sed -i 's/int twice(int x) { return add_int(x, x); }/int twice(int x) { return add_int(x, x) + x; }/' vendor/foo/util.c
+sed 's/int twice(int x) { return add_int(x, x); }/int twice(int x) { return add_int(x, x) + x; }/' vendor/foo/util.c > util.tmp && mv util.tmp vendor/foo/util.c
 "$exe" hub app.c run.c
 test "$(build_and_run)" = 19
 echo "vendor: upstream edit reached the copy ok"
