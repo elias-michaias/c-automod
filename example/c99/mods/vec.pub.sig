@@ -10,7 +10,7 @@ struct Vec2 {
     int y;
 };
 #endif
-/* example/vec.c */
+/* example/c99/vec.c */
 int vec2_norm2(Vec2 v);
 int vec2_dot(Vec2 a, Vec2 b);
 Vec2 vec2_make(int x, int y);

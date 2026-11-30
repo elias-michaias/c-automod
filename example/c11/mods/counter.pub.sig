@@ -3,10 +3,8 @@ extern "C" {
 #endif
 struct Counter;
 typedef struct Counter Counter;
-#if !CMOD_EQ(module, counter)
-#define AUTOMOD_OK_COUNTER_0 1
 typedef unsigned int u32;
-#endif
+#define AUTOMOD_OK_COUNTER_0 1
 #if !CMOD_EQ(module, counter)
 #define AUTOMOD_OK_COUNTER_1 1
 struct Counter {
@@ -18,8 +16,8 @@ struct Counter {
     } opaque;
 };
 #endif
-/* example/counter.c */
-void counter_init(Counter *c, unsigned int step);
+/* example/c11/counter.c */
+void counter_init(Counter *c, u32 step);
 void counter_tick(Counter *c);
 long long counter_total(const Counter *c);
 int counter_count(const Counter *c);

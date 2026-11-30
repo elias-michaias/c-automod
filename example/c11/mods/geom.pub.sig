@@ -28,11 +28,11 @@ struct Segment {
   Pt b;
 };
 #endif
-/* example/geom_pt.c */
+/* example/c11/geom_pt.c */
 Pt pt_from_vec(Vec2 v);
 int pt_manhattan(Pt p);
 int pt_manhattan_p(const Pt *p);
-/* example/geom_seg.c */
+/* example/c11/geom_seg.c */
 int seg_len1(const struct Segment *s);
 #ifdef __cplusplus
 }

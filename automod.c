@@ -672,7 +672,7 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
     }
     if (t[a].flag != F_PRIV)
       collect_tags(m, t, a, b);
-    if (is_td && !is_agg)
+    if (is_td && !is_agg && g_typedefs == TD_EXPAND)
       record_alias(m, t, a, semi);
     return;
   }

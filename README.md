@@ -13,8 +13,8 @@ Single-file ISO C99 tool (`automod.c`) that generates one `module.h` for a C pro
 ```sh
 make          # builds ./automod
 make check    # all of: test, test-c11, test-negative
-make test     # --typedefs=expand (default): strict C99 -Wpedantic, builds and runs example/
-make test-c11 # --typedefs=c11: same example, built as C99 without -Wpedantic
+make test     # example/c99: --typedefs=expand (default), strict C99 -Wpedantic
+make test-c11 # example/c11: the same sources with --typedefs=c11, built as C99 without -Wpedantic
 ```
 
 ## Commands

@@ -84,7 +84,7 @@ struct Counter {
     } opaque;
 };
 #endif
-/* example/counter.c */
+/* example/c99/counter.c */
 void counter_init(Counter *c, unsigned int step);
 void counter_tick(Counter *c);
 long long counter_total(const Counter *c);
@@ -110,7 +110,7 @@ struct Vec2 {
     int y;
 };
 #endif
-/* example/vec.c */
+/* example/c99/vec.c */
 int vec2_norm2(Vec2 v);
 int vec2_dot(Vec2 a, Vec2 b);
 Vec2 vec2_make(int x, int y);
@@ -153,11 +153,11 @@ struct Segment {
   Pt b;
 };
 #endif
-/* example/geom_pt.c */
+/* example/c99/geom_pt.c */
 Pt pt_from_vec(Vec2 v);
 int pt_manhattan(Pt p);
 int pt_manhattan_p(const Pt *p);
-/* example/geom_seg.c */
+/* example/c99/geom_seg.c */
 int seg_len1(const struct Segment *s);
 #ifdef __cplusplus
 }
@@ -172,9 +172,9 @@ int seg_len1(const struct Segment *s);
 extern "C" {
 #endif
 struct Vec2;
-/* example/math_a.c */
+/* example/c99/math_a.c */
 int math_f(void);
-/* example/math_b.c */
+/* example/c99/math_b.c */
 int math_g(void);
 int magnitude2(struct Vec2 v);
 #ifdef __cplusplus
@@ -198,7 +198,7 @@ struct Histo {
     Vec2 origin;
 };
 #endif
-/* example/stats.c */
+/* example/c99/stats.c */
 void histo_init(Histo *h, Vec2 origin);
 void histo_add(Histo *h, Vec2 v);
 long long histo_total(const Histo *h);
@@ -214,7 +214,7 @@ long long histo_total(const Histo *h);
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* example/app.c */
+/* example/c99/app.c */
 int run(void);
 #ifdef __cplusplus
 }

@@ -1,7 +1,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* example/app.c */
+/* example/c99/app.c */
 int run(void);
 #ifdef __cplusplus
 }

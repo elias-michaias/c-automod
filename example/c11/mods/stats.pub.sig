@@ -10,7 +10,7 @@ struct Histo {
     Vec2 origin;
 };
 #endif
-/* example/stats.c */
+/* example/c11/stats.c */
 void histo_init(Histo *h, Vec2 origin);
 void histo_add(Histo *h, Vec2 v);
 long long histo_total(const Histo *h);
