@@ -85,7 +85,7 @@ For the editor, see [Editor](doc/editor.md): the server rewrites `mod.h` as you 
 
 **Headers that write themselves.** A file names its module and its imports, then includes `mod.h`. Functions can call each other across the files of a module in any order, with no declarations. Importers get what the module exports, and nothing else. [Modules](doc/language.md#modules)
 
-**Generics for C.** Define a template once, and call it for any type: `vec(int)`, `vec(cstr)`, and `box(int, float)` each become their own typed instance. With dispatch on, `vec_push(&v, x)` statically selectss the instance from the type of `v` at compile-time. [Templates](doc/language.md#templates)
+**Generics for C.** Define a template once, and call it for any type: `vec(int)`, `vec(cstr)`, and `box(int, float)` each become their own typed instance. With dispatch on, `vec_push(&v, x)` statically selects the instance from the type of `v` at compile-time. [Templates](doc/language.md#templates)
 
 **Interfaces you can check.** A signature says what a module must define. The module asserts it on its own line, `#define module IntOrd: Ordered`, and automod reports a missing or mismatched function on that line. [Signatures](doc/language.md#signatures-and-functors)
 
