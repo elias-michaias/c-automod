@@ -5,7 +5,10 @@ Four Python 3 scripts time automod on generated projects and report the results.
 ```sh
 python3 bench/features.py                 # every feature, at 10 and 50: time, memory, header, C compile
 python3 bench/features.py --sizes 10,50,200 --lsp --json run.json
-python3 bench/report.py run.json          # Markdown; with two runs, the second is compared to the first
+python3 bench/features.py --templates source --scenarios templates  # one template mode
+python3 bench/features.py --fragments on --scenarios functors  # mods/<name>.h, included by mod.h
+python3 bench/features.py --unity on  # compile unity/group<k>.c instead of each module file
+python3 bench/report.py run.json          # Markdown: each scenario, and inline against source
 python3 bench/hub.py                      # plain modules: wall time per mode, header size, --verify
 python3 bench/lsp.py                      # plain modules in the language server: edits, go-to-definition
 ```
@@ -37,13 +40,13 @@ Options: `--sizes`, `--scenarios`, `--repeat`, `--no-compile` (skips the compile
 
 ## report.py
 
-`report.py` takes one or more JSON files from `features.py`. The first is the baseline. Each later run's values show their change from the baseline in parentheses, where positive means slower or bigger. Runs record their machine, and numbers compare well only on the same one.
+`report.py` takes one or more JSON files from `features.py` and writes Markdown. With one file it states the current numbers. With more, the first is the baseline, and each later run shows its change from it in parentheses (positive is slower or bigger). Runs record their machine, and numbers compare well only on the same one.
 
 ```sh
-python3 bench/report.py base.json new.json --out bench/REPORT.md
+python3 bench/report.py run.json --out bench/REPORT.md
 ```
 
-`bench/REPORT.md` is the comparison of the commit before dispatch on any argument against the change that added it, with the raw results in `bench/results/`.
+`bench/REPORT.md` is the report for the current build, from the raw results in `bench/results/current.json`.
 
 ## hub.py and lsp.py: plain modules
 
@@ -56,11 +59,33 @@ Both accept `--sizes`, `--decls` (functions per module), `--exe`, and `--json`.
 
 `synth.py` writes the plain test projects on its own: `python3 bench/synth.py /tmp/proj --files 50`.
 
-## What the first report shows
+## Template modes
 
-Compared with the commit before the dispatch change, the change costs nothing measurable: plain modules, templates, functors, and signatures are within noise, and the dispatch header grows by about 0.4% at 50 instances, from the extra `const` associations.
+Scenarios with instances run in both template modes: `templates=inline` (instance code in `mod.h`, each file that sees an instance compiles its copy) and `templates=source` (each instance is `gen/<name>.c`, compiled once). Use `--templates inline|source` to run one. The report's last section per scenario gives source divided by inline, so 1.00 is no difference.
 
-The report also shows a scaling problem. Plain modules and signatures grow about linearly with N. Anything with instances grows faster, and the hub time for functors goes from 26 ms at N=50 to 494 ms at N=200, about 19 times the cost for 4 times the size. Templates and dispatch behave the same way at a smaller scale. The likely cause is that the gate and dependency code in `run_hub` checks every instance against every module, and each check re-lexes a module's text. That's a hypothesis from the numbers, not a profile.
+## Current performance
+
+`bench/REPORT.md` has the full tables for the current build. At 200:
+
+| scenario | inline: hub / compile | source: hub / compile | notes |
+|---|---|---|---|
+| plain | 51 ms / 6.9 s | | about linear in modules |
+| templates, 200 instances | 18 ms / 0.6 s | 20 ms / 3.9 s | template edit in the language server: 17 ms inline, 21 ms source |
+| functors, 200 applications | 57 ms / 11.4 s | 61 ms / 15.5 s | two files per application |
+| dispatch, 200 instances | 25 ms / 1.6 s | 28 ms / 5.4 s | |
+| signatures, 200 modules | 10 ms / 2.7 s | | about linear |
+
+Compile time per instance: about 3 ms inline for templates, and about 20 ms in source mode. Source mode compiles each instance in its own compiler process, so its total compile time is mostly process startup. The headers are 5 to 10% larger in source mode, since they carry the prototypes and the struct bodies.
+
+Functor applications grow faster than linearly in the hub: about 57 ms at 200 applications, 180 ms at 400, and 650 ms at 800. The cause is in the design. A file that imports a template imports every instance of it, so the import count is files times instances: the 800 use files of the 800-application project each import all 800 instances, which is 641,600 imports. Those imports set the size of `deps.mk` (3.2 MB at 400 applications, 12.8 MB at 800) and most of the hub's remaining work on functors.
+
+Changing that is a design decision rather than a speedup. A dependency per template instead of per instance would shrink `deps.mk`, but it changes what make rebuilds, and the imports are part of the language's visibility rules.
+
+## Unity builds
+
+`unity=on` in `automod.conf` compiles the module files as `unity/group<k>.c`, `unity_group` modules to a unit (16 by default). It's opt-in; the default is `off`.
+
+The full sweep, unit sizes 1 to all-in-one at `-O0` and `-O2`, is in `bench/results/unity-sweep.json` (medians of three runs). The tables and the guidance for choosing a size are in [doc/build.md](../doc/build.md#parallel-builds). `--unity on --unity-group N --opt=-O2 --jobs 6` runs one configuration. Hub time doesn't change with unity (within about 7%).
 
 ## Method notes
 

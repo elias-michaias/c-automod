@@ -1,0 +1,247 @@
+{
+ "machine": "AMD Ryzen 5 3600 6-Core (12 threads), Linux",
+ "sizes": 200,
+ "note": "compile wall time in seconds, median of 3 runs; configs named <unity>-<opt>-g<unit size>-j<jobs>",
+ "configs": {
+  "off-O0-j1": {
+   "dispatch, inline": 1.6428598899801727,
+   "dispatch, source": 5.440997623227304,
+   "functors, inline": 11.645249941182556,
+   "functors, source": 15.501753244723659,
+   "plain, inline": 7.03172539814841,
+   "signatures, inline": 2.6721260499034543,
+   "templates, inline": 0.6157868759764824,
+   "templates, source": 3.962793634069385
+  },
+  "off-O0-j12": {
+   "dispatch, inline": 0.3553355429903604,
+   "dispatch, source": 0.8759262569947168,
+   "functors, inline": 1.7658802669902798,
+   "functors, source": 2.29166967200581,
+   "plain, inline": 0.9982819509750698,
+   "signatures, inline": 0.3742850120179355,
+   "templates, inline": 0.10081170598277822,
+   "templates, source": 0.5602701069728937
+  },
+  "off-O0-j6": {
+   "dispatch, inline": 0.3959227860032115,
+   "dispatch, source": 1.092974975996185,
+   "functors, inline": 2.3056418180058245,
+   "functors, source": 3.064795831014635,
+   "plain, inline": 1.3433248420187738,
+   "signatures, inline": 0.5354117719980422,
+   "templates, inline": 0.135017712978879,
+   "templates, source": 0.7669884969945997
+  },
+  "off-O2-j1": {
+   "dispatch, inline": 1.6209581899747718,
+   "dispatch, source": 6.97841160101234,
+   "functors, inline": 13.428924993000692,
+   "functors, source": 17.459950051706983,
+   "plain, inline": 12.298608771059662,
+   "signatures, inline": 3.3065046458505094,
+   "templates, inline": 0.5804174210061319,
+   "templates, source": 4.617374372086488
+  },
+  "off-O2-j12": {
+   "dispatch, inline": 0.3548973989963997,
+   "dispatch, source": 1.057503921998432,
+   "functors, inline": 1.9883569210069254,
+   "functors, source": 2.5038276799896266,
+   "plain, inline": 1.7446072419988923,
+   "signatures, inline": 0.43955613300204277,
+   "templates, inline": 0.0978121439984534,
+   "templates, source": 0.6418985239870381
+  },
+  "off-O2-j6": {
+   "dispatch, inline": 0.3853301290073432,
+   "dispatch, source": 1.3467030140163843,
+   "functors, inline": 2.6318810310040135,
+   "functors, source": 3.373131055996055,
+   "plain, inline": 2.3302430959884077,
+   "signatures, inline": 0.6318991300067864,
+   "templates, inline": 0.1290180209907703,
+   "templates, source": 0.8900443970051128
+  },
+  "on-O0-g0-j6": {
+   "dispatch, inline": 1.2489715519768652,
+   "dispatch, source": 2.436941509018652,
+   "functors, inline": 3.3515695109963417,
+   "functors, source": 5.316619007993722,
+   "plain, inline": 4.0734366819961,
+   "signatures, inline": 0.17639194199000485,
+   "templates, inline": 0.26547807099996135,
+   "templates, source": 1.016945773997577
+  },
+  "on-O0-g1-j6": {
+   "dispatch, inline": 0.4207103690132499,
+   "dispatch, source": 1.1878692510072142,
+   "functors, inline": 2.4908947850053664,
+   "functors, source": 3.3365011790010612,
+   "plain, inline": 1.4580950899980962,
+   "signatures, inline": 0.5722207330109086,
+   "templates, inline": 0.14529170497553423,
+   "templates, source": 0.8283949779870454
+  },
+  "on-O0-g16-j1": {
+   "dispatch, inline": 1.2485382240265608,
+   "dispatch, source": 2.61396280999179,
+   "functors, inline": 3.6956204999878537,
+   "functors, source": 5.980857485003071,
+   "plain, inline": 4.140003708045697,
+   "signatures, inline": 0.326696917967638,
+   "templates, inline": 0.28513057000236586,
+   "templates, source": 1.1880803010426462
+  },
+  "on-O0-g16-j12": {
+   "dispatch, inline": 1.0052951370016672,
+   "dispatch, source": 0.7917736440140288,
+   "functors, inline": 0.7045013049792033,
+   "functors, source": 1.0048940799897537,
+   "plain, inline": 0.7670653139939532,
+   "signatures, inline": 0.0634574510040693,
+   "templates, inline": 0.2177261929900851,
+   "templates, source": 0.22307615098543465
+  },
+  "on-O0-g16-j6": {
+   "dispatch, inline": 1.002120360994013,
+   "dispatch, source": 0.7301941089972388,
+   "functors, inline": 0.8254683599807322,
+   "functors, source": 1.2392447849852033,
+   "plain, inline": 0.9427923749899492,
+   "signatures, inline": 0.0809090549882967,
+   "templates, inline": 0.21745505998842418,
+   "templates, source": 0.2666466110094916
+  },
+  "on-O0-g2-j6": {
+   "dispatch, inline": 0.3756191619904712,
+   "dispatch, source": 0.8848790180054493,
+   "functors, inline": 1.6338556700211484,
+   "functors, source": 2.37057142201229,
+   "plain, inline": 1.1546168540080544,
+   "signatures, inline": 0.302998655999545,
+   "templates, inline": 0.10297361799166538,
+   "templates, source": 0.5496025730099063
+  },
+  "on-O0-g32-j6": {
+   "dispatch, inline": 1.2516778999997769,
+   "dispatch, source": 1.3806268899934366,
+   "functors, inline": 0.894996947987238,
+   "functors, source": 1.2401794680044986,
+   "plain, inline": 0.893618233007146,
+   "signatures, inline": 0.06323866898310371,
+   "templates, inline": 0.2639414459990803,
+   "templates, source": 0.38292877600179054
+  },
+  "on-O0-g4-j6": {
+   "dispatch, inline": 0.31066497100982815,
+   "dispatch, source": 0.6654796620132402,
+   "functors, inline": 1.0728782959922682,
+   "functors, source": 1.6124989949748851,
+   "plain, inline": 0.9602847599890083,
+   "signatures, inline": 0.16372353601036593,
+   "templates, inline": 0.07525306698516943,
+   "templates, source": 0.3469705570023507
+  },
+  "on-O0-g8-j6": {
+   "dispatch, inline": 0.5471310610009823,
+   "dispatch, source": 0.7383552530081943,
+   "functors, inline": 0.9322556370170787,
+   "functors, source": 1.331013998016715,
+   "plain, inline": 0.9583318730001338,
+   "signatures, inline": 0.10870745498687029,
+   "templates, inline": 0.12179349100915715,
+   "templates, source": 0.2735715270100627
+  },
+  "on-O2-g0-j6": {
+   "dispatch, inline": 1.2865077370079234,
+   "dispatch, source": 3.0476194710063282,
+   "functors, inline": 4.235006864997558,
+   "functors, source": 6.8193964999809396,
+   "plain, inline": 9.42860558402026,
+   "signatures, inline": 0.5492787020048127,
+   "templates, inline": 0.2360277839761693,
+   "templates, source": 1.3051118570147082
+  },
+  "on-O2-g1-j6": {
+   "dispatch, inline": 0.4237712839967571,
+   "dispatch, source": 1.470618067018222,
+   "functors, inline": 2.836411616008263,
+   "functors, source": 3.7374905469769146,
+   "plain, inline": 2.5475047820073087,
+   "signatures, inline": 0.6767730620049406,
+   "templates, inline": 0.14052703898050822,
+   "templates, source": 0.974187018990051
+  },
+  "on-O2-g16-j1": {
+   "dispatch, inline": 1.288806813012343,
+   "dispatch, source": 3.998192147904774,
+   "functors, inline": 5.148242094903253,
+   "functors, source": 7.359164677967783,
+   "plain, inline": 9.838072871003533,
+   "signatures, inline": 0.7313105619396083,
+   "templates, inline": 0.26008205401012674,
+   "templates, source": 1.699558143998729
+  },
+  "on-O2-g16-j12": {
+   "dispatch, inline": 1.0281911529891659,
+   "dispatch, source": 1.356109751999611,
+   "functors, inline": 1.0033733460004441,
+   "functors, source": 1.2754649290000089,
+   "plain, inline": 1.8307387230161112,
+   "signatures, inline": 0.1371357990137767,
+   "templates, inline": 0.19620146398665383,
+   "templates, source": 0.34066250498290174
+  },
+  "on-O2-g16-j6": {
+   "dispatch, inline": 1.0058287389983889,
+   "dispatch, source": 1.2555645229876973,
+   "functors, inline": 1.0736969110148493,
+   "functors, source": 1.4877336729841772,
+   "plain, inline": 2.156846426980337,
+   "signatures, inline": 0.16470029100310057,
+   "templates, inline": 0.19193004100816324,
+   "templates, source": 0.34681656397879124
+  },
+  "on-O2-g2-j6": {
+   "dispatch, inline": 0.36726716000703163,
+   "dispatch, source": 1.1505466529924888,
+   "functors, inline": 1.934180860989727,
+   "functors, source": 2.662753822020022,
+   "plain, inline": 2.2411153680004645,
+   "signatures, inline": 0.3998419109848328,
+   "templates, inline": 0.09848850601701997,
+   "templates, source": 0.6698381030000746
+  },
+  "on-O2-g32-j6": {
+   "dispatch, inline": 1.2509425400057808,
+   "dispatch, source": 2.2697550960001536,
+   "functors, inline": 1.193256594997365,
+   "functors, source": 1.577937482012203,
+   "plain, inline": 2.0392543649941217,
+   "signatures, inline": 0.14417234098073095,
+   "templates, inline": 0.2325567709922325,
+   "templates, source": 0.6280853579810355
+  },
+  "on-O2-g4-j6": {
+   "dispatch, inline": 0.3157935609924607,
+   "dispatch, source": 0.9269988650048617,
+   "functors, inline": 1.361364834010601,
+   "functors, source": 1.877092303999234,
+   "plain, inline": 2.0404801690019667,
+   "signatures, inline": 0.24551286100177094,
+   "templates, inline": 0.07061647000955418,
+   "templates, source": 0.44159666198538616
+  },
+  "on-O2-g8-j6": {
+   "dispatch, inline": 0.5499081760062836,
+   "dispatch, source": 1.1415412419883069,
+   "functors, inline": 1.2113822500105016,
+   "functors, source": 1.5737053630000446,
+   "plain, inline": 2.133455914998194,
+   "signatures, inline": 0.19030508399009705,
+   "templates, inline": 0.1086080470122397,
+   "templates, source": 0.38249420901411213
+  }
+ }
+}

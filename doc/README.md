@@ -147,7 +147,7 @@ cc -o demo app.o main.o
 - **Imports.** A file sees an instance only if it imports the template (`(vec)`), or the instance's name (`(vec_int)`). A call without an import is an error, so the import line says what the file depends on.
 - **Nested calls.** A call inside a template's body, or inside a `#define`, instantiates the other template too. A `vec(T)` whose impl is `#define Impl Into(T)` creates `Into_int` for `vec(int)`. A template calling itself is fine.
 - **Instances need their imports.** Wherever an instance is visible, the modules its template imports are visible too, since the instance's code uses them. A file that imports only `(vec)` can still use `vec(int)`, even when `vec` imports `(Into)`.
-- **Code.** An instance's code goes into `mod.h`, in the template's order, inside the `#if` that says which files see it. There is no instance file to build. Every file that sees an instance compiles its own copy of it, so a function is `static inline`. A variable in a template must be `static`, since each copy is per file. The instance's `#line` directives point at the template, so errors and go-to-definition land there.
+- **Code.** How an instance's code is built is set by `templates=` in `automod.conf`, see [Building templates](#building-templates).
 - **Private.** In a template, types and typedefs are always public: a file that uses an instance needs them. `// -- private` applies to functions, variables, and helper macros (see below). It keeps a function or variable out of the module's API, so other files' declarations can't depend on it, but its code still goes into the header, because the instance's functions can use it.
 - **Helper macros.** A macro in a `// -- private` region, or one the template `#undef`s, is a helper. It isn't checked against the template's name, so a helper like `#define For vec(T)`, used by a definition after it, is fine. A helper whose name starts with the template's name is still renamed per instance. Any other macro must start with the template's name, like the names above.
 - **Static helpers.** A `static` function or variable in a template is renamed per instance too, so `static int vec_clamp` becomes `vec_int_clamp`. The same prefix rule applies. Like any `static` function, one that a file never uses warns there under `-Wunused-function`; make it `static inline` to silence that.
@@ -163,6 +163,41 @@ Limits:
 - `automod hub` and `automod lsp` build instances. `gen`, `link`, and `print` refuse templates.
 - A relative `#include` inside a template is resolved from the template's directory, then written relative to the header, the same as any other include.
 - A call inside a disabled `#if` branch still counts.
+
+## Building templates
+
+`templates=` in `automod.conf` chooses how instances are built. Both modes give the same program, and the difference is what gets compiled where:
+
+- **`templates=inline`** (the default). Each instance's code goes into its module's part of the header (see [Fragments](#fragments)) as `static inline` functions, in the template's order, inside the `#if` that says which files see the instance. Each file that sees an instance compiles its own copy. There are no instance files, so the build has nothing to add.
+- **`templates=source`**. Each instance is a `<name>.c` file in a folder next to the header, `gen/` by default, so `vec_int` is `gen/vec_int.c`. The file compiles once, like any module, and the header declares its functions. Its includes are written as paths from its own folder, so it compiles without extra include paths. The build compiles the files in `gen/` and links them. automod writes and prunes the folder each run.
+
+Set `gen=` in `automod.conf` to use another folder name, such as `gen=src`. Changing `gen=` doesn't remove files from the old folder, since automod only prunes the folder it's writing to. An unknown `templates` value is an error, and stops the run.
+
+## Fragments
+
+`fragments=` in `automod.conf` chooses where each module's code goes. You include only `mod.h` in either mode.
+
+- **`fragments=off`** (the default). A module's code is in `mod.h`, inside the `#if` that says which files see the module. Its signature is written to `mods/<name>.pub.sig`, which `deps.mk` names.
+- **`fragments=on`**. Each module's code is in `mods/<name>.h`, and `mod.h` holds the gates and an `#include "mods/<name>.h"` under each. `deps.mk` names the fragment. A file reads only the fragments its gates let through.
+
+The flag is a layout choice, not a speedup. In the functor benchmark, where every file sees every instance, `fragments=on` compiled about 7% slower, because the header is split into more files and every file still reads them all. It can help where files see few modules, which hasn't been measured yet.
+
+Fragments are automod's own: each starts with a `fragment of mod.h` marker line, and a run removes the ones of this header whose module is gone. Files in `mods/` without the marker are left alone. Switching the flag removes the other form on the next hub run, so `off` leaves no fragments and `on` leaves no signatures. An unknown `fragments` value is an error, and stops the run.
+
+## Unity builds
+
+`unity=` in `automod.conf` chooses how module files are compiled. With `unity=off` (the default) each one is a translation unit of its own. With `unity=on`, several are compiled together, so headers and instance code are read and compiled once per unit instead of once per file. It's a build layout: the program is the same.
+
+- automod writes `unity/group<k>.c`. Each one `#include`s its module files in dependency order (a module's imports come first), with `#undef` of `module`, `import`, and `fileid` between them. Files that aren't modules compile as before.
+- The build files name the group objects: `AUTOMOD_UNITY` in `deps.mk` (make), and `automod_unity` in `automod.ninja` (ninja). Link the groups in place of the module objects. [Build tools](build.md#build-tools) lists the formats. Don't link module objects and group objects together: the same functions would be defined twice.
+- `unity_group=N` sets how many modules go in each unit. The default is 16. `0` puts them all in one unit: that's the quickest on one core, but the slowest in a parallel build, since one compiler process does all the work. A change rebuilds only its group.
+- `unity_exclude=a,b` keeps the named modules in their own files, for modules whose names clash with another file in the same unit.
+
+The files in a unit share one translation unit, so file-scope names must be unique across them: `static` functions and variables, macros, and typedefs. A clash is a compile error. Rename one of them, or list its module in `unity_exclude`. A `#define` that a file doesn't `#undef` is seen by the files after it.
+
+With `unity=on` the header leaves out a module's types (struct bodies and typedefs) from a unit that contains the module's own file, since that file defines them. So `mod.h` differs from `unity=off`. A file compiled alone still gets its types from the header.
+
+Build times, parallel builds, unit sizes, memory, and rebuild costs are in [Build times](build.md). In short, with six jobs at 200 modules, the best unit size is 1.3 to 9 times faster than separate files at `-O0`, and 1.1 to 4.5 times at `-O2`. Gains are largest with many small files; a few large units leave cores idle, so projects with few files need small units (about four). Choose `unity_group` so there are about two units per job, and measure your own build first.
 
 ## Signatures
 

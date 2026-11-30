@@ -126,6 +126,36 @@ static void bput(Buf *b, const char *s, size_t n) {
 }
 static void bputs(Buf *b, const char *s) { bput(b, s, strlen(s)); }
 static void bputc(Buf *b, char c) { bput(b, &c, 1); }
+/* fragments=on puts each module's text in mods/<name>.h, which the header includes;
+ * with fragments=off the text is in the header, and mods/<name>.pub.sig is its signature */
+enum { FRAG_OFF, FRAG_ON };
+static int g_fragments = FRAG_OFF;
+
+
+/* build=: the build files to write, a comma-separated list of make, ninja, cmake, json */
+enum { BLD_MAKE = 1, BLD_NINJA = 2, BLD_CMAKE = 4, BLD_JSON = 8, BLD_MESON = 16, BLD_BAZEL = 32 };
+static unsigned g_build = BLD_MAKE;
+static char *g_cc, *g_cflags; /* the compiler and flags of a ninja rule */
+
+typedef struct {
+  char **v;
+  size_t n, c;
+} Strs;
+
+/* One object of the build: out is compiled from src, after dep (and after the header,
+ * which has to exist but doesn't trigger a rebuild). unit marks a unity group. */
+typedef struct {
+  char *out, *src;
+  char **dep;
+  size_t ndep, cdep;
+  int unit;
+  char **member; /* a unity group's module files */
+  size_t nmember, cmember;
+} Edge;
+typedef struct {
+  Edge *v;
+  size_t n, c;
+} Edges;
 
 static char *slurp(const char *path, size_t *len) {
   char tmp[65536];
@@ -509,6 +539,20 @@ enum { TD_EXPAND, TD_C11, TD_FORBID };
 static int g_typedefs = TD_EXPAND;
 enum { DISP_OFF, DISP_C11, DISP_BUILTIN };
 static int g_dispatch = DISP_OFF; /* forwarding macros: dispatch= in automod.conf */
+/* How instances are built, templates= in automod.conf. inline: each file that sees an
+ * instance compiles its own copy, from mod.h. source: each instance is a <name>.c file,
+ * compiled once like any module, and the header declares its functions. */
+enum { TPL_INLINE, TPL_SOURCE };
+static int g_templates = TPL_INLINE;
+/* unity=on (opt-in): the module files are compiled in unity/group<k>.c, several to a
+ * translation unit. unity_group sets how many (0 puts them all in one, which compiles
+ * slowest in a parallel build), and unity_exclude names the modules that stay separate. */
+enum { UNITY_OFF, UNITY_ON };
+static int g_unity = UNITY_OFF;
+static size_t g_unity_group = 16;
+static char **g_unity_ex;
+static size_t g_nunity_ex, g_cunity_ex;
+static char *g_gen; /* gen= in automod.conf: the folder for instance sources, next to the header */
 static int g_lsp = 0; /* set by `automod lsp`: no deps.mk or sig files, errors don't exit */
 
 enum { CPP_LOCAL, CPP_CC };
@@ -1267,6 +1311,21 @@ static void mdef(Pp *pp, Macro *m) {
   m->next = pp->tab[h];
   pp->tab[h] = m;
 }
+static void free_pp(Pp *pp) {
+  size_t h, q;
+  for (h = 0; h < MTAB; h++)
+    while (pp->tab[h]) {
+      Macro *m = pp->tab[h];
+      pp->tab[h] = m->next;
+      for (q = 0; q < m->nparams; q++)
+        free(m->params[q]);
+      free(m->params);
+      free(m->body);
+      free(m->name);
+      free(m);
+    }
+  free(pp);
+}
 
 static int hs_has(const HSet *h, const Macro *m) {
   for (; h; h = h->next)
@@ -1323,6 +1382,13 @@ static void push_rep(Src *s, const TV *rep) {
   size_t k;
   for (k = rep->n; k-- > 0;)
     TVPUSH(&s->pb, rep->v[k]);
+}
+
+static void free_tvs(TV *v, size_t n) {
+  size_t q;
+  for (q = 0; q < n; q++)
+    free(v[q].v);
+  free(v);
 }
 
 static Tok make_str(const char *text, size_t n, const Tok *at) {
@@ -1442,7 +1508,8 @@ static void subst(Pp *pp, const Macro *m, TV *args, const Tok *at,
       paste = 0;
     }
   }
-  free(ex);
+  if (ex)
+    free_tvs(ex, ntot);
   free(have);
 }
 
@@ -1494,11 +1561,12 @@ static void expand_all(Pp *pp, const Tok *in, size_t n, TV *out) {
           TVPUSH(&args[idx], nx);
         }
         if (!closed) {
+          free_tvs(args, ntot ? ntot : 1);
           TVPUSH(out, t);
           continue;
         }
         subst(pp, m, args, &t, hs_add(hs_inter(t.hs, rp.hs), m), &rep);
-        free(args);
+        free_tvs(args, ntot ? ntot : 1);
       }
       if (rep.n) {
         rep.v[0].flag = t.flag;
@@ -1507,10 +1575,12 @@ static void expand_all(Pp *pp, const Tok *in, size_t n, TV *out) {
         rep.v[0].doclen = t.doclen;
       }
       push_rep(&s, &rep);
+      free(rep.v);
       continue;
     }
     TVPUSH(out, t);
   }
+  free(s.pb.v);
 }
 
 typedef struct {
@@ -1719,7 +1789,16 @@ static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
   if (!src)
     return;
   toks = lex(src, len, &cnt);
-  pp_stream(pp, toks, cnt, dirof(path), depth + 1, 0, &junk);
+  {
+    char *sub = dirof(path);
+    pp_stream(pp, toks, cnt, sub, depth + 1, 0, &junk);
+    free(sub);
+  }
+  /* src stays: the macros it defines point into its text */
+  free(toks);
+  free(junk.v);
+  free(path);
+  free(name);
 }
 
 static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
@@ -1792,10 +1871,12 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
       } else if (on && wis(w, wl, "include")) {
         pp_include(pp, dt, dn, dir, depth);
       }
+      free(dt);
     }
   }
   if (emit && chunk.n)
     expand_all(pp, chunk.v, chunk.n, out);
+  free(chunk.v);
   free(cs);
 }
 
@@ -1827,11 +1908,16 @@ static void inherit_privacy(TV *o) {
 static void preprocess_local(Mod *m) {
   Pp *pp = calloc(1, sizeof *pp);
   TV out = {0};
+  char *dir;
   if (!pp)
     die("out of memory", NULL);
   define_text(pp, "__STDC__", "1");
   define_text(pp, "__STDC_VERSION__", "199901L");
-  pp_stream(pp, m->tok, m->ntok, dirof(m->path), 0, 1, &out);
+  dir = dirof(m->path);
+  pp_stream(pp, m->tok, m->ntok, dir, 0, 1, &out);
+  free(dir);
+  free_pp(pp);
+  free(m->tok);
   inherit_privacy(&out);
   m->tok = out.v;
   m->ntok = out.n;
@@ -2063,6 +2149,7 @@ static long find_module(const Mod *ms, size_t n, const char *name) {
   return -1;
 }
 
+
 /* name is base, or base followed by "_": a template's names all start with its name */
 static int prefixed(const char *name, const char *base) {
   size_t bl = strlen(base);
@@ -2097,13 +2184,16 @@ static const char *pp_word(const Tok *k, const char *kw, size_t *len) {
   return w;
 }
 
-static char *gen_dir(const char *out) {
-  char *d = dirof(out);
-  if (!*d) {
-    free(d);
-    d = xstrdup(".");
-  }
-  return d;
+/* The folder that instance sources go in (templates=source): gen (or gen=) next to the
+ * header. */
+static char *source_dir(const char *out) {
+  char *d = dirof(out), *r;
+  if (!*d)
+    r = xstrdup(g_gen ? g_gen : "gen");
+  else
+    r = join(d, g_gen ? g_gen : "gen");
+  free(d);
+  return r;
 }
 
 /* a template name becomes the instance's: vec -> vec_int, vec_push -> vec_int_push */
@@ -2269,6 +2359,7 @@ static void find_uses(const Mod *m, const Mod *ms, size_t n, Use **uv, size_t *n
                       size_t *cu) {
   size_t i, j, ntk = 0, ctk = 0, nal = 0, cal = 0;
   Tok *tk = NULL;
+  size_t *tl = NULL, ntl = 0, ctl = 0; /* the indices of the templates in ms */
   char **al = NULL; /* per token: the name a define gives its call, "#define IntSet Set(IntOrd)" */
   /* a call inside a #define counts too: its tokens are read from the directive */
   for (i = 0; i < m->ntok; i++) {
@@ -2302,10 +2393,13 @@ static void find_uses(const Mod *m, const Mod *ms, size_t n, Use **uv, size_t *n
       PUSH(al, nal, cal, NULL);
     }
   }
+  for (j = 0; j < n; j++)
+    if (ms[j].npar)
+      PUSH(tl, ntl, ctl, j);
   for (i = 0; i < ntk; i++) {
     const Tok *k = &tk[i];
     long ti = -1;
-    size_t depth = 0, x, a;
+    size_t depth = 0, x, a, q;
     Use u;
     char msg[512];
     if (k->kind != T_ID)
@@ -2314,13 +2408,14 @@ static void find_uses(const Mod *m, const Mod *ms, size_t n, Use **uv, size_t *n
                   (tk[i - 1].kind == T_P && tk[i - 1].len == 2 &&
                    tk[i - 1].s[0] == '-' && tk[i - 1].s[1] == '>')))
       continue;
-    for (j = 0; j < n; j++)
-      if (ms[j].npar && strlen(ms[j].modname) == k->len &&
-          !memcmp(ms[j].modname, k->s, k->len)) {
-        ti = (long)j;
+    if (i + 1 >= ntk || !tp(&tk[i + 1], '('))
+      continue;
+    for (q = 0; q < ntl; q++)
+      if (strlen(ms[tl[q]].modname) == k->len && !memcmp(ms[tl[q]].modname, k->s, k->len)) {
+        ti = (long)tl[q];
         break;
       }
-    if (ti < 0 || i + 1 >= ntk || !tp(&tk[i + 1], '('))
+    if (ti < 0)
       continue;
     for (j = i + 1; j < ntk; j++) {
       if (tp(&tk[j], '('))
@@ -2371,6 +2466,7 @@ static void find_uses(const Mod *m, const Mod *ms, size_t n, Use **uv, size_t *n
     free(al[i]);
   free(al);
   free(tk);
+  free(tl);
 }
 
 
@@ -2834,6 +2930,10 @@ static int in_list(char **v, size_t n, const char *s) {
   return 0;
 }
 
+static int str_ptr_cmp(const void *a, const void *b) {
+  return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
 /* quoted includes become paths relative to the hub header's location */
 /* The path to file to, from directory from. Both are normalized, and both are
  * absolute or both relative; NULL when they aren't. */
@@ -2911,6 +3011,55 @@ static char *hub_include(const Mod *m, const Item *it, const char *hdir) {
     bputs(&o, it->text);
   free(q.p);
   return o.p;
+}
+
+/* An instance's source file, for templates=source: its includes are written as paths from
+ * the folder it's in, and the hub's header is named by its path from there. */
+static char *instance_source(const Mod *m, const char *gdir, const char *out, size_t *len) {
+  Buf o = {0};
+  size_t n = 0, i, pos = 0;
+  Tok *t = lex(m->src, m->srclen, &n);
+  for (i = 0; i < n; i++) {
+    const Tok *k = &t[i];
+    const char *p, *e, *q = NULL, *qe = NULL;
+    if (k->kind != T_PP)
+      continue;
+    p = k->s + 1;
+    e = k->s + k->len;
+    while (p < e && (*p == ' ' || *p == '\t'))
+      p++;
+    if (e - p >= 7 && !memcmp(p, "include", 7)) {
+      q = memchr(p + 7, '"', (size_t)(e - p - 7));
+      if (q)
+        qe = memchr(q + 1, '"', (size_t)(e - q - 1));
+    }
+    if (q && qe) {
+      char *name = xstrndup(q + 1, (size_t)(qe - q - 1)), *rel;
+      const char *base = strrchr(name, '/');
+      base = base ? base + 1 : name;
+      if (!strcmp(base, g_hub)) {
+        char *from = normpath(gdir), *to = normpath(out);
+        rel = relpath(from, to);
+        if (!rel)
+          rel = xstrdup(out);
+        free(from);
+        free(to);
+      } else
+        rel = inc_rel(m, name, gdir);
+      bput(&o, m->src + pos, k->off - pos);
+      bputs(&o, "#include \"");
+      bputs(&o, rel);
+      bputc(&o, '"');
+      bput(&o, qe + 1, (size_t)(k->s + k->len - (qe + 1)));
+      pos = k->off + k->len;
+      free(rel);
+      free(name);
+    }
+  }
+  bput(&o, m->src + pos, m->srclen - pos);
+  free(t);
+  *len = o.n;
+  return o.p ? o.p : xstrdup("");
 }
 
 /* One statement of an instance's source, tokens a..e (e is its ';' or closing
@@ -3078,6 +3227,22 @@ static const Alias *find_alias(const Mod *ms, size_t lo, size_t hi, const char *
 
 /* Copy a prototype, replacing typedef names from `typedef struct TAG {...} NAME;`
  * with `struct TAG`, so it is valid before the source's own definition. */
+/* Does the text so far end in the keyword const? If so it's taken off the buffer, so the
+ * caller can write it after the type it qualifies. */
+static int ends_in_const(Buf *o) {
+  size_t e = o->n, b;
+  while (e > 0 && isspace((unsigned char)o->p[e - 1]))
+    e--;
+  if (e < 5 || memcmp(o->p + e - 5, "const", 5))
+    return 0;
+  b = e - 5;
+  if (b > 0 && idchar((unsigned char)o->p[b - 1]))
+    return 0;
+  o->n = b;
+  o->p[o->n] = 0;
+  return 1;
+}
+
 static void append_aliased(Buf *o, const char *text, const Mod *ms, size_t lo,
                            size_t hi) {
   const char *p = text;
@@ -3126,7 +3291,11 @@ static void append_aliased(Buf *o, const char *text, const Mod *ms, size_t lo,
         die("public signature uses a function-pointer or array typedef; use "
             "--typedefs=c11 or wrap it in a struct",
             al->name);
-      if (al)
+      if (al && al->text[0] && al->text[strlen(al->text) - 1] == '*' && ends_in_const(o)) {
+        /* const applies to the pointer: const Set_t (Set_t a pointer) is struct X * const */
+        bputs(o, al->text);
+        bputs(o, " const");
+      } else if (al)
         bputs(o, al->text);
       else
         bput(o, s, n);
@@ -3212,7 +3381,7 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
   int *state;
   size_t *ord;
   char *mod = mod_macro(ms[lo].modname);
-  int inst = ms[lo].is_inst;
+  int inst = ms[lo].is_inst && g_templates == TPL_INLINE;
   for (f = lo; !inst && f < hi; f++)
     for (i = 0; i < ms[f].nit; i++) {
       char *t;
@@ -3287,6 +3456,12 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
       bfmt(&cond, "!CMOD_EQ(fileid, %s)", LF[x]->fid);
     else
       bfmt(&cond, "!CMOD_EQ(%s, %s)", g_mname, ms[lo].modname);
+    if (g_unity == UNITY_ON) {
+      if (LF[x]->fid)
+        bfmt(&cond, " && !defined(CMOD_IN_UNIT_F_%s)", LF[x]->fid);
+      else
+        bfmt(&cond, " && !defined(CMOD_IN_UNIT_M_%s)", ms[lo].modname);
+    }
     for (k = 0; k < nL; k++)
       if (k != x && refers(it, L[k]) == 2)
         bfmt(&cond, " && AUTOMOD_OK_%s_%u", mod, (unsigned)k);
@@ -3325,17 +3500,73 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
 }
 
 /* Depth-first order: a module's imports are emitted before it. */
+/* The module name, for ordering: a file that defines no module sorts as "". */
+static const char *mod_name(const Mod *m) {
+  return m->modname ? m->modname : "";
+}
+
+/* Compares the name a with the first len bytes of s, as strcmp would compare a with s. */
+static int name_cmp(const char *a, const char *s, size_t len) {
+  int c = strncmp(a, s, len);
+  if (c)
+    return c;
+  return a[len] ? 1 : 0;
+}
+
+/* The index of the first module in ms (sorted by name) whose name is at least the
+ * first len bytes of name. */
+static size_t name_lower_n(const Mod *ms, size_t n, const char *name, size_t len) {
+  size_t lo = 0, hi = n;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (name_cmp(mod_name(&ms[mid]), name, len) < 0)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+static size_t name_lower(const Mod *ms, size_t n, const char *name) {
+  return name_lower_n(ms, n, name, strlen(name));
+}
+
+/* find_module for ms sorted by name, as run_hub leaves them: the same index, found by
+ * binary search */
+static long find_module_sorted(const Mod *ms, size_t n, const char *name) {
+  size_t i = name_lower(ms, n, name);
+  if (i < n && ms[i].modname && !strcmp(ms[i].modname, name))
+    return (long)i;
+  return -1;
+}
+
+/* The group named name, among the groups of ms in name order, or -1. */
+static long group_named(const Mod *ms, const size_t *gl, size_t ng, const char *name) {
+  size_t lo = 0, hi = ng;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (strcmp(mod_name(&ms[gl[mid]]), name) < 0)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (lo < ng && !strcmp(mod_name(&ms[gl[lo]]), name))
+    return (long)lo;
+  return -1;
+}
+
 static void order_groups(const Mod *ms, const size_t *gl, const size_t *gh,
                          size_t ng, size_t g, int *state, size_t *ord, size_t *no) {
-  size_t x, k, j;
+  size_t x, k;
   if (state[g])
     return;
   state[g] = 1;
   for (x = gl[g]; x < gh[g]; x++)
-    for (k = 0; k < ms[x].nimp; k++)
-      for (j = 0; j < ng; j++)
-        if (j != g && !strcmp(ms[gl[j]].modname, ms[x].imp[k]))
-          order_groups(ms, gl, gh, ng, j, state, ord, no);
+    for (k = 0; k < ms[x].nimp; k++) {
+      long j = group_named(ms, gl, ng, ms[x].imp[k]);
+      if (j >= 0 && (size_t)j != g)
+        order_groups(ms, gl, gh, ng, (size_t)j, state, ord, no);
+    }
   ord[(*no)++] = g;
 }
 
@@ -3352,76 +3583,189 @@ static int first_of_tmpl(const Mod *ms, size_t from, size_t i) {
   return 1;
 }
 
-/* Does module x's public API use instance m: by its name, or by a call of its
- * template that makes that name (vec(float) in a return type)? */
-static int api_names(const Mod *x, const Mod *m) {
-  size_t k, t;
-  for (k = 0; k < x->nit; k++) {
-    const Item *it = &x->it[k];
-    size_t cn = 0;
-    Tok *tk;
-    if (it->priv || !it->text)
-      continue;
-    tk = lex(it->text, strlen(it->text), &cn);
-    for (t = 0; t < cn; t++) {
-      if (tk[t].kind != T_ID)
-        continue;
-      if (tk[t].len == strlen(m->modname) && !memcmp(tk[t].s, m->modname, tk[t].len)) {
-        free(tk);
-        return 1;
-      }
-      if (m->is_inst && tk[t].len == strlen(m->tmpl) && !memcmp(tk[t].s, m->tmpl, tk[t].len) &&
-          t + 1 < cn && tp(&tk[t + 1], '(')) {
-        Buf call = {0};
-        size_t u = t + 2, depth = 0;
-        int first = 1;
-        bputs(&call, m->tmpl);
-        bputc(&call, '(');
-        for (; u < cn; u++) {
-          if (tp(&tk[u], '(') || tp(&tk[u], ')') ) {
-            if (tp(&tk[u], ')') && depth == 0)
-              break;
-          }
-          if (tp(&tk[u], '('))
-            depth++;
-          else if (tp(&tk[u], ')'))
-            depth--;
-          else if (tp(&tk[u], ',') && depth == 0) {
-            bputs(&call, ", ");
-            first = 1;
-          } else if (tk[u].kind == T_ID) {
-            if (!first)
-              bputs(&call, ", ");
-            bput(&call, tk[u].s, tk[u].len);
-            first = 0;
-          }
-        }
-        bputc(&call, ')');
-        if (call.p && !strcmp(call.p, m->ispec)) {
-          free(call.p);
-          free(tk);
-          return 1;
-        }
-        free(call.p);
-      }
-    }
-    free(tk);
-  }
-  return 0;
+/* The instances a module's public API uses, by index in ms: a name in the API is the
+ * instance's name, or a call of its template that makes its name (vec(float) in a return
+ * type). Built once for all modules, so the hub looks it up rather than lexing a module
+ * again for each instance. */
+typedef struct {
+  size_t *v, n, c;
+} Uses;
+
+static void uses_add(Uses *u, size_t x) {
+  PUSH(u->v, u->n, u->c, x);
 }
 
-/* Does module i see instance m: it imports the template or the instance, or imports
- * a module whose public API uses m? */
-static int sees_instance(const Mod *ms, size_t n, const Mod *i, const Mod *m) {
-  size_t x, k;
-  for (k = 0; k < i->nimp; k++) {
-    if (!strcmp(i->imp[k], m->tmpl) || !strcmp(i->imp[k], m->modname))
-      return 1;
-    for (x = 0; x < n; x++)
-      if (ms[x].modname && !strcmp(ms[x].modname, i->imp[k]) && api_names(&ms[x], m))
-        return 1;
+static int uses_has(const Uses *u, size_t x) {
+  size_t lo = 0, hi = u->n;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (u->v[mid] < x)
+      lo = mid + 1;
+    else
+      hi = mid;
   }
-  return 0;
+  return lo < u->n && u->v[lo] == x;
+}
+
+typedef struct {
+  const char *key;
+  size_t idx;
+} InstKey;
+
+static int inst_key_cmp(const void *a, const void *b) {
+  return strcmp(((const InstKey *)a)->key, ((const InstKey *)b)->key);
+}
+
+static int uint_cmp(const void *a, const void *b) {
+  size_t x = *(const size_t *)a, y = *(const size_t *)b;
+  return x < y ? -1 : x > y;
+}
+
+/* The key of the call of name at tk[t]: the name, then its arguments as written. */
+static char *call_key_at(const Tok *tk, size_t cn, size_t t) {
+  Buf call = {0};
+  size_t u = t + 2, depth = 0;
+  int first = 1;
+  bput(&call, tk[t].s, tk[t].len);
+  bputc(&call, '(');
+  for (; u < cn; u++) {
+    if (tp(&tk[u], ')') && depth == 0)
+      break;
+    if (tp(&tk[u], '('))
+      depth++;
+    else if (tp(&tk[u], ')'))
+      depth--;
+    else if (tp(&tk[u], ',') && depth == 0) {
+      bputs(&call, ", ");
+      first = 1;
+    } else if (tk[u].kind == T_ID) {
+      if (!first)
+        bputs(&call, ", ");
+      bput(&call, tk[u].s, tk[u].len);
+      first = 0;
+    }
+  }
+  bputc(&call, ')');
+  return call.p;
+}
+
+
+static Uses *api_uses_build(const Mod *ms, size_t n) {
+  Uses *all = xrealloc(NULL, (n ? n : 1) * sizeof *all);
+  InstKey *keys = NULL;
+  size_t nk = 0, ck = 0, x;
+  memset(all, 0, (n ? n : 1) * sizeof *all);
+  for (x = 0; x < n; x++)
+    if (ms[x].is_inst && ms[x].ispec) {
+      InstKey k;
+      k.key = ms[x].ispec;
+      k.idx = x;
+      PUSH(keys, nk, ck, k);
+    }
+  qsort(keys, nk, sizeof *keys, inst_key_cmp);
+  for (x = 0; x < n; x++) {
+    size_t i;
+    for (i = 0; i < ms[x].nit; i++) {
+      const Item *it = &ms[x].it[i];
+      size_t cn = 0, t;
+      Tok *tk;
+      if (it->priv || !it->text)
+        continue;
+      tk = lex(it->text, strlen(it->text), &cn);
+      for (t = 0; t < cn; t++) {
+        size_t y;
+        if (tk[t].kind != T_ID)
+          continue;
+        for (y = name_lower_n(ms, n, tk[t].s, tk[t].len);
+             y < n && !name_cmp(mod_name(&ms[y]), tk[t].s, tk[t].len); y++)
+          uses_add(&all[x], y);
+        if (t + 1 < cn && tp(&tk[t + 1], '(') && nk) {
+          char *key = call_key_at(tk, cn, t);
+          InstKey probe, *hit;
+          probe.key = key;
+          hit = bsearch(&probe, keys, nk, sizeof *keys, inst_key_cmp);
+          if (hit)
+            uses_add(&all[x], hit->idx);
+          free(key);
+        }
+      }
+      free(tk);
+    }
+    qsort(all[x].v, all[x].n, sizeof *all[x].v, uint_cmp);
+    {
+      size_t r = 0, w;
+      for (w = 0; w < all[x].n; w++)
+        if (w == 0 || all[x].v[w] != all[x].v[w - 1])
+          all[x].v[r++] = all[x].v[w];
+      all[x].n = r;
+    }
+  }
+  free(keys);
+  return all;
+}
+
+static void uses_free(Uses *all, size_t n) {
+  size_t x;
+  for (x = 0; x < n; x++)
+    free(all[x].v);
+  free(all);
+}
+
+/* The instances module i sees, in index order: those it imports by template or by
+ * name, and those a module it imports has in its public API. Each module is looked up
+ * directly, so the list costs the imports, not every instance. */
+/* The modules being sorted by template name, for inst_by_tmpl's comparison. */
+static const Mod *sort_mods;
+
+static int by_tmpl_cmp(const void *a, const void *b) {
+  return strcmp(sort_mods[*(const size_t *)a].tmpl, sort_mods[*(const size_t *)b].tmpl);
+}
+
+/* The instances, sorted by their template's name: byt[], with count nt. */
+static size_t *inst_by_tmpl(const Mod *ms, size_t n, size_t *nt) {
+  size_t *v = NULL, c = 0, x;
+  *nt = 0;
+  for (x = 0; x < n; x++)
+    if (ms[x].is_inst && ms[x].tmpl)
+      PUSH(v, *nt, c, x);
+  sort_mods = ms;
+  qsort(v, *nt, sizeof *v, by_tmpl_cmp);
+  return v;
+}
+
+static size_t *sees_build(const Mod *ms, size_t n, const Uses *uses, const size_t *byt,
+                          size_t nt, const Mod *i, size_t *cnt) {
+  size_t *v = NULL, c = 0, k, j;
+  *cnt = 0;
+  for (k = 0; k < i->nimp; k++) {
+    const char *imp = i->imp[k];
+    size_t x, lo = 0, hi = nt;
+    for (x = name_lower(ms, n, imp); x < n && !strcmp(mod_name(&ms[x]), imp); x++) {
+      for (j = 0; j < uses[x].n; j++)
+        if (ms[uses[x].v[j]].is_inst)
+          PUSH(v, *cnt, c, uses[x].v[j]);
+      if (ms[x].is_inst)
+        PUSH(v, *cnt, c, x);
+    }
+    while (lo < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      if (strcmp(ms[byt[mid]].tmpl, imp) < 0)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    for (j = lo; j < nt && !strcmp(ms[byt[j]].tmpl, imp); j++)
+      PUSH(v, *cnt, c, byt[j]);
+  }
+  qsort(v, *cnt, sizeof *v, uint_cmp);
+  {
+    size_t r = 0, w;
+    for (w = 0; w < *cnt; w++)
+      if (w == 0 || v[w] != v[w - 1])
+        v[r++] = v[w];
+    *cnt = r;
+  }
+  return v;
 }
 
 /* The forwarding macros: vec_push(&v, x) calls the instance whose pointer type v has,
@@ -3571,12 +3915,37 @@ static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
   }
 }
 
+/* whether the first line of the file at path contains needle */
+static int first_line_has(const char *path, const char *needle) {
+  char line[256] = "";
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return 0;
+  if (!fgets(line, sizeof line, f))
+    line[0] = '\0';
+  fclose(f);
+  return strstr(line, needle) != NULL;
+}
+
 #if !defined(_WIN32)
+/* whether unity/group<k>.c is one of the ng groups this run writes */
+static int unity_keep(const char *name, size_t ng) {
+  size_t k;
+  for (k = 0; k < ng; k++) {
+    char want[64];
+    snprintf(want, sizeof want, "group%lu.c", (unsigned long)k);
+    if (!strcmp(name, want))
+      return 1;
+  }
+  return 0;
+}
+
+
 /* Removes what an older run wrote: the instance sources (an instance is in the
- * header now, so none is written, and every marked file is stale), and with sigs the
- * signatures of a module that is gone. Only sources that carry this header's marker
- * are removed; the signatures are automod's own. */
-static void prune(const char *dir, const Mod *ms, size_t n, int sigs) {
+ * header now, so none is written, and every marked file is stale), the fragments of a
+ * module that is gone, and with sigs the .pub.sig files of older runs. Only files that
+ * carry this header's marker are removed; the rest is the user's. */
+static void prune(const char *dir, const Mod *ms, size_t n, int sigs, size_t ng) {
   DIR *d;
   struct dirent *e;
   Buf pat = {0}, md = {0};
@@ -3594,8 +3963,16 @@ static void prune(const char *dir, const Mod *ms, size_t n, int sigs) {
       while (eol < len && text[eol] != '\n')
         eol++;
       line = xstrndup(text, eol);
-      if (strstr(line, pat.p))
-        remove(p);
+      if (strstr(line, pat.p)) {
+        int live = 0;
+        if (g_templates == TPL_SOURCE)
+          for (k = 0; k < n; k++)
+            if (ms[k].is_inst && strlen(ms[k].modname) + 2 == L &&
+                !memcmp(e->d_name, ms[k].modname, L - 2))
+              live = 1;
+        if (!live)
+          remove(p);
+      }
       free(line);
       free(text);
     }
@@ -3604,6 +3981,7 @@ static void prune(const char *dir, const Mod *ms, size_t n, int sigs) {
   if (d)
     closedir(d);
   if (sigs) {
+    /* signatures from older runs: a module's fragment is its signature now */
     bfmt(&md, "%s/mods", dir);
     d = opendir(md.p);
     while (d && (e = readdir(d)) != NULL) {
@@ -3615,7 +3993,8 @@ static void prune(const char *dir, const Mod *ms, size_t n, int sigs) {
         if (ms[k].modname && strlen(ms[k].modname) == L - 8 &&
             !memcmp(e->d_name, ms[k].modname, L - 8))
           keep = 1;
-      if (!keep) {
+      /* with fragments on, no signature is written, so any left over goes */
+      if (g_fragments == FRAG_ON || !keep) {
         char *p = join(md.p, e->d_name);
         remove(p);
         free(p);
@@ -3624,15 +4003,67 @@ static void prune(const char *dir, const Mod *ms, size_t n, int sigs) {
     if (d)
       closedir(d);
   }
+  /* mods/: a module's fragment (<name>.h) goes when its module does. Only fragments
+   * with this header's marker on their first line are removed, so a file of the user's
+   * in mods/ stays. */
+  {
+    Buf fm = {0}, fpat = {0};
+    bfmt(&fm, "%s/mods", dir);
+    bfmt(&fpat, "automod: fragment of %s,", g_hub);
+    d = opendir(fm.p);
+    while (d && (e = readdir(d)) != NULL) {
+      size_t L = strlen(e->d_name);
+      int live = 0;
+      char *p;
+      if (L < 3 || strcmp(e->d_name + L - 2, ".h"))
+        continue;
+      p = join(fm.p, e->d_name);
+      if (first_line_has(p, fpat.p)) {
+        for (k = 0; k < n; k++)
+          if (ms[k].modname && strlen(ms[k].modname) == L - 2 &&
+              !memcmp(e->d_name, ms[k].modname, L - 2))
+            live = 1;
+        if (g_fragments == FRAG_OFF || !live)
+          remove(p);
+      }
+      free(p);
+    }
+    if (d)
+      closedir(d);
+    free(fm.p);
+    free(fpat.p);
+  }
+  /* unity/: a group file of an older run goes unless this run writes it */
+  if (sigs) {
+    Buf ud = {0}, upat = {0};
+    bfmt(&ud, "%s/unity", dir);
+    bfmt(&upat, "automod: unity group of %s,", g_hub);
+    d = opendir(ud.p);
+    while (d && (e = readdir(d)) != NULL) {
+      size_t L = strlen(e->d_name);
+      char *p;
+      if (L < 3 || strcmp(e->d_name + L - 2, ".c"))
+        continue;
+      p = join(ud.p, e->d_name);
+      if (!unity_keep(e->d_name, ng) && first_line_has(p, upat.p))
+        remove(p);
+      free(p);
+    }
+    if (d)
+      closedir(d);
+    free(ud.p);
+    free(upat.p);
+  }
   free(pat.p);
   free(md.p);
 }
 #else
-static void prune(const char *dir, const Mod *ms, size_t n, int sigs) {
+static void prune(const char *dir, const Mod *ms, size_t n, int sigs, size_t ng) {
   (void)dir;
   (void)ms;
   (void)n;
   (void)sigs;
+  (void)ng;
 }
 #endif
 
@@ -3640,8 +4071,8 @@ static void prune(const char *dir, const Mod *ms, size_t n, int sigs) {
  * header block): its own file, an import of it, and for an instance an import of its
  * template, or of the instance, or a module whose API uses it. An instance's code uses
  * the modules it imports, so those are in the unit wherever the instance is. */
-static void gate_of(Buf *g, const Mod *ms, size_t n, size_t first, const char *name,
-                    int depth) {
+static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t first,
+                    const char *name, int depth) {
   size_t x, k;
   bfmt(g, "CMOD_EQ(%s, %s) || CMOD_HAS(%s, %s)", g_mname, name, name, g_iname);
   for (x = first; x < n; x++) {
@@ -3649,7 +4080,7 @@ static void gate_of(Buf *g, const Mod *ms, size_t n, size_t first, const char *n
       continue;
     bfmt(g, " || CMOD_HAS(%s, %s)", ms[x].tmpl, g_iname);
     for (k = first; k < n; k++)
-      if (k != x && api_names(&ms[k], &ms[x]))
+      if (k != x && uses_has(&uses[k], x))
         bfmt(g, " || CMOD_HAS(%s, %s)", ms[k].modname, g_iname);
   }
   if (depth >= 8)
@@ -3661,7 +4092,7 @@ static void gate_of(Buf *g, const Mod *ms, size_t n, size_t first, const char *n
     for (i = 0; i < ms[x].nimp; i++)
       if (!strcmp(ms[x].imp[i], name)) {
         Buf sub = {0};
-        gate_of(&sub, ms, n, first, ms[x].modname, depth + 1);
+        gate_of(&sub, ms, uses, n, first, ms[x].modname, depth + 1);
         bfmt(g, " || (%s)", sub.p);
         free(sub.p);
         break;
@@ -3824,7 +4255,7 @@ static void check_sigs(Mod *ms, size_t n) {
     if (ms[i].npar || !ms[i].modname)
       continue;
     for (k = 0; k < ms[i].nimp; k++)
-      if (find_module(ms, n, ms[i].imp[k]) < 0 && find_sig(ms, n, ms[i].imp[k])) {
+      if (find_module_sorted(ms, n, ms[i].imp[k]) < 0 && find_sig(ms, n, ms[i].imp[k])) {
         char msg[512];
         snprintf(msg, sizeof msg,
                  "'%s' is a signature, not a module: assert it with #define module %s: %s",
@@ -3841,7 +4272,7 @@ static void check_sigs(Mod *ms, size_t n) {
       meet_sig(&ms[i], sg, ms[i].path, ms[i].sigline);
     }
     for (x = 0; x < ms[i].nfargs; x++) {
-      long ai = find_module(ms, n, ms[i].fargs[x]);
+      long ai = find_module_sorted(ms, n, ms[i].fargs[x]);
       const Mod *sg = find_sig(ms, n, ms[i].fsigs[x]);
       if (ai < 0) {
         char msg[512];
@@ -3866,12 +4297,582 @@ static void check_sigs(Mod *ms, size_t n) {
   }
 }
 
+/* The current directory's absolute form of p. */
+static char *abs_of(const char *p) {
+  char cwd[4096];
+  char *j, *r;
+  if (p[0] == '/' || (isalpha((unsigned char)p[0]) && p[1] == ':'))
+    return normpath(p);
+  if (!getcwd(cwd, sizeof cwd))
+    die("cannot read the working directory", NULL);
+  j = join(cwd, p);
+  r = normpath(j);
+  free(j);
+  return r;
+}
+
+/* The path to the file src from the directory udir, for an #include in udir. */
+static char *unity_rel(const char *udir, const char *src) {
+  char *a = abs_of(udir), *b = abs_of(src), *r = relpath(a, b);
+  free(a);
+  free(b);
+  return r ? r : xstrdup(src);
+}
+
+/* The source file of module m: an instance's is its file in the gen folder. */
+static char *member_src(const Mod *m, const char *gd) {
+  Buf b = {0};
+  if (!m->is_inst)
+    return xstrdup(m->path);
+  bfmt(&b, "%s/%s.c", gd, m->modname);
+  return b.p;
+}
+
+static int unity_excluded(const char *name) {
+  size_t k;
+  for (k = 0; k < g_nunity_ex; k++)
+    if (!strcmp(g_unity_ex[k], name))
+      return 1;
+  return 0;
+}
+
+/* A module file that unity=on can put in a unity file: not a template, a signature, or an
+ * inline instance (which has no file of its own), and not excluded. */
+static int unity_member(const Mod *m) {
+  if (!m->modname || m->npar || m->signame)
+    return 0;
+  if (m->is_inst && g_templates == TPL_INLINE)
+    return 0;
+  return !unity_excluded(m->modname);
+}
+
+/* Assigns the module files to unity groups, in the order the header lists the modules
+ * (imports first), so a type is defined before a file that uses it. ug[i] is the group of
+ * ms[i], or -1 when it isn't in one; *seq lists the files in that order, *nseq of them.
+ * Returns the number of groups (none with unity off). */
+static size_t unity_plan(const Mod *ms, size_t n, size_t first, long *ug, size_t **seq,
+                         size_t *nseq) {
+  size_t *gl = xrealloc(NULL, (n ? n : 1) * sizeof *gl), *gh = xrealloc(NULL, (n ? n : 1) * sizeof *gh);
+  size_t *ord = xrealloc(NULL, (n ? n : 1) * sizeof *ord);
+  int *state = calloc(n ? n : 1, sizeof *state);
+  size_t i, ng = 0, no = 0, lo, hi, g, p, x, G = g_unity_group, units = 0;
+  if (!state)
+    die("out of memory", NULL);
+  *seq = xrealloc(NULL, (n ? n : 1) * sizeof **seq);
+  *nseq = 0;
+  for (i = 0; i < n; i++)
+    ug[i] = -1;
+  if (g_unity == UNITY_ON) {
+    for (lo = first; lo < n; lo = hi) {
+      for (hi = lo + 1; hi < n && !strcmp(ms[hi].modname, ms[lo].modname); hi++) {
+      }
+      gl[ng] = lo;
+      gh[ng] = hi;
+      ng++;
+    }
+    for (g = 0; g < ng; g++)
+      order_groups(ms, gl, gh, ng, g, state, ord, &no);
+    for (p = 0; p < no; p++)
+      for (x = gl[ord[p]]; x < gh[ord[p]]; x++)
+        if (unity_member(&ms[x]))
+          (*seq)[(*nseq)++] = x;
+    for (p = 0; p < *nseq; p++)
+      ug[(*seq)[p]] = (long)(G ? p / G : 0);
+    if (*nseq)
+      units = G ? (*nseq + G - 1) / G : 1;
+  }
+  free(gl);
+  free(gh);
+  free(ord);
+  free(state);
+  return units;
+}
+
+/* The unity files: unity/group<k>.c includes the module files of group k, in order. A
+ * file marks its modules as present, so the header leaves out their types, which the
+ * file itself defines. Each file is followed by undefs, so the next can define its own
+ * module and import. */
+static void write_unity(const char *dir, const Mod *ms, size_t ng, const long *ug,
+                        const size_t *seq, size_t nseq, const char *gd) {
+  char *udir = join(dir, "unity");
+  size_t k, p;
+  for (k = 0; k < ng; k++) {
+    Buf body = {0}, p2 = {0};
+    bfmt(&body, "/* automod: unity group of %s, generated: do not edit */\n", g_hub);
+    for (p = 0; p < nseq; p++) {
+      const Mod *m = &ms[seq[p]];
+      if (ug[seq[p]] != (long)k)
+        continue;
+      bfmt(&body, "#define CMOD_IN_UNIT_M_%s 1\n", m->modname);
+      if (m->fid)
+        bfmt(&body, "#define CMOD_IN_UNIT_F_%s 1\n", m->fid);
+    }
+    for (p = 0; p < nseq; p++) {
+      const Mod *m = &ms[seq[p]];
+      char *src, *rel;
+      if (ug[seq[p]] != (long)k)
+        continue;
+      src = member_src(m, gd);
+      rel = unity_rel(udir, src);
+      bfmt(&body, "#include \"%s\"\n#undef %s\n#undef %s\n#undef fileid\n", rel, g_mname,
+           g_iname);
+      free(rel);
+      free(src);
+    }
+    bfmt(&p2, "%s/group%lu.c", udir, (unsigned long)k);
+    write_if_changed(p2.p, body.p, body.n);
+    free(p2.p);
+    free(body.p);
+  }
+  free(udir);
+}
+
+/* "<dir>/mods/<name>.h" (or .pub.sig): a module's file, which the build depends on */
+static char *dep_file(const char *dir, const char *name) {
+  Buf b = {0};
+  bfmt(&b, "%s/mods/%s%s", dir, name, g_fragments == FRAG_ON ? ".h" : ".pub.sig");
+  return b.p;
+}
+
+/* The dependencies of module i: the signature or fragment of each module it imports, and
+ * of each instance it sees, pushed onto d. warn reports an import no module has. */
+static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const Uses *uses,
+                        const size_t *byt, size_t nbyt, size_t i, int warn) {
+  size_t k;
+  for (k = 0; k < ms[i].nimp; k++) {
+    size_t j;
+    int known = 0;
+    if (!strcmp(ms[i].imp[k], ms[i].modname))
+      continue;
+    for (j = name_lower(ms, n, ms[i].imp[k]); j < n && !strcmp(mod_name(&ms[j]), ms[i].imp[k]); j++)
+      known = 1;
+    if (!known) {
+      if (warn)
+        fprintf(stderr, "automod: warning: %s imports unknown module '%s'\n", ms[i].path,
+                ms[i].imp[k]);
+      continue;
+    }
+    PUSH(d->v, d->n, d->c, dep_file(dir, ms[i].imp[k]));
+  }
+  {
+    size_t *sl, nsl, q;
+    char **si = xrealloc(NULL, (ms[i].nimp ? ms[i].nimp : 1) * sizeof *si);
+    for (q = 0; q < ms[i].nimp; q++)
+      si[q] = ms[i].imp[q];
+    qsort(si, ms[i].nimp, sizeof *si, str_ptr_cmp);
+    sl = sees_build(ms, n, uses, byt, nbyt, &ms[i], &nsl);
+    for (q = 0; q < nsl; q++) {
+      size_t j2 = sl[q];
+      char *nm = ms[j2].modname;
+      if (j2 != i && !bsearch(&nm, si, ms[i].nimp, sizeof *si, str_ptr_cmp))
+        PUSH(d->v, d->n, d->c, dep_file(dir, nm));
+    }
+    free(sl);
+    free(si);
+  }
+}
+
+/* ---------- build files ---------- */
+
+/* Escapes s for a make rule: spaces, hashes, and dollars. */
+static void bput_make(Buf *b, const char *s) {
+  for (; *s; s++) {
+    if (*s == ' ' || *s == '#')
+      bputc(b, '\\');
+    if (*s == '$')
+      bputc(b, '$');
+    bputc(b, *s);
+  }
+}
+
+/* Escapes s for a ninja build line: a space, a colon, or a dollar. */
+static void bput_ninja(Buf *b, const char *s) {
+  for (; *s; s++) {
+    if (*s == ' ' || *s == ':' || *s == '$')
+      bputc(b, '$');
+    bputc(b, *s);
+  }
+}
+
+/* A JSON string. */
+static void bput_json(Buf *b, const char *s) {
+  bputc(b, '"');
+  for (; *s; s++) {
+    if (*s == '"' || *s == '\\')
+      bputc(b, '\\');
+    bputc(b, *s);
+  }
+  bputc(b, '"');
+}
+
+/* A cmake path: ${CMAKE_CURRENT_LIST_DIR}, the folder of the file, then p from it. The
+ * part from the folder is escaped for a quoted cmake argument. */
+static void bput_cmake_path(Buf *b, const char *dir, const char *p) {
+  char *r = unity_rel(dir, p);
+  const char *s;
+  bputs(b, "${CMAKE_CURRENT_LIST_DIR}/");
+  for (s = r; *s; s++) {
+    if (*s == '\\' || *s == '"' || *s == '$' || *s == ';')
+      bputc(b, '\\');
+    bputc(b, *s);
+  }
+  free(r);
+}
+
+/* make: the groups as AUTOMOD_UNITY, then each object's rule. */
+static void write_make(Buf *o, const Edges *E, const char *hdr) {
+  size_t k, j;
+  bputs(o, "# generated by automod hub - do not edit\n");
+  for (k = 0; k < E->n; k++)
+    if (E->v[k].unit) {
+      bputs(o, "AUTOMOD_UNITY =");
+      for (j = 0; j < E->n; j++)
+        if (E->v[j].unit) {
+          bputc(o, ' ');
+          bput_make(o, E->v[j].out);
+        }
+      bputc(o, '\n');
+      break;
+    }
+  for (k = 0; k < E->n; k++) {
+    const Edge *e = &E->v[k];
+    size_t q;
+    bput_make(o, e->out);
+    bputs(o, ": ");
+    bput_make(o, e->src);
+    for (q = 0; q < e->ndep; q++) {
+      bputc(o, ' ');
+      bput_make(o, e->dep[q]);
+    }
+    bputs(o, " | ");
+    bput_make(o, hdr);
+    bputc(o, '\n');
+  }
+}
+
+/* ninja: a compile rule, then each object; automod_unity and automod_objects collect them.
+ * The header is order-only (||), as it is for make's |. */
+static void write_ninja(Buf *o, const Edges *E, const char *hdr) {
+  size_t k, q;
+  int any_unit = 0;
+  bputs(o, "# generated by automod hub - do not edit\n");
+  bfmt(o, "rule automod_cc\n  command = %s %s -c $in -o $out\n  description = CC $out\n\n",
+       g_cc ? g_cc : "cc", g_cflags ? g_cflags : "-std=gnu11");
+  for (k = 0; k < E->n; k++) {
+    const Edge *e = &E->v[k];
+    bputs(o, "build ");
+    bput_ninja(o, e->out);
+    bputs(o, ": automod_cc ");
+    bput_ninja(o, e->src);
+    if (e->ndep) {
+      bputs(o, " |");
+      for (q = 0; q < e->ndep; q++) {
+        bputc(o, ' ');
+        bput_ninja(o, e->dep[q]);
+      }
+    }
+    bputs(o, " || ");
+    bput_ninja(o, hdr);
+    bputc(o, '\n');
+    any_unit = any_unit || e->unit;
+  }
+  if (any_unit) {
+    bputs(o, "build automod_unity: phony");
+    for (k = 0; k < E->n; k++)
+      if (E->v[k].unit) {
+        bputc(o, ' ');
+        bput_ninja(o, E->v[k].out);
+      }
+    bputc(o, '\n');
+  }
+  if (E->n) {
+    bputs(o, "build automod_objects: phony");
+    for (k = 0; k < E->n; k++) {
+      bputc(o, ' ');
+      bput_ninja(o, E->v[k].out);
+    }
+    bputc(o, '\n');
+  }
+}
+
+/* cmake: AUTOMOD_SOURCES lists each object's source, AUTOMOD_UNITY_SOURCES the groups, and
+ * each source's OBJECT_DEPENDS lists what it depends on. cmake has no order-only
+ * dependencies, so the header is a plain one here: it can cause a rebuild, never miss one. */
+static void write_cmake(Buf *o, const Edges *E, const char *hdr, const char *dir) {
+  size_t k, q;
+  int any_unit = 0;
+  bputs(o, "# generated by automod hub - do not edit\n");
+  bputs(o, "# target_sources(app PRIVATE ${AUTOMOD_SOURCES}) and include(this file)\n");
+  bputs(o, "set(AUTOMOD_SOURCES\n");
+  for (k = 0; k < E->n; k++) {
+    bputs(o, "  \"");
+    bput_cmake_path(o, dir, E->v[k].src);
+    bputs(o, "\"\n");
+    any_unit = any_unit || E->v[k].unit;
+  }
+  bputs(o, ")\n");
+  if (any_unit) {
+    bputs(o, "set(AUTOMOD_UNITY_SOURCES\n");
+    for (k = 0; k < E->n; k++)
+      if (E->v[k].unit) {
+        bputs(o, "  \"");
+        bput_cmake_path(o, dir, E->v[k].src);
+        bputs(o, "\"\n");
+      }
+    bputs(o, ")\n");
+  }
+  for (k = 0; k < E->n; k++) {
+    const Edge *e = &E->v[k];
+    bputs(o, "set_source_files_properties(\"");
+    bput_cmake_path(o, dir, e->src);
+    bputs(o, "\" PROPERTIES OBJECT_DEPENDS \"");
+    for (q = 0; q < e->ndep; q++) {
+      bput_cmake_path(o, dir, e->dep[q]);
+      bputc(o, ';');
+    }
+    bput_cmake_path(o, dir, hdr);
+    bputs(o, "\")\n");
+  }
+}
+
+/* json: the objects with their inputs, for tools that aren't make, ninja, or cmake. Paths
+ * are relative to the file's folder. */
+static void write_json(Buf *o, const Edges *E, const char *hdr, const char *dir) {
+  size_t k, q;
+  int first_unit = 1;
+  char *r;
+  bputs(o, "{\"generator\": \"automod\", \"format\": 1,\n");
+  r = unity_rel(dir, hdr);
+  bputs(o, "  \"header\": ");
+  bput_json(o, r);
+  free(r);
+  bputs(o, ",\n  \"unity_objects\": [");
+  for (k = 0; k < E->n; k++)
+    if (E->v[k].unit) {
+      r = unity_rel(dir, E->v[k].out);
+      bputs(o, first_unit ? "" : ", ");
+      bput_json(o, r);
+      free(r);
+      first_unit = 0;
+    }
+  bputs(o, "],\n  \"objects\": [\n");
+  for (k = 0; k < E->n; k++) {
+    const Edge *e = &E->v[k];
+    bputs(o, "    {\"output\": ");
+    r = unity_rel(dir, e->out);
+    bput_json(o, r);
+    free(r);
+    bputs(o, ", \"source\": ");
+    r = unity_rel(dir, e->src);
+    bput_json(o, r);
+    free(r);
+    bputs(o, ", \"inputs\": [");
+    for (q = 0; q < e->ndep; q++) {
+      r = unity_rel(dir, e->dep[q]);
+      if (q)
+        bputs(o, ", ");
+      bput_json(o, r);
+      free(r);
+    }
+    bputs(o, "], \"order_only\": [");
+    r = unity_rel(dir, hdr);
+    bput_json(o, r);
+    free(r);
+    bputs(o, "]}");
+    bputs(o, k + 1 < E->n ? ",\n" : "\n");
+  }
+  bputs(o, "  ]\n}\n");
+}
+
+/* A meson string, in single quotes. */
+static void bput_meson(Buf *b, const char *s) {
+  bputc(b, '\'');
+  for (; *s; s++) {
+    if (*s == '\\' || *s == '\'')
+      bputc(b, '\\');
+    bputc(b, *s);
+  }
+  bputc(b, '\'');
+}
+
+/* A bazel string, in double quotes. */
+static void bput_bazel(Buf *b, const char *s) {
+  bputc(b, '"');
+  for (; *s; s++) {
+    if (*s == '\\' || *s == '"')
+      bputc(b, '\\');
+    bputc(b, *s);
+  }
+  bputc(b, '"');
+}
+
+/* meson: the sources and the include folder, as a dependency. The project calls
+ * subdir('automod') and then uses dependency('automod') for a target. meson tracks the
+ * headers a source includes itself, so none is listed. */
+static void write_meson(Buf *o, const Edges *E, const char *dir) {
+  char *adir = join(dir, "automod");
+  char *inc = unity_rel(adir, dir), *r;
+  size_t k, n = strlen(inc);
+  if (n > 1 && inc[n - 1] == '/')
+    inc[n - 1] = '\0';
+  bputs(o, "# generated by automod hub - do not edit\n");
+  bputs(o, "# in the project's meson.build: subdir('automod'), then dependency('automod')\n");
+  bputs(o, "automod_inc = include_directories(");
+  bput_meson(o, inc);
+  bputs(o, ")\nautomod_srcs = files(\n");
+  for (k = 0; k < E->n; k++) {
+    r = unity_rel(adir, E->v[k].src);
+    bputs(o, "  ");
+    bput_meson(o, r);
+    bputs(o, ",\n");
+    free(r);
+  }
+  bputs(o, ")\n");
+  bputs(o, "automod_dep = declare_dependency(sources: automod_srcs, include_directories: automod_inc)\n");
+  bputs(o, "meson.override_dependency('automod', automod_dep)\n");
+  free(inc);
+  free(adir);
+}
+
+/* bazel: one cc_library, named automod, in this folder's package. The sources are every
+ * object's source. The module files a unity group holds are textual headers: the group
+ * includes them, and bazel's sandbox needs them declared. The header and the fragments
+ * are hdrs, and includes exports this folder to whatever depends on the library. */
+static void write_bazel(Buf *o, const Edges *E, const char *hdr, const char *dir) {
+  size_t k, q;
+  char *h = unity_rel(dir, hdr), *r;
+  int any_member = 0;
+  bputs(o, "# generated by automod hub - do not edit\n");
+  bputs(o, "load(\"@rules_cc//cc:defs.bzl\", \"cc_library\")\n\n");
+  bputs(o, "cc_library(\n    name = \"automod\",\n    srcs = [\n");
+  for (k = 0; k < E->n; k++) {
+    r = unity_rel(dir, E->v[k].src);
+    bputs(o, "        ");
+    bput_bazel(o, r);
+    bputs(o, ",\n");
+    free(r);
+    any_member = any_member || E->v[k].nmember;
+  }
+  bputs(o, "    ],\n");
+  if (any_member) {
+    bputs(o, "    textual_hdrs = [\n");
+    for (k = 0; k < E->n; k++)
+      for (q = 0; q < E->v[k].nmember; q++) {
+        r = unity_rel(dir, E->v[k].member[q]);
+        bputs(o, "        ");
+        bput_bazel(o, r);
+        bputs(o, ",\n");
+        free(r);
+      }
+    bputs(o, "    ],\n");
+  }
+  bputs(o, "    hdrs = [");
+  bput_bazel(o, h);
+  bputs(o, "] + glob([\"mods/*.h\"], allow_empty = True),\n");
+  bputs(o, "    includes = [\".\"],\n    copts = [");
+  {
+    const char *c = g_cflags ? g_cflags : "-std=gnu11";
+    int first = 1;
+    while (*c) {
+      const char *w;
+      while (*c == ' ' || *c == '\t')
+        c++;
+      if (!*c)
+        break;
+      w = c;
+      while (*c && *c != ' ' && *c != '\t')
+        c++;
+      {
+        Buf word = {0};
+        bput(&word, w, (size_t)(c - w));
+        bputs(o, first ? "" : ", ");
+        bput_bazel(o, word.p);
+        free(word.p);
+      }
+      first = 0;
+    }
+  }
+  bputs(o, "],\n    visibility = [\"//visibility:public\"],\n)\n");
+  free(h);
+}
+
+/* Writes each requested build file into dir, and removes the ones of this hub that aren't
+ * requested any more. A meson or bazel file the user wrote, rather than automod, is never
+ * replaced: the run stops first, before any file is written. */
+static void write_build_files(const Edges *E, const char *dir, const char *hdr) {
+  static const struct {
+    unsigned bit;
+    const char *name, *marker, *format;
+    int refuse; /* a file automod won't replace unless it wrote it */
+  } F[] = {
+      {BLD_MAKE, "deps.mk", "generated by automod hub", "make", 0},
+      {BLD_NINJA, "automod.ninja", "generated by automod hub", "ninja", 0},
+      {BLD_CMAKE, "automod.cmake", "generated by automod hub", "cmake", 0},
+      {BLD_JSON, "automod.json", "\"generator\": \"automod\"", "json", 0},
+      {BLD_MESON, "automod/meson.build", "generated by automod hub", "meson", 1},
+      {BLD_BAZEL, "BUILD.bazel", "generated by automod hub", "bazel", 1},
+  };
+  size_t f;
+  for (f = 0; f < sizeof F / sizeof F[0]; f++) {
+    Buf path = {0};
+    FILE *fp;
+    bfmt(&path, "%s/%s", dir, F[f].name);
+    fp = F[f].refuse && (g_build & F[f].bit) ? fopen(path.p, "r") : NULL;
+    if (fp) {
+      fclose(fp);
+      if (!first_line_has(path.p, F[f].marker)) {
+        fprintf(stderr,
+                "automod: %s is yours, not automod's, so it isn't replaced; move it, or leave %s out of build=\n",
+                path.p, F[f].format);
+        exit(1);
+      }
+    }
+    free(path.p);
+  }
+  for (f = 0; f < sizeof F / sizeof F[0]; f++) {
+    Buf path = {0};
+    bfmt(&path, "%s/%s", dir, F[f].name);
+    if (g_build & F[f].bit) {
+      Buf b = {0};
+      switch (F[f].bit) {
+      case BLD_MAKE:
+        write_make(&b, E, hdr);
+        break;
+      case BLD_NINJA:
+        write_ninja(&b, E, hdr);
+        break;
+      case BLD_CMAKE:
+        write_cmake(&b, E, hdr, dir);
+        break;
+      case BLD_JSON:
+        write_json(&b, E, hdr, dir);
+        break;
+      case BLD_MESON:
+        write_meson(&b, E, dir);
+        break;
+      default:
+        write_bazel(&b, E, hdr, dir);
+        break;
+      }
+      write_if_changed(path.p, b.p, b.n);
+      free(b.p);
+    } else if (first_line_has(path.p, F[f].marker)) {
+      remove(path.p);
+    }
+    free(path.p);
+  }
+}
+
 static void run_hub(Mod *ms, size_t n, const char *out) {
-  Buf h = {0}, d = {0};
+  Buf h = {0};
   char *dir = dirof(out);
-  size_t first, lo, hi, i, k;
+  size_t first, lo, hi, i, k, p;
+  Uses *uses;
+  size_t *byt, nbyt;
   qsort(ms, n, sizeof *ms, cmp_mod);
   check_sigs(ms, n);
+  uses = api_uses_build(ms, n);
+  byt = inst_by_tmpl(ms, n, &nbyt);
   for (i = 0; i < n; i++)
     for (k = i + 1; k < n; k++)
       if (ms[i].fid && ms[k].fid && !strcmp(ms[i].fid, ms[k].fid)) {
@@ -3887,7 +4888,28 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
     free(dir);
     dir = xstrdup(".");
   }
-  prune(dir, ms, n, !g_lsp);
+  long *ug = xrealloc(NULL, (n ? n : 1) * sizeof *ug);
+  size_t *useq = NULL, nuseq = 0;
+  size_t ng_unity = unity_plan(ms, n, first, ug, &useq, &nuseq);
+  {
+    char *gd = source_dir(out);
+    if (g_templates == TPL_SOURCE)
+      for (i = 0; i < n; i++)
+        if (ms[i].is_inst) {
+          Buf ip = {0};
+          size_t len = 0;
+          char *text = instance_source(&ms[i], gd, out, &len);
+          bfmt(&ip, "%s/%s.c", gd, ms[i].modname);
+          write_if_changed(ip.p, text, len);
+          free(text);
+          free(ip.p);
+        }
+    if (!g_lsp && g_unity == UNITY_ON)
+      write_unity(dir, ms, ng_unity, ug, useq, nuseq, gd);
+    prune(dir, ms, n, !g_lsp, ng_unity);
+    prune(gd, ms, n, 0, 0);
+    free(gd);
+  }
 
   /* The system-preprocessor scan (--cpp=cc) defines AUTOMOD_SCAN, so the hub
    * expands to nothing and its #line directives don't reach the scan. */
@@ -3944,6 +4966,7 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
 
   {
     size_t ng = 0, no = 0, g;
+    char *mdir = join(dir, "mods");
     size_t *gl = xrealloc(NULL, n * sizeof *gl), *gh = xrealloc(NULL, n * sizeof *gh),
            *ord = xrealloc(NULL, n * sizeof *ord);
     int *state = calloc(n ? n : 1, sizeof *state);
@@ -3960,26 +4983,37 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
       order_groups(ms, gl, gh, ng, g, state, ord, &no);
     for (g = 0; g < no; g++) {
       const char *M;
-      Buf pub = {0}, sp = {0};
+      Buf pub = {0}, fp = {0}, frag = {0}, sp = {0};
       lo = gl[ord[g]];
       hi = gh[ord[g]];
       M = ms[lo].modname;
-      build_module(ms, lo, hi, dir, &pub);
+      build_module(ms, lo, hi, g_fragments == FRAG_ON ? mdir : dir, &pub);
       bfmt(&h, "/* ===== module %s ===== */\n", M);
       {
         Buf gate = {0};
-        gate_of(&gate, ms, n, first, M, 0);
+        gate_of(&gate, ms, uses, n, first, M, 0);
         bfmt(&h, "#if %s\n#ifndef CMOD_PUB_%s\n#define CMOD_PUB_%s\n", gate.p, M, M);
         free(gate.p);
       }
-      bputs(&h, pub.p);
+      if (g_fragments == FRAG_ON) {
+        bfmt(&h, "#include \"mods/%s.h\"\n", M);
+        bfmt(&frag, "/* automod: fragment of %s, generated: do not edit */\n", g_hub);
+        bputs(&frag, pub.p);
+        bfmt(&fp, "%s/%s.h", mdir, M);
+        write_if_changed(fp.p, frag.p, frag.n);
+      } else {
+        bputs(&h, pub.p);
+        bfmt(&sp, "%s/mods/%s.pub.sig", dir, M);
+        if (!g_lsp)
+          write_str(sp.p, &pub);
+      }
       bputs(&h, "#endif\n#endif\n");
-      bfmt(&sp, "%s/mods/%s.pub.sig", dir, M);
-      if (!g_lsp)
-        write_str(sp.p, &pub);
       free(sp.p);
+      free(fp.p);
+      free(frag.p);
       free(pub.p);
     }
+    free(mdir);
     free(gl);
     free(gh);
     free(ord);
@@ -3996,46 +5030,71 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
   bputs(&h, "#endif /* AUTOMOD_SCAN */\n");
   write_str(out, &h);
 
-  bputs(&d, "# generated by automod hub - do not edit\n");
-  for (i = first; i < n; i++) {
-    if (ms[i].is_inst)
-      continue; /* no object of its own: the header holds its code */
-    bfmt(&d, "%s.o: %s/mods/%s.pub.sig", ms[i].noext, dir, ms[i].modname);
-    for (k = 0; k < ms[i].nimp; k++) {
-      size_t j;
-      int known = 0;
-      if (!strcmp(ms[i].imp[k], ms[i].modname))
-        continue;
-      for (j = first; j < n; j++)
-        if (!strcmp(ms[j].modname, ms[i].imp[k]))
-          known = 1;
-      if (!known) {
-        fprintf(stderr, "automod: warning: %s imports unknown module '%s'\n",
-                ms[i].path, ms[i].imp[k]);
-        continue;
-      }
-      bfmt(&d, " %s/mods/%s.pub.sig", dir, ms[i].imp[k]);
-    }
-    {
-      size_t j2;
-      for (j2 = first; j2 < n; j2++)
-        if (ms[j2].is_inst && j2 != i && !in_list(ms[i].imp, ms[i].nimp, ms[j2].modname) &&
-            sees_instance(ms, n, &ms[i], &ms[j2]))
-          bfmt(&d, " %s/mods/%s.pub.sig", dir, ms[j2].modname);
-    }
-    bfmt(&d, " | %s\n", out);
-  }
   if (!g_lsp) {
-    Buf pp = {0};
-    FILE *f;
-    bfmt(&pp, "%s/deps.mk", dir);
-    mkdirs(pp.p);
-    f = fopen(pp.p, "wb");
-    if (!f)
-      die("cannot write", pp.p);
-    fwrite(d.p, 1, d.n, f);
-    fclose(f);
+    Edges E = {0};
+    char *gd = source_dir(out);
+    for (i = first; i < n; i++) {
+      Edge e;
+      Strs deps = {0};
+      Buf ob = {0};
+      if (ms[i].is_inst && g_templates == TPL_INLINE)
+        continue; /* no object of its own: the header holds its code */
+      if (ug[i] >= 0)
+        continue; /* in a unity file: its group has the object */
+      memset(&e, 0, sizeof e);
+      bfmt(&ob, "%s.o", ms[i].noext);
+      e.out = ob.p;
+      e.src = member_src(&ms[i], gd);
+      PUSH(deps.v, deps.n, deps.c, dep_file(dir, ms[i].modname));
+      module_deps(&deps, dir, ms, n, uses, byt, nbyt, i, 1);
+      e.dep = deps.v;
+      e.ndep = deps.n;
+      PUSH(E.v, E.n, E.c, e);
+    }
+    for (k = 0; k < ng_unity; k++) {
+      Edge e;
+      Strs deps = {0};
+      Buf ob = {0}, sb = {0};
+      memset(&e, 0, sizeof e);
+      bfmt(&ob, "%s/unity/group%lu.o", dir, (unsigned long)k);
+      bfmt(&sb, "%s/unity/group%lu.c", dir, (unsigned long)k);
+      e.out = ob.p;
+      e.src = sb.p;
+      e.unit = 1;
+      for (p = 0; p < nuseq; p++) {
+        char *src;
+        i = useq[p];
+        if (ug[i] != (long)k)
+          continue;
+        src = member_src(&ms[i], gd);
+        PUSH(e.member, e.nmember, e.cmember, xstrdup(src));
+        PUSH(deps.v, deps.n, deps.c, src);
+        PUSH(deps.v, deps.n, deps.c, dep_file(dir, ms[i].modname));
+        module_deps(&deps, dir, ms, n, uses, byt, nbyt, i, 1);
+      }
+      e.dep = deps.v;
+      e.ndep = deps.n;
+      PUSH(E.v, E.n, E.c, e);
+    }
+    write_build_files(&E, dir, out);
+    for (k = 0; k < E.n; k++) {
+      size_t q;
+      free(E.v[k].out);
+      free(E.v[k].src);
+      for (q = 0; q < E.v[k].ndep; q++)
+        free(E.v[k].dep[q]);
+      free(E.v[k].dep);
+      for (q = 0; q < E.v[k].nmember; q++)
+        free(E.v[k].member[q]);
+      free(E.v[k].member);
+    }
+    free(E.v);
+    free(gd);
   }
+  uses_free(uses, n);
+  free(byt);
+  free(ug);
+  free(useq);
 }
 
 /* ---------- language server (automod lsp) ----------
@@ -4578,7 +5637,7 @@ static int lsp_build(Lsp *L) {
     PUSH(ms, n, c, m);
   }
   {
-    char *gd = gen_dir(L->out);
+    char *gd = source_dir(L->out);
     expand_templates(&ms, &n, &c, gd, L->root);
     free(gd);
   }
@@ -4816,6 +5875,65 @@ static char *conf_trim(const char *s, size_t n) {
   return xstrndup(s + a, n - a);
 }
 /* Reads automod.conf in dir. Returns its out value (malloc'd), or NULL. */
+/* unity_exclude: the comma-separated names of modules that stay out of the unity files */
+static void set_unity_exclude(const char *list) {
+  const char *p = list;
+  size_t k;
+  for (k = 0; k < g_nunity_ex; k++)
+    free(g_unity_ex[k]);
+  g_nunity_ex = 0;
+  while (*p) {
+    const char *e = strchr(p, ',');
+    char *name;
+    if (!e)
+      e = p + strlen(p);
+    name = conf_trim(p, (size_t)(e - p));
+    if (name[0])
+      PUSH(g_unity_ex, g_nunity_ex, g_cunity_ex, name);
+    else
+      free(name);
+    p = *e ? e + 1 : e;
+  }
+}
+
+/* build=: a comma-separated list of the build files to write, make, ninja, cmake, json */
+static void set_build(const char *list) {
+  const char *p = list;
+  unsigned bits = 0;
+  while (*p) {
+    const char *e = strchr(p, ',');
+    char *name;
+    if (!e)
+      e = p + strlen(p);
+    name = conf_trim(p, (size_t)(e - p));
+    if (!strcmp(name, "make"))
+      bits |= BLD_MAKE;
+    else if (!strcmp(name, "ninja"))
+      bits |= BLD_NINJA;
+    else if (!strcmp(name, "cmake"))
+      bits |= BLD_CMAKE;
+    else if (!strcmp(name, "json"))
+      bits |= BLD_JSON;
+    else if (!strcmp(name, "meson"))
+      bits |= BLD_MESON;
+    else if (!strcmp(name, "bazel"))
+      bits |= BLD_BAZEL;
+    else if (name[0]) {
+      fprintf(stderr,
+              "automod: automod.conf: bad build value: %s (make, ninja, cmake, json, meson, or bazel)\n",
+              name);
+      exit(1);
+    }
+    free(name);
+    p = *e ? e + 1 : e;
+  }
+  if (!bits) {
+    fprintf(stderr, "automod: automod.conf: build needs one or more of make, ninja, cmake, json, meson, bazel\n");
+    exit(1);
+  }
+  g_build = bits;
+}
+
 static char *load_conf(const char *dir, int out_given, int td_given) {
   char *path = join(dir, "automod.conf");
   size_t len = 0, i, ls = 0;
@@ -4863,6 +5981,59 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
             g_typedefs = TD_FORBID;
           else
             fprintf(stderr, "automod: automod.conf: bad typedefs value: %s\n", val);
+        }
+      } else if (!strcmp(key, "gen")) {
+        free(g_gen);
+        g_gen = val;
+        val = NULL;
+      } else if (!strcmp(key, "templates")) {
+        if (!strcmp(val, "inline"))
+          g_templates = TPL_INLINE;
+        else if (!strcmp(val, "source"))
+          g_templates = TPL_SOURCE;
+        else {
+          fprintf(stderr, "automod: automod.conf: bad templates value: %s (inline or source)\n",
+                  val);
+          exit(1);
+        }
+      } else if (!strcmp(key, "unity")) {
+        if (!strcmp(val, "off"))
+          g_unity = UNITY_OFF;
+        else if (!strcmp(val, "on"))
+          g_unity = UNITY_ON;
+        else {
+          fprintf(stderr, "automod: automod.conf: bad unity value: %s (off or on)\n", val);
+          exit(1);
+        }
+      } else if (!strcmp(key, "unity_group")) {
+        char *end = NULL;
+        unsigned long v = strtoul(val, &end, 10);
+        if (!val[0] || *end) {
+          fprintf(stderr, "automod: automod.conf: bad unity_group value: %s (a number; 0 for all)\n",
+                  val);
+          exit(1);
+        }
+        g_unity_group = (size_t)v;
+      } else if (!strcmp(key, "unity_exclude")) {
+        set_unity_exclude(val);
+      } else if (!strcmp(key, "build")) {
+        set_build(val);
+      } else if (!strcmp(key, "cc")) {
+        free(g_cc);
+        g_cc = val;
+        val = NULL;
+      } else if (!strcmp(key, "cflags")) {
+        free(g_cflags);
+        g_cflags = val;
+        val = NULL;
+      } else if (!strcmp(key, "fragments")) {
+        if (!strcmp(val, "off"))
+          g_fragments = FRAG_OFF;
+        else if (!strcmp(val, "on"))
+          g_fragments = FRAG_ON;
+        else {
+          fprintf(stderr, "automod: automod.conf: bad fragments value: %s (off or on)\n", val);
+          exit(1);
         }
       } else if (!strcmp(key, "dispatch")) {
         if (!strcmp(val, "off"))
@@ -5130,7 +6301,7 @@ int main(int argc, char **argv) {
   }
 
   if (!strcmp(cmd, "hub")) {
-    char *gd = gen_dir(out);
+    char *gd = source_dir(out);
     expand_templates(&ms, &n, &c, gd, nroot);
     free(gd);
   } else

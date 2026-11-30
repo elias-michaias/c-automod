@@ -43,6 +43,10 @@ test-lsp: automod
 test-lsp-param: automod
 	python3 tests/lsp_param_check.py
 
+# go-to-definition for signatures, functors, dispatch, and fileid, and unsaved functor edits
+test-lsp-features: automod
+	python3 tests/lsp_features_check.py
+
 # These must be rejected.
 test-negative: automod
 	./automod hub -o example/c99/mod.h $(C99_SRCS)
@@ -90,6 +94,18 @@ test-dispatch: automod
 test-prune: automod
 	sh tests/prune.sh $(CURDIR)/automod
 
+# fragments=off (mod.h holds the code) and fragments=on (mods/<name>.h, included by mod.h).
+test-fragments: automod
+	sh tests/fragments.sh $(CURDIR)/automod
+
+# unity=on: module files compiled as unity/group<k>.c, linked into the program.
+test-unity: automod
+	sh tests/unity.sh $(CURDIR)/automod
+
+# build=: make, ninja, cmake, and json build files for the same objects.
+test-build: automod
+	sh tests/build.sh $(CURDIR)/automod
+
 # Static trait dispatch across files (needs C_TRAIT_H=/path/to/c-trait/trait.h).
 test-trait: automod
 	sh tests/trait.sh $(CURDIR)/automod
@@ -115,6 +131,10 @@ test-bench: automod
 	python3 bench/features.py --sizes 2 --repeat 1 --lsp --edits 2 --label check --json /tmp/automod-bench-check.json > /dev/null
 	python3 bench/report.py /tmp/automod-bench-check.json > /dev/null
 
+# Templates built as instance sources (templates=source in automod.conf).
+test-source: automod
+	sh tests/source.sh $(CURDIR)/automod
+
 # automod.conf in the current directory sets typedefs and out; command-line options win.
 test-conf: automod
 	rm -rf /tmp/automod-conf && mkdir -p /tmp/automod-conf && cp example/c11/counter.c /tmp/automod-conf/
@@ -122,9 +142,9 @@ test-conf: automod
 	cd /tmp/automod-conf && ! $(CURDIR)/automod hub counter.c 2>/dev/null
 	cd /tmp/automod-conf && $(CURDIR)/automod hub --typedefs=c11 counter.c && test -f gen/mod.h
 
-check: test test-c11 test-cpp test-negative test-lsp test-conf test-param test-param-negative test-lsp-param test-dispatch test-prune test-sig test-functor test-bench
+check: test test-c11 test-cpp test-negative test-lsp test-conf test-param test-param-negative test-lsp-param test-lsp-features test-dispatch test-prune test-fragments test-unity test-build test-sig test-functor test-bench test-source
 
 clean:
 	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv /tmp/automod-lsp /tmp/automod-conf /tmp/automod-pneg example/param/mod.h example/param/mod.h.symbols example/param/deps.mk example/param/mods example/param/vec_int.c example/param/vec_cstr.c example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/mod.h example/c11/mod.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk
 
-.PHONY: all test test-c11 test-cpp test-lsp test-lsp-param test-negative test-conf test-param test-param-negative test-dispatch test-prune test-trait test-trait-generic test-trait-multi test-sig test-functor test-bench check clean
+.PHONY: all test test-c11 test-cpp test-lsp test-lsp-param test-negative test-conf test-param test-param-negative test-dispatch test-prune test-trait test-trait-generic test-trait-multi test-sig test-functor test-bench test-source check clean

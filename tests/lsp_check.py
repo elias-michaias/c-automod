@@ -3,6 +3,17 @@
 and that unsaved buffers are used when the header is regenerated."""
 import json, os, subprocess, sys, tempfile
 
+
+def header_text(mod_h):
+    """mod.h and the module fragments beside it (mods/<name>.h), as one text."""
+    folder = os.path.join(os.path.dirname(mod_h), 'mods')
+    parts = [open(mod_h).read()]
+    if os.path.isdir(folder):
+        parts += [open(os.path.join(folder, f)).read()
+                  for f in sorted(os.listdir(folder)) if f.endswith('.h')]
+    return '\n'.join(parts)
+
+
 repo = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 exe = 'automod.exe' if os.name == 'nt' else './automod'
 out = os.path.join(tempfile.gettempdir(), 'automod-lsp', 'mod.h')
@@ -106,7 +117,7 @@ notify('textDocument/didChange', {'textDocument': {'uri': uri('example/c99/app.c
                                   'contentChanges': [{'text': app_new}]})
 expect('vec2_unsaved (unsaved buffers)', definition('example/c99/app.c', app_new, 'vec2_unsaved()', 'vec2_unsaved'),
        'vec.c', 'int vec2_unsaved')
-assert 'vec2_unsaved' in open(out).read(), 'regenerated header is missing the unsaved declaration'
+assert 'vec2_unsaved' in header_text(out), 'regenerated header is missing the unsaved declaration'
 
 call('shutdown', None)
 send({'jsonrpc': '2.0', 'method': 'exit'})

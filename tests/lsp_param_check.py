@@ -5,6 +5,15 @@ template, not at a generated file. Runs in a scratch copy of tests/lsp_param."""
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
+
+def header_text(mod_h):
+    """mod.h and the module fragments beside it (mods/<name>.h), as one text."""
+    mod_h = Path(mod_h)
+    parts = [mod_h.read_text()]
+    parts += [f.read_text() for f in sorted((mod_h.parent / 'mods').glob('*.h'))]
+    return '\n'.join(parts)
+
+
 repo = Path(__file__).resolve().parent.parent
 exe = str(repo / ('automod.exe' if os.name == 'nt' else 'automod'))
 work = tempfile.mkdtemp(prefix='automod-lsp-param-')
@@ -72,7 +81,7 @@ def expect(label, got, want_file, want_text, text_of):
 init = call('initialize', {'processId': None, 'rootUri': Path(work).as_uri(), 'capabilities': {}})
 assert init and init['capabilities']['definitionProvider'], init
 notify('initialized', {})
-header = Path(work, 'mod.h').read_text()
+header = header_text(Path(work, 'mod.h'))
 assert 'vec_int_push' in header and 'vec_cstr_size' in header, 'instances missing from header'
 assert not Path(work, 'vec_int.c').exists(), 'instances are in the header: no source is written'
 assert not Path(work, 'vec_gone.c').exists(), 'the server should prune a stale instance source'
@@ -94,7 +103,7 @@ notify('textDocument/didChange', {'textDocument': {'uri': uri('vec.c'), 'version
                                   'contentChanges': [{'text': vec_new}]})
 notify('textDocument/didChange', {'textDocument': {'uri': uri('app.c'), 'version': 2},
                                   'contentChanges': [{'text': app_new}]})
-assert 'vec_int_extra' in Path(work, 'mod.h').read_text(), 'unsaved template edit did not reach the header'
+assert 'vec_int_extra' in header_text(Path(work, 'mod.h')), 'unsaved template edit did not reach the header'
 expect('vec_int_extra (unsaved template)', definition('app.c', app_new, 'vec_int_extra(&a)', 'vec_int_extra'),
        'vec.c', 'int vec_extra', lambda n: texts[n])
 
@@ -103,7 +112,7 @@ app_inst = app_new.replace('int app_run(void) {', 'int app_run(void) {\n    stru
 texts['app.c'] = app_inst
 notify('textDocument/didChange', {'textDocument': {'uri': uri('app.c'), 'version': 3},
                                   'contentChanges': [{'text': app_inst}]})
-assert 'vec_long_size' in Path(work, 'mod.h').read_text(), 'unsaved template call did not reach the header'
+assert 'vec_long_size' in header_text(Path(work, 'mod.h')), 'unsaved template call did not reach the header'
 print('ok   unsaved template call adds vec_long to the header')
 
 call('shutdown', None)
