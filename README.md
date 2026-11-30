@@ -12,15 +12,16 @@ Single-file ISO C99 tool (`automod.c`) that generates one `module.h` for a C pro
 
 ```sh
 make          # builds ./automod
-make check    # all of: test, test-c11, test-negative
+make check    # all of: test, test-c11, test-cpp, test-negative
 make test     # example/c99: --typedefs=expand (default), strict C99 -Wpedantic
 make test-c11 # example/c11: the same sources with --typedefs=c11, built as C99 without -Wpedantic
+make test-cpp # the example scanned with --cpp=cc, using the system preprocessor
 ```
 
 ## Commands
 
 ```
-automod hub   [-o .cmod/module.h] [--typedefs=expand|c11|forbid] files...   one module.h for the whole project
+automod hub   [-o .cmod/module.h] [--typedefs=expand|c11|forbid] [--cpp=local|cc] [--cpp-flags=STRING] files...
 automod gen   [-r root] [-o outdir] files...  per-module headers + deps.mk
 automod print file.c                          print one file's header
 automod link  [-r root] [-e ext] entry.c files...
@@ -31,6 +32,7 @@ automod lsp                                   stub, not implemented
 
 - C is public by default: every non-`static` function, global, typedef, struct, union, and enum is exported.
 - A line comment `// -- private` directly above a declaration keeps it out of the generated header.
+- Macros are part of the interface too. A `#define` in a module's own file is copied into the header under the same `#if` context, so importers see it. `#define module`, `#define import`, and `#define fileid` are the only exceptions. A macro later `#undef`'d in its file is not exported.
 - Type bodies (`struct`/`typedef`/`enum`) are emitted into every file that does not define them. A file that defines types other files use by value declares `#define fileid <name>` before `#include "module.h"`. Its types' bodies are then emitted into every other file of the project. Without `fileid`, a file's types are visible only to importers of its module. Bodies are sorted so a type comes after the types it uses by value.
 - `fileid` names must be unique across the project. `fileid` is a macro in that file, so do not use `fileid` as an identifier there.
 - Files in the same module see each other's symbols without importing.
@@ -73,11 +75,16 @@ void counter_tick(Counter *c) {
 
 The union gives the public type the alignment of the private one. C99 has no `_Alignas`. `counter_fits` fails to compile if the private type ever outgrows the public one.
 
+## Preprocessing
+
+Declarations are read after macro expansion, so macro-generated declarations, macro array sizes, and macro type aliases all appear in the header. The default `--cpp=local` runs the built-in preprocessor. `--cpp=cc` runs `cc -E` instead, when a project depends on system headers or on heavy `#if` logic.
+
 ## Known limits
 
 - A type defined in a file without `fileid` cannot be used by value in other files of its module. Add `#define fileid` to the defining file.
 - A file cannot use, by value, a type that depends by value on a type it defines itself, because the header is included at the top, before those types exist.
 - Importing a module does not import the types of the modules it uses. If `stats` has a `struct Counter` member, a file that imports only `stats` cannot declare a `struct Histo` by value; it must also import `counter`.
 - Anonymous aggregates (`typedef struct {...} Name;`) are rejected in `expand` mode. Write `struct Name {...};` instead.
-- Heuristic lexer and top-level parser, not a compiler. K&R definitions and macro-generated declarations without a trailing `;` are not handled.
-- Macros that appear in public signatures are not tracked.
+- The built-in preprocessor (`--cpp=local`, the default) expands macros, `#if`/`#ifdef`, `defined`, `#`, and `##`. It reads project headers only for their macros, and it does not read system headers. A macro from a system header (such as `INT_MAX` in an array size) is unknown to it, and the generated header then fails to compile. Use `--cpp=cc` for those cases.
+- `--cpp=cc` runs the system preprocessor once for all module files, with `--cpp-flags` passed through. Pass the same `-I` and `-D` flags the build uses. The generated header then depends on those flags.
+- Heuristic top-level parser, not a compiler. K&R definitions are not handled.

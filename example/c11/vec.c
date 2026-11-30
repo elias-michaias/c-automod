@@ -6,9 +6,14 @@ struct Vec2 {
     int y;
 };
 
+#define VEC2_ZERO vec2_make(0, 0)
+
+// -- private
+#define VEC2_SECRET 99
+
 // -- private
 static int vec2_bias(void) {
-    return 0;
+    return VEC2_SECRET - 99;
 }
 
 /* uses vec2_dot before it is defined in this file */

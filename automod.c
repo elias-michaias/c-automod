@@ -223,6 +223,8 @@ typedef struct {
   int kind, flag, ws;
   const char *s;
   size_t len, off;
+  int line;
+  const struct HSet *hs; /* preprocessor: macros this token may not expand again */
 } Tok;
 
 static int tis(const Tok *t, const char *s) {
@@ -261,6 +263,8 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
   Tok *v = NULL;
   size_t nv = 0, cv = 0, i = 0, j;
   int ws = 0, bol = 1, flag = F_NONE;
+  size_t lpos = 0;
+  int line = 1;
   while (i < n) {
     unsigned char c = (unsigned char)s[i];
     Tok t;
@@ -352,6 +356,11 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
                          (c == s[j] && strchr("&|<>+-#", c))))
         j++;
     }
+    for (; lpos < i; lpos++)
+      if (s[lpos] == '\n')
+        line++;
+    t.line = line;
+    t.hs = NULL;
     t.s = s + i;
     t.len = j - i;
     t.off = i;
@@ -369,7 +378,7 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
 
 /* ---------- module model ---------- */
 
-enum { I_INC = 1, I_BODY };
+enum { I_INC = 1, I_BODY, I_MACRO };
 typedef struct {
   int kind, priv, is_type, is_td, is_agg;
   char *text, *inc;
@@ -409,6 +418,10 @@ static const char *g_mname = "module", *g_iname = "import", *g_hub = "module.h";
 
 enum { TD_EXPAND, TD_C11, TD_FORBID };
 static int g_typedefs = TD_EXPAND;
+
+enum { CPP_LOCAL, CPP_CC };
+static int g_cpp = CPP_LOCAL;
+static const char *g_cppflags = "";
 
 #define MAXC 32
 typedef struct {
@@ -570,12 +583,7 @@ static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
   free(o.p);
 }
 
-static void fail_at(const Mod *m, size_t off, const char *msg) {
-  int line = 1;
-  size_t i;
-  for (i = 0; i < off && m->src[i]; i++)
-    if (m->src[i] == '\n')
-      line++;
+static void fail_at(const Mod *m, int line, const char *msg) {
   fprintf(stderr, "automod: %s:%d: %s\n", m->path, line, msg);
   exit(1);
 }
@@ -583,11 +591,11 @@ static void fail_at(const Mod *m, size_t off, const char *msg) {
 static void check_typedef(const Mod *m, const Tok *t, size_t a, size_t semi,
                           int is_agg) {
   if (g_typedefs == TD_FORBID)
-    fail_at(m, t[a].off, "typedef not allowed (--typedefs=forbid)");
+    fail_at(m, t[a].line, "typedef not allowed (--typedefs=forbid)");
   if (g_typedefs != TD_EXPAND)
     return;
   if (is_agg)
-    fail_at(m, t[a].off,
+    fail_at(m, t[a].line,
             "typedef of a struct/union/enum body: write `struct X {...};` and use X, "
             "the typedef is generated (or use --typedefs=c11)");
   if (semi - a >= 3 && (tis(&t[a + 1], "struct") || tis(&t[a + 1], "union") ||
@@ -595,7 +603,7 @@ static void check_typedef(const Mod *m, const Tok *t, size_t a, size_t semi,
       t[a + 2].kind == T_ID && t[semi - 1].kind == T_ID &&
       t[semi - 1].len == t[a + 2].len &&
       !memcmp(t[semi - 1].s, t[a + 2].s, t[a + 2].len))
-    fail_at(m, t[a].off, "typedef repeats the generated typedef of this struct tag");
+    fail_at(m, t[a].line, "typedef repeats the generated typedef of this struct tag");
 }
 
 /* Records `typedef <type> NAME;` so NAME can be expanded in public signatures. */
@@ -605,12 +613,10 @@ static void record_alias(Mod *m, const Tok *t, size_t a, size_t semi) {
   if (semi - a < 3)
     return;
   if (t[semi - 1].kind == T_ID) {
-    const char *s = m->src + t[a + 1].off;
-    size_t n = t[semi - 1].off - t[a + 1].off;
-    while (n && isspace((unsigned char)s[n - 1]))
-      n--;
+    Buf tb = {0};
+    emit_toks(&tb, t, a + 1, semi - 1, 0);
     al.name = xstrndup(t[semi - 1].s, t[semi - 1].len);
-    al.text = xstrndup(s, n);
+    al.text = tb.p ? tb.p : xstrdup("");
     al.complex = 0;
     PUSH(m->al, m->nal, m->cal, al);
     return;
@@ -655,7 +661,11 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
     }
     if (is_td)
       check_typedef(m, t, a, semi, is_agg);
-    add_item(m, I_BODY, cs, m->src + t[a].off, t[semi].off + 1 - t[a].off);
+    {
+      Buf tb = {0};
+      emit_toks(&tb, t, a, semi + 1, 0);
+      add_item(m, I_BODY, cs, tb.p, tb.n);
+    }
     it = &m->it[m->nit - 1];
     it->priv = t[a].flag == F_PRIV;
     it->is_type = 1;
@@ -791,12 +801,25 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         r++;
       if (r > s2 && !m->fid)
         m->fid = xstrndup(s2, (size_t)(r - s2));
-    } else if (k->flag == F_PRIV) {
-      /* Only explicitly private defines are copied; auto-exporting public
-       * defines can interfere with hub activation macros. */
-      add_item(m, I_BODY, cs, k->s, k->len);
-      m->it[m->nit - 1].priv = 1;
+    } else if (k->flag != F_PRIV) {
+      /* public macros are part of the module's interface */
+      add_item(m, I_MACRO, cs, k->s, k->len);
+      m->it[m->nit - 1].def1 = xstrndup(q, nl);
     }
+  } else if (IS("undef")) {
+    /* an #undef in the file means the macro is not exported */
+    const char *q = p, *ne;
+    size_t j, ul;
+    while (q < e && (*q == ' ' || *q == '\t'))
+      q++;
+    ne = q;
+    while (ne < e && idchar((unsigned char)*ne))
+      ne++;
+    ul = (size_t)(ne - q);
+    for (j = 0; j < m->nit; j++)
+      if (m->it[j].kind == I_MACRO && m->it[j].def1 &&
+          strlen(m->it[j].def1) == ul && !memcmp(m->it[j].def1, q, ul))
+        m->it[j].priv = 1;
   }
 #undef IS
 }
@@ -811,14 +834,8 @@ static void parse(Mod *m) {
   cs.n = 0;
   for (i = 0; i < n; i++) {
     const Tok *k = &t[i];
-    if (k->kind == T_PP) {
-      if (brc == 0) {
-        if (start != (size_t)-1)
-          taint = 1;
-        pp_handle(m, &cs, k);
-      }
+    if (k->kind == T_PP)
       continue;
-    }
     if (brc == 0 && start == (size_t)-1) {
       start = i;
       taint = 0;
@@ -885,7 +902,717 @@ static void parse(Mod *m) {
     cs_pop(&cs);
 }
 
+/* ---------- preprocessing ---------- */
+
+static void bfmt(Buf *b, const char *fmt, ...);
+
+typedef struct Macro Macro;
+typedef struct HSet HSet;
+struct HSet {
+  const Macro *m;
+  const HSet *next;
+};
+struct Macro {
+  char *name;
+  size_t nlen;
+  int is_func, variadic;
+  size_t nparams;
+  char **params;
+  Tok *body;
+  size_t nbody;
+  Macro *next;
+};
+#define MTAB 1024
+typedef struct {
+  Macro *tab[MTAB];
+} Pp;
+typedef struct {
+  Tok *v;
+  size_t n, c;
+} TV;
+#define TVPUSH(tv, x) PUSH((tv)->v, (tv)->n, (tv)->c, (x))
+typedef struct {
+  int parent, on, taken;
+} Cond;
+typedef struct {
+  const Tok *in;
+  size_t i, n;
+  TV pb; /* pushed-back tokens, popped from the end */
+} Src;
+
+static int isp(const Tok *t, const char *p) {
+  size_t n = strlen(p);
+  return t->kind == T_P && t->len == n && !memcmp(t->s, p, n);
+}
+static int wis(const char *w, size_t wl, const char *s) {
+  return wl == strlen(s) && !memcmp(w, s, wl);
+}
+static int name_is(const Tok *t, const char *s) {
+  return t->len == strlen(s) && !memcmp(t->s, s, t->len);
+}
+
+static unsigned mhash(const char *s, size_t n) {
+  unsigned h = 2166136261u;
+  size_t i;
+  for (i = 0; i < n; i++) {
+    h ^= (unsigned char)s[i];
+    h *= 16777619u;
+  }
+  return h % MTAB;
+}
+static Macro *mfind(const Pp *pp, const char *s, size_t n) {
+  Macro *m;
+  for (m = pp->tab[mhash(s, n)]; m; m = m->next)
+    if (m->nlen == n && !memcmp(m->name, s, n))
+      return m;
+  return NULL;
+}
+static void mundef(Pp *pp, const char *s, size_t n) {
+  Macro **pm = &pp->tab[mhash(s, n)];
+  while (*pm) {
+    if ((*pm)->nlen == n && !memcmp((*pm)->name, s, n)) {
+      *pm = (*pm)->next;
+      return;
+    }
+    pm = &(*pm)->next;
+  }
+}
+static void mdef(Pp *pp, Macro *m) {
+  unsigned h;
+  mundef(pp, m->name, m->nlen);
+  h = mhash(m->name, m->nlen);
+  m->next = pp->tab[h];
+  pp->tab[h] = m;
+}
+
+static int hs_has(const HSet *h, const Macro *m) {
+  for (; h; h = h->next)
+    if (h->m == m)
+      return 1;
+  return 0;
+}
+static const HSet *hs_add(const HSet *h, const Macro *m) {
+  HSet *n = xrealloc(NULL, sizeof *n);
+  n->m = m;
+  n->next = h;
+  return n;
+}
+static const HSet *hs_inter(const HSet *a, const HSet *b) {
+  const HSet *r = NULL;
+  for (; a; a = a->next)
+    if (hs_has(b, a->m))
+      r = hs_add(r, a->m);
+  return r;
+}
+static const HSet *hs_union(const HSet *a, const HSet *b) {
+  const HSet *r = b;
+  for (; a; a = a->next)
+    if (!hs_has(r, a->m))
+      r = hs_add(r, a->m);
+  return r;
+}
+
+static long param_index(const Macro *m, const Tok *t) {
+  size_t i;
+  if (t->kind != T_ID)
+    return -1;
+  if (m->variadic && name_is(t, "__VA_ARGS__"))
+    return (long)m->nparams;
+  for (i = 0; i < m->nparams; i++)
+    if (strlen(m->params[i]) == t->len && !memcmp(m->params[i], t->s, t->len))
+      return (long)i;
+  return -1;
+}
+
+static void src_unget(Src *s, const Tok *t) { TVPUSH(&s->pb, *t); }
+static int src_next(Src *s, Tok *t) {
+  if (s->pb.n) {
+    *t = s->pb.v[--s->pb.n];
+    return 1;
+  }
+  if (s->i < s->n) {
+    *t = s->in[s->i++];
+    return 1;
+  }
+  return 0;
+}
+static void push_rep(Src *s, const TV *rep) {
+  size_t k;
+  for (k = rep->n; k-- > 0;)
+    TVPUSH(&s->pb, rep->v[k]);
+}
+
+static Tok make_str(const char *text, size_t n, const Tok *at) {
+  Tok t;
+  char *buf = xrealloc(NULL, n + 1);
+  memcpy(buf, text, n);
+  buf[n] = '\0';
+  t.kind = T_STR;
+  t.flag = F_NONE;
+  t.ws = 1;
+  t.s = buf;
+  t.len = n;
+  t.off = at->off;
+  t.line = at->line;
+  t.hs = NULL;
+  return t;
+}
+static Tok stringify(const TV *arg, const Tok *at) {
+  Buf b = {0};
+  size_t i, k;
+  bputc(&b, '"');
+  for (i = 0; i < arg->n; i++) {
+    const Tok *t = &arg->v[i];
+    if (i && t->ws)
+      bputc(&b, ' ');
+    for (k = 0; k < t->len; k++) {
+      if (t->kind == T_STR && (t->s[k] == '"' || t->s[k] == '\\'))
+        bputc(&b, '\\');
+      bputc(&b, t->s[k]);
+    }
+  }
+  bputc(&b, '"');
+  return make_str(b.p ? b.p : "", b.n, at);
+}
+
+static void paste_into(TV *out, Tok rhs) {
+  Tok last = out->v[out->n - 1];
+  Buf b = {0};
+  size_t cnt = 0, k;
+  Tok *lx;
+  out->n--;
+  bput(&b, last.s, last.len);
+  bput(&b, rhs.s, rhs.len);
+  lx = lex(b.p, b.n, &cnt);
+  for (k = 0; k < cnt; k++) {
+    lx[k].off = last.off;
+    lx[k].line = last.line;
+    lx[k].flag = last.flag;
+    lx[k].hs = hs_union(last.hs, rhs.hs);
+    TVPUSH(out, lx[k]);
+  }
+}
+static void emit_one(TV *out, Tok t, int paste, const HSet *hs) {
+  t.hs = hs_union(t.hs, hs);
+  if (paste && out->n)
+    paste_into(out, t);
+  else
+    TVPUSH(out, t);
+}
+
+static void expand_all(Pp *pp, const Tok *in, size_t n, TV *out);
+
+static void subst(Pp *pp, const Macro *m, TV *args, const Tok *at,
+                  const HSet *hs, TV *out) {
+  size_t ntot = m->nparams + (m->variadic ? 1 : 0), j;
+  TV *ex = NULL;
+  char *have = NULL;
+  int paste = 0;
+  if (m->is_func && ntot) {
+    ex = calloc(ntot, sizeof *ex);
+    have = calloc(ntot, 1);
+    if (!ex || !have)
+      die("out of memory", NULL);
+  }
+  for (j = 0; j < m->nbody; j++) {
+    const Tok *b = &m->body[j];
+    long p;
+    if (m->is_func && isp(b, "#") && j + 1 < m->nbody &&
+        (p = param_index(m, &m->body[j + 1])) >= 0) {
+      emit_one(out, stringify(&args[p], at), paste, hs);
+      paste = 0;
+      j++;
+      continue;
+    }
+    if (isp(b, "##")) {
+      paste = 1;
+      continue;
+    }
+    p = m->is_func ? param_index(m, b) : -1;
+    if (p >= 0) {
+      int raw = (j > 0 && isp(&m->body[j - 1], "##")) ||
+                (j + 1 < m->nbody && isp(&m->body[j + 1], "##"));
+      TV *src = &args[p];
+      size_t k;
+      if (!raw) {
+        if (!have[p]) {
+          expand_all(pp, args[p].v, args[p].n, &ex[p]);
+          have[p] = 1;
+        }
+        src = &ex[p];
+      }
+      for (k = 0; k < src->n; k++)
+        emit_one(out, src->v[k], paste && k == 0, hs);
+      paste = 0;
+      continue;
+    }
+    {
+      Tok c = *b;
+      c.off = at->off;
+      c.line = at->line;
+      c.flag = F_NONE;
+      emit_one(out, c, paste, hs);
+      paste = 0;
+    }
+  }
+  free(ex);
+  free(have);
+}
+
+/* Prosser-style expansion: each token carries the set of macros it came from. */
+static void expand_all(Pp *pp, const Tok *in, size_t n, TV *out) {
+  Src s;
+  Tok t;
+  memset(&s, 0, sizeof s);
+  s.in = in;
+  s.n = n;
+  while (src_next(&s, &t)) {
+    Macro *m;
+    if (t.kind == T_ID && (m = mfind(pp, t.s, t.len)) != NULL &&
+        !hs_has(t.hs, m)) {
+      TV rep = {0};
+      if (!m->is_func) {
+        subst(pp, m, NULL, &t, hs_add(t.hs, m), &rep);
+      } else {
+        Tok nx, rp;
+        size_t ntot = m->nparams + (m->variadic ? 1 : 0), idx = 0;
+        TV *args;
+        int depth = 0, closed = 0;
+        if (!src_next(&s, &nx)) {
+          TVPUSH(out, t);
+          continue;
+        }
+        if (!isp(&nx, "(")) {
+          src_unget(&s, &nx);
+          TVPUSH(out, t);
+          continue;
+        }
+        args = calloc(ntot ? ntot : 1, sizeof *args);
+        if (!args)
+          die("out of memory", NULL);
+        while (src_next(&s, &nx)) {
+          if (depth == 0 && isp(&nx, ")")) {
+            rp = nx;
+            closed = 1;
+            break;
+          }
+          if (isp(&nx, "("))
+            depth++;
+          else if (isp(&nx, ")"))
+            depth--;
+          if (depth == 0 && isp(&nx, ",") && idx + 1 < ntot) {
+            idx++;
+            continue;
+          }
+          TVPUSH(&args[idx], nx);
+        }
+        if (!closed) {
+          TVPUSH(out, t);
+          continue;
+        }
+        subst(pp, m, args, &t, hs_add(hs_inter(t.hs, rp.hs), m), &rep);
+        free(args);
+      }
+      if (rep.n) {
+        rep.v[0].flag = t.flag;
+        rep.v[0].ws = t.ws;
+      }
+      push_rep(&s, &rep);
+      continue;
+    }
+    TVPUSH(out, t);
+  }
+}
+
+typedef struct {
+  const Tok *t;
+  size_t n, i;
+} Ev;
+static long long ev_expr(Ev *e);
+
+static int ev_binop(const Tok *t) {
+  static const struct {
+    const char *s;
+    int p;
+  } ops[] = {{"||", 1}, {"&&", 2}, {"|", 3},  {"^", 4},  {"&", 5},  {"==", 6},
+             {"!=", 6}, {"<", 7},  {">", 7},  {"<=", 7}, {">=", 7}, {"<<", 8},
+             {">>", 8}, {"+", 9},  {"-", 9},  {"*", 10}, {"/", 10}, {"%", 10}};
+  size_t k;
+  if (t->kind != T_P)
+    return 0;
+  for (k = 0; k < sizeof ops / sizeof ops[0]; k++)
+    if (strlen(ops[k].s) == t->len && !memcmp(ops[k].s, t->s, t->len))
+      return ops[k].p;
+  return 0;
+}
+static long long ev_apply(const Tok *op, long long a, long long b) {
+#define OPIS(x) (op->len == sizeof(x) - 1 && !memcmp(op->s, x, sizeof(x) - 1))
+  if (OPIS("||")) return a || b;
+  if (OPIS("&&")) return a && b;
+  if (OPIS("|")) return a | b;
+  if (OPIS("^")) return a ^ b;
+  if (OPIS("&")) return a & b;
+  if (OPIS("==")) return a == b;
+  if (OPIS("!=")) return a != b;
+  if (OPIS("<")) return a < b;
+  if (OPIS(">")) return a > b;
+  if (OPIS("<=")) return a <= b;
+  if (OPIS(">=")) return a >= b;
+  if (OPIS("<<")) return a << b;
+  if (OPIS(">>")) return a >> b;
+  if (OPIS("+")) return a + b;
+  if (OPIS("-")) return a - b;
+  if (OPIS("*")) return a * b;
+  if (OPIS("/")) return b ? a / b : 0;
+  if (OPIS("%")) return b ? a % b : 0;
+#undef OPIS
+  return 0;
+}
+static long long ev_unary(Ev *e) {
+  const Tok *t;
+  if (e->i >= e->n)
+    return 0;
+  t = &e->t[e->i++];
+  if (isp(t, "+")) return ev_unary(e);
+  if (isp(t, "-")) return -ev_unary(e);
+  if (isp(t, "!")) return !ev_unary(e);
+  if (isp(t, "~")) return ~ev_unary(e);
+  if (isp(t, "(")) {
+    long long v = ev_expr(e);
+    if (e->i < e->n && isp(&e->t[e->i], ")"))
+      e->i++;
+    return v;
+  }
+  if (t->kind == T_NUM) {
+    char buf[64];
+    size_t L = t->len < 63 ? t->len : 63;
+    memcpy(buf, t->s, L);
+    buf[L] = '\0';
+    return strtoll(buf, NULL, 0);
+  }
+  return 0; /* identifiers that survived expansion are 0 */
+}
+static long long ev_bin(Ev *e, int minp) {
+  long long lhs = ev_unary(e);
+  for (;;) {
+    const Tok *op;
+    int p;
+    long long rhs;
+    if (e->i >= e->n)
+      break;
+    op = &e->t[e->i];
+    p = ev_binop(op);
+    if (!p || p < minp)
+      break;
+    e->i++;
+    rhs = ev_bin(e, p + 1);
+    lhs = ev_apply(op, lhs, rhs);
+  }
+  return lhs;
+}
+static long long ev_expr(Ev *e) {
+  long long c = ev_bin(e, 1), a, b;
+  if (e->i < e->n && isp(&e->t[e->i], "?")) {
+    e->i++;
+    a = ev_expr(e);
+    if (e->i < e->n && isp(&e->t[e->i], ":"))
+      e->i++;
+    b = ev_expr(e);
+    return c ? a : b;
+  }
+  return c;
+}
+
+static Tok numtok(const char *v, const Tok *at) {
+  Tok t;
+  t.kind = T_NUM;
+  t.flag = F_NONE;
+  t.ws = 1;
+  t.s = v;
+  t.len = strlen(v);
+  t.off = at->off;
+  t.line = at->line;
+  t.hs = NULL;
+  return t;
+}
+static int eval_cond(Pp *pp, const Tok *dt, size_t dn) {
+  TV in = {0}, ex = {0};
+  Ev e;
+  size_t i;
+  for (i = 0; i < dn; i++) {
+    if (dt[i].kind == T_ID && name_is(&dt[i], "defined")) {
+      size_t j = i + 1;
+      int paren = 0, val;
+      if (j < dn && isp(&dt[j], "(")) {
+        paren = 1;
+        j++;
+      }
+      val = j < dn && dt[j].kind == T_ID && mfind(pp, dt[j].s, dt[j].len) != NULL;
+      if (paren)
+        j++;
+      i = j;
+      TVPUSH(&in, numtok(val ? "1" : "0", &dt[i < dn ? i : dn - 1]));
+      continue;
+    }
+    TVPUSH(&in, dt[i]);
+  }
+  expand_all(pp, in.v, in.n, &ex);
+  e.t = ex.v;
+  e.n = ex.n;
+  e.i = 0;
+  return ev_expr(&e) != 0;
+}
+
+static void define_macro(Pp *pp, const Tok *dt, size_t dn) {
+  Macro *m;
+  size_t bi = 1, i;
+  if (dn == 0 || dt[0].kind != T_ID)
+    return;
+  if (name_is(&dt[0], g_mname) || name_is(&dt[0], g_iname) || name_is(&dt[0], "fileid"))
+    return;
+  m = calloc(1, sizeof *m);
+  if (!m)
+    die("out of memory", NULL);
+  m->name = xstrndup(dt[0].s, dt[0].len);
+  m->nlen = dt[0].len;
+  if (dn > 1 && isp(&dt[1], "(") && !dt[1].ws) {
+    char **params = NULL;
+    size_t np = 0, cp = 0;
+    m->is_func = 1;
+    bi = 2;
+    while (bi < dn && !isp(&dt[bi], ")")) {
+      if (isp(&dt[bi], "..."))
+        m->variadic = 1;
+      else if (dt[bi].kind == T_ID)
+        PUSH(params, np, cp, xstrndup(dt[bi].s, dt[bi].len));
+      bi++;
+    }
+    bi++;
+    m->params = params;
+    m->nparams = np;
+  }
+  m->nbody = bi < dn ? dn - bi : 0;
+  m->body = xrealloc(NULL, (m->nbody ? m->nbody : 1) * sizeof *m->body);
+  for (i = 0; i < m->nbody; i++)
+    m->body[i] = dt[bi + i];
+  mdef(pp, m);
+}
+static void define_text(Pp *pp, const char *name, const char *val) {
+  Macro *m = calloc(1, sizeof *m);
+  size_t cnt = 0;
+  m->name = xstrndup(name, strlen(name));
+  m->nlen = strlen(name);
+  m->body = lex(val, strlen(val), &cnt);
+  m->nbody = cnt;
+  mdef(pp, m);
+}
+
+static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
+                      int depth, int emit, TV *out);
+
+static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
+                       int depth) {
+  char *name, *path, *slash;
+  char *src;
+  size_t len = 0, cnt = 0;
+  Tok *toks;
+  TV junk = {0};
+  if (dn == 0 || dt[0].kind != T_STR || dt[0].s[0] != '"' || dt[0].len < 2 || depth > 16)
+    return;
+  name = xstrndup(dt[0].s + 1, dt[0].len - 2);
+  slash = strrchr(name, '/');
+  if (!strcmp(slash ? slash + 1 : name, g_hub))
+    return;
+  path = join(dir, name);
+  src = slurp(path, &len);
+  if (!src)
+    return;
+  toks = lex(src, len, &cnt);
+  pp_stream(pp, toks, cnt, dirof(path), depth + 1, 0, &junk);
+}
+
+static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
+                      int depth, int emit, TV *out) {
+  Cond *cs = NULL;
+  size_t ncs = 0, ccs = 0, i;
+  TV chunk = {0};
+  for (i = 0; i < n; i++) {
+    const Tok *t = &raw[i];
+    int on = ncs ? cs[ncs - 1].on : 1;
+    if (t->kind != T_PP) {
+      if (on && emit)
+        TVPUSH(&chunk, *t);
+      continue;
+    }
+    if (emit && chunk.n) {
+      expand_all(pp, chunk.v, chunk.n, out);
+      chunk.n = 0;
+    }
+    {
+      const char *p = t->s + 1, *e = t->s + t->len, *w;
+      size_t wl, dn = 0;
+      Tok *dt;
+      while (p < e && (*p == ' ' || *p == '\t'))
+        p++;
+      w = p;
+      while (p < e && isalpha((unsigned char)*p))
+        p++;
+      wl = (size_t)(p - w);
+      dt = lex(p, (size_t)(e - p), &dn);
+      if (wis(w, wl, "if") || wis(w, wl, "ifdef") || wis(w, wl, "ifndef")) {
+        Cond c;
+        int v = 0;
+        c.parent = on;
+        if (wis(w, wl, "if")) {
+          v = on ? eval_cond(pp, dt, dn) : 0;
+        } else {
+          v = dn && dt[0].kind == T_ID && mfind(pp, dt[0].s, dt[0].len) != NULL;
+          if (wis(w, wl, "ifndef"))
+            v = !v;
+        }
+        c.on = on && v;
+        c.taken = on ? v : 1;
+        PUSH(cs, ncs, ccs, c);
+      } else if (wis(w, wl, "elif")) {
+        if (ncs) {
+          Cond *c = &cs[ncs - 1];
+          if (!c->parent || c->taken) {
+            c->on = 0;
+          } else {
+            int v = eval_cond(pp, dt, dn);
+            c->on = v;
+            c->taken = v;
+          }
+        }
+      } else if (wis(w, wl, "else")) {
+        if (ncs) {
+          Cond *c = &cs[ncs - 1];
+          c->on = c->parent && !c->taken;
+          c->taken = 1;
+        }
+      } else if (wis(w, wl, "endif")) {
+        if (ncs)
+          ncs--;
+      } else if (on && wis(w, wl, "define")) {
+        define_macro(pp, dt, dn);
+      } else if (on && wis(w, wl, "undef")) {
+        if (dn && dt[0].kind == T_ID)
+          mundef(pp, dt[0].s, dt[0].len);
+      } else if (on && wis(w, wl, "include")) {
+        pp_include(pp, dt, dn, dir, depth);
+      }
+    }
+  }
+  if (emit && chunk.n)
+    expand_all(pp, chunk.v, chunk.n, out);
+  free(cs);
+}
+
+/* Built-in preprocessor (default): macros, conditionals, and includes of project
+ * headers for their macros only. Declarations come from the module's own file. */
+static void preprocess_local(Mod *m) {
+  Pp *pp = calloc(1, sizeof *pp);
+  TV out = {0};
+  if (!pp)
+    die("out of memory", NULL);
+  define_text(pp, "__STDC__", "1");
+  define_text(pp, "__STDC_VERSION__", "199901L");
+  pp_stream(pp, m->tok, m->ntok, dirof(m->path), 0, 1, &out);
+  m->tok = out.v;
+  m->ntok = out.n;
+}
+
+/* Opt-in: the system preprocessor, run once for all module files. Its line
+ * markers say which file each token came from. */
+static void preprocess_cc(Mod *ms, size_t n, const char *hubdir) {
+  Buf cmd = {0}, ob = {0};
+  char buf[4096];
+  size_t k, nr, p;
+  FILE *f;
+  TV *tvs;
+  size_t *plen;
+  char **priv;
+  int curm = -1, curline = 0;
+
+  bfmt(&cmd, "cc -E -x c -I'%s' %s", hubdir, g_cppflags);
+  for (k = 0; k < n; k++)
+    bfmt(&cmd, " '%s'", ms[k].path);
+  f = popen(cmd.p, "r");
+  if (!f)
+    die("cannot run the system preprocessor", NULL);
+  while ((nr = fread(buf, 1, sizeof buf, f)) > 0)
+    bput(&ob, buf, nr);
+  if (pclose(f) != 0)
+    die("system preprocessor failed", cmd.p);
+
+  tvs = calloc(n ? n : 1, sizeof *tvs);
+  plen = calloc(n ? n : 1, sizeof *plen);
+  priv = calloc(n ? n : 1, sizeof *priv);
+  if (!tvs || !plen || !priv)
+    die("out of memory", NULL);
+  for (k = 0; k < n; k++) {
+    size_t i, maxl = 0;
+    for (i = 0; i < ms[k].ntok; i++)
+      if ((size_t)ms[k].tok[i].line > maxl)
+        maxl = (size_t)ms[k].tok[i].line;
+    plen[k] = maxl + 2;
+    priv[k] = calloc(plen[k], 1);
+    for (i = 0; i < ms[k].ntok; i++)
+      if (ms[k].tok[i].flag == F_PRIV)
+        priv[k][ms[k].tok[i].line] = 1;
+  }
+
+  for (p = 0; p < ob.n;) {
+    size_t e = p;
+    while (e < ob.n && ob.p[e] != '\n')
+      e++;
+    if (ob.p[p] == '#') {
+      const char *q = ob.p + p + 1, *end = ob.p + e;
+      while (q < end && *q == ' ')
+        q++;
+      if (q < end && isdigit((unsigned char)*q)) {
+        const char *qq = strchr(q, '"'), *close;
+        curline = atoi(q);
+        curm = -1;
+        if (qq && (close = strchr(qq + 1, '"')) != NULL) {
+          char *name = xstrndup(qq + 1, (size_t)(close - qq - 1));
+          for (k = 0; k < n; k++)
+            if (!strcmp(ms[k].path, name))
+              curm = (int)k;
+        }
+      }
+    } else if (curm >= 0) {
+      size_t cnt = 0, i;
+      Tok *lx = e > p ? lex(ob.p + p, e - p, &cnt) : NULL;
+      for (i = 0; i < cnt; i++) {
+        Tok t = lx[i];
+        t.line = curline;
+        if (i == 0 && (size_t)curline < plen[curm] && priv[curm][curline])
+          t.flag = F_PRIV;
+        TVPUSH(&tvs[curm], t);
+      }
+      curline++;
+    }
+    p = e + 1;
+  }
+  for (k = 0; k < n; k++) {
+    ms[k].tok = tvs[k].v;
+    ms[k].ntok = tvs[k].n;
+  }
+}
+
 /* ---------- loading, resolution ---------- */
+
+static void scan_directives(Mod *m) {
+  CS cs;
+  size_t i;
+  cs.n = 0;
+  for (i = 0; i < m->ntok; i++)
+    if (m->tok[i].kind == T_PP)
+      pp_handle(m, &cs, &m->tok[i]);
+  while (cs.n)
+    cs_pop(&cs);
+}
 
 static Mod load(const char *file, const char *root) {
   Mod m;
@@ -902,7 +1629,7 @@ static Mod load(const char *file, const char *root) {
                       ? m.noext + rl + 1
                       : m.noext);
   m.tok = lex(src, n, &m.ntok);
-  parse(&m);
+  scan_directives(&m);
   return m;
 }
 
@@ -1243,6 +1970,10 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
         PUSH(seen, ns, cs, t);
       }
     }
+  for (f = lo; f < hi; f++)
+    for (i = 0; i < ms[f].nit; i++)
+      if (ms[f].it[i].kind == I_MACRO && !ms[f].it[i].priv)
+        bputs(pub, ms[f].it[i].text);
   bputs(pub, "#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
   for (f = lo; f < hi; f++)
     for (k = 0; k < ms[f].ntag; k++)
@@ -1502,7 +2233,8 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
 
 static void usage(void) {
   fputs(
-      "usage: automod hub   [-o .cmod/module.h] [-m module] [-i import] [--typedefs=expand|c11|forbid] files...\n"
+      "usage: automod hub   [-o .cmod/module.h] [-m module] [-i import] [--typedefs=expand|c11|forbid]\n"
+      "                     [--cpp=local|cc] [--cpp-flags=STRING] files...\n"
       "       automod gen   [-r root] [-o outdir] files...\n"
       "       automod print file.c\n"
       "       automod link  [-r root] [-e ext] entry.c files...\n",
@@ -1526,6 +2258,22 @@ int main(int argc, char **argv) {
   if (argc < 3)
     usage();
   for (; i < argc && argv[i][0] == '-' && argv[i][1];) {
+    if (!strncmp(argv[i], "--cpp=", 6)) {
+      const char *v = argv[i] + 6;
+      if (!strcmp(v, "local"))
+        g_cpp = CPP_LOCAL;
+      else if (!strcmp(v, "cc"))
+        g_cpp = CPP_CC;
+      else
+        usage();
+      i++;
+      continue;
+    }
+    if (!strncmp(argv[i], "--cpp-flags=", 12)) {
+      g_cppflags = argv[i] + 12;
+      i++;
+      continue;
+    }
     if (!strncmp(argv[i], "--typedefs=", 11)) {
       const char *v = argv[i] + 11;
       if (!strcmp(v, "expand"))
@@ -1577,6 +2325,25 @@ int main(int argc, char **argv) {
       PUSH(ms, n, c, m);
     }
   }
+
+  if (g_cpp == CPP_CC) {
+    const char *hubdir = !strcmp(cmd, "hub") ? dirof(out) : "";
+    FILE *hf = !strcmp(cmd, "hub") ? fopen(out, "r") : NULL;
+    if (!strcmp(cmd, "hub") && hf == NULL) {
+      hf = fopen(out, "w");
+      if (hf) {
+        fputs("/* placeholder until automod hub writes this file */\n", hf);
+        fclose(hf);
+      }
+    } else if (hf)
+      fclose(hf);
+    preprocess_cc(ms, n, *hubdir ? hubdir : ".");
+  } else {
+    for (k = 0; k < n; k++)
+      preprocess_local(&ms[k]);
+  }
+  for (k = 0; k < n; k++)
+    parse(&ms[k]);
 
   if (!strcmp(cmd, "print")) {
     Buf o = {0};

@@ -7,14 +7,7 @@ typedef unsigned int u32;
 #define AUTOMOD_OK_COUNTER_0 1
 #if !CMOD_EQ(module, counter)
 #define AUTOMOD_OK_COUNTER_1 1
-struct Counter {
-    union {
-        char bytes[24];
-        long long align_ll;
-        double align_d;
-        void *align_p;
-    } opaque;
-};
+struct Counter { union { char bytes[24]; long long align_ll; double align_d; void *align_p; } opaque; };
 #endif
 /* example/c11/counter.c */
 void counter_init(Counter *c, u32 step);

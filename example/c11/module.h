@@ -54,6 +54,7 @@
 #define CMOD_EQ__app_app 1
 #define CMOD_EQ__counter_counter 1
 #define CMOD_EQ__geom_geom 1
+#define CMOD_EQ__mac_mac 1
 #define CMOD_EQ__main_main 1
 #define CMOD_EQ__math_math 1
 #define CMOD_EQ__stats_stats 1
@@ -73,14 +74,7 @@ typedef unsigned int u32;
 #define AUTOMOD_OK_COUNTER_0 1
 #if !CMOD_EQ(module, counter)
 #define AUTOMOD_OK_COUNTER_1 1
-struct Counter {
-    union {
-        char bytes[24];
-        long long align_ll;
-        double align_d;
-        void *align_p;
-    } opaque;
-};
+struct Counter { union { char bytes[24]; long long align_ll; double align_d; void *align_p; } opaque; };
 #endif
 /* example/c11/counter.c */
 void counter_init(Counter *c, u32 step);
@@ -96,6 +90,7 @@ int counter_count(const Counter *c);
 #if CMOD_EQ(module, vec) || CMOD_HAS(vec, import)
 #ifndef CMOD_PUB_vec
 #define CMOD_PUB_vec
+#define VEC2_ZERO vec2_make(0, 0)
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -103,10 +98,7 @@ struct Vec2;
 typedef struct Vec2 Vec2;
 #if !CMOD_EQ(module, vec)
 #define AUTOMOD_OK_VEC_0 1
-struct Vec2 {
-    int x;
-    int y;
-};
+struct Vec2 { int x; int y; };
 #endif
 /* example/c11/vec.c */
 int vec2_norm2(Vec2 v);
@@ -132,24 +124,15 @@ typedef struct PtNode PtNode;
 typedef struct Segment Segment;
 #if !CMOD_EQ(fileid, geom_pt_c)
 #define AUTOMOD_OK_GEOM_0 1
-struct Pt {
-  int x;
-  int y;
-};
+struct Pt { int x; int y; };
 #endif
 #if !CMOD_EQ(fileid, geom_pt_c) && AUTOMOD_OK_GEOM_0
 #define AUTOMOD_OK_GEOM_1 1
-struct PtNode {
-  PtNode *next;
-  Pt pt;
-};
+struct PtNode { PtNode *next; Pt pt; };
 #endif
 #if !CMOD_EQ(module, geom) && AUTOMOD_OK_GEOM_0
 #define AUTOMOD_OK_GEOM_2 1
-struct Segment {
-  Pt a;
-  Pt b;
-};
+struct Segment { Pt a; Pt b; };
 #endif
 /* example/c11/geom_pt.c */
 Pt pt_from_vec(Vec2 v);
@@ -157,6 +140,32 @@ int pt_manhattan(Pt p);
 int pt_manhattan_p(const Pt *p);
 /* example/c11/geom_seg.c */
 int seg_len1(const struct Segment *s);
+#ifdef __cplusplus
+}
+#endif
+#endif
+#endif
+/* ===== module mac ===== */
+#if CMOD_EQ(module, mac) || CMOD_HAS(mac, import)
+#ifndef CMOD_PUB_mac
+#define CMOD_PUB_mac
+#define BUF_LEN 8
+#define Status int
+#define DECL_GET(n) int n##_get(void)
+#define DEFINE_ADD(T) T add_##T(T x, T y) { return x + y; }
+#ifdef __cplusplus
+extern "C" {
+#endif
+struct Buf;
+typedef struct Buf Buf;
+#if !CMOD_EQ(module, mac)
+#define AUTOMOD_OK_MAC_0 1
+struct Buf { char data[8]; };
+#endif
+/* example/c11/mac.c */
+int mac_status(void);
+int mac_get(void);
+int add_int(int x,int y);
 #ifdef __cplusplus
 }
 #endif
@@ -191,10 +200,7 @@ struct Histo;
 typedef struct Histo Histo;
 #if !CMOD_EQ(module, stats)
 #define AUTOMOD_OK_STATS_0 1
-struct Histo {
-    Counter bins[3];
-    Vec2 origin;
-};
+struct Histo { Counter bins[3]; Vec2 origin; };
 #endif
 /* example/c11/stats.c */
 void histo_init(Histo *h, Vec2 origin);

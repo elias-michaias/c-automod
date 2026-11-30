@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -std=c99 -Wpedantic -Wall -Wextra -Werror -O2
 
-EX_FILES = vec.c geom_seg.c geom_pt.c math_a.c math_b.c counter.c stats.c app.c main.c
+EX_FILES = vec.c geom_seg.c geom_pt.c math_a.c math_b.c counter.c stats.c mac.c app.c main.c
 C99_SRCS = $(addprefix example/c99/,$(EX_FILES))
 C11_SRCS = $(addprefix example/c11/,$(EX_FILES))
 
@@ -27,6 +27,14 @@ test-c11: automod
 	./example/c11/app
 	rm -f $(C11_SRCS:.c=.o) example/c11/app
 
+# --cpp=cc: the same example, with the system preprocessor doing the expansion.
+test-cpp: automod
+	rm -rf /tmp/automod-cpp && mkdir -p /tmp/automod-cpp && cp example/c99/*.c /tmp/automod-cpp/
+	./automod hub --cpp=cc -o /tmp/automod-cpp/module.h $(addprefix /tmp/automod-cpp/,$(EX_FILES))
+	for f in $(addprefix /tmp/automod-cpp/,$(EX_FILES)); do $(CC) $(CFLAGS) -I/tmp/automod-cpp -c $$f -o $${f%.c}.o || exit 1; done
+	$(CC) -o /tmp/automod-cpp/app $(addprefix /tmp/automod-cpp/,$(EX_FILES:.c=.o))
+	/tmp/automod-cpp/app
+
 # These must be rejected.
 test-negative: automod
 	./automod hub -o example/c99/module.h $(C99_SRCS)
@@ -37,10 +45,14 @@ test-negative: automod
 	sed -i '/#define fileid/d' /tmp/automod-nofid/geom_pt.c
 	./automod hub -o /tmp/automod-nofid/module.h $(addprefix /tmp/automod-nofid/,$(EX_FILES))
 	! $(CC) -std=c99 -I/tmp/automod-nofid -c /tmp/automod-nofid/geom_seg.c -o /dev/null 2>/dev/null
+	rm -rf /tmp/automod-priv && mkdir -p /tmp/automod-priv && cp example/c99/*.c /tmp/automod-priv/
+	echo 'int leaked(void) { return VEC2_SECRET; }' >> /tmp/automod-priv/app.c
+	./automod hub -o /tmp/automod-priv/module.h $(addprefix /tmp/automod-priv/,$(EX_FILES))
+	! $(CC) -std=c99 -I/tmp/automod-priv -c /tmp/automod-priv/app.c -o /dev/null 2>/dev/null
 
-check: test test-c11 test-negative
+check: test test-c11 test-cpp test-negative
 
 clean:
-	rm -rf automod /tmp/automod-nofid example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/module.h example/c11/module.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk
+	rm -rf automod /tmp/automod-nofid /tmp/automod-cpp /tmp/automod-priv example/c99/app example/c11/app example/c99/*.o example/c11/*.o example/c99/module.h example/c11/module.h example/c99/mods example/c11/mods example/c99/deps.mk example/c11/deps.mk
 
-.PHONY: all test test-c11 test-negative check clean
+.PHONY: all test test-c11 test-cpp test-negative check clean
