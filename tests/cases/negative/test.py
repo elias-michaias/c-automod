@@ -5,7 +5,7 @@ import shutil
 
 import harness
 
-PROJECT = 'example/c99'
+PROJECT = 'tests/cases/c99'
 FILES = ['vec.c', 'geom_seg.c', 'geom_pt.c', 'math_a.c', 'math_b.c', 'counter.c', 'stats.c',
          'mac.c', 'app.c', 'main.c']
 
@@ -18,14 +18,14 @@ def run(p):
     p.hub('--typedefs=forbid', *FILES, ok=False)
 
     # geom_pt.c without its fileid: geom_seg.c can't use Pt by value
-    q = harness.Project(harness.REPO / 'example/c99', 'negative-fileid')
+    q = harness.Project(harness.case('c99'), 'negative-fileid')
     q.write('geom_pt.c', ''.join(line for line in q.read('geom_pt.c').splitlines(True)
                                  if '#define fileid' not in line))
     q.hub(*FILES)
     q.cc('-std=c99', '-I.', '-c', 'geom_seg.c', '-o', 'geom_seg.o', ok=False)
 
     # a private name of app.c, used by app.c's own function, is not visible to other files
-    r = harness.Project(harness.REPO / 'example/c99', 'negative-private')
+    r = harness.Project(harness.case('c99'), 'negative-private')
     r.write('app.c', r.read('app.c') + 'int leaked(void) { return VEC2_SECRET; }\n')
     r.hub(*FILES)
     r.cc('-std=c99', '-I.', '-c', 'app.c', '-o', 'app.o', ok=False)

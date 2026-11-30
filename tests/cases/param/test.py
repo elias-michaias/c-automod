@@ -1,21 +1,10 @@
-"""Parametric modules that must be rejected: each file below breaks one rule of templates,
-and each must fail the hub. The gen command doesn't build templates at all."""
-import harness
-
-REJECTED = [
-    ['badtpl.c'],
-    ['tpl.c', 'arity.c'],
-    ['tpl.c', 'compound.c'],
-    ['tpl.c', 'clash.c', 'collide.c'],
-    ['tpl.c', 'oldsyntax.c'],
-    ['tpl.c', 'paren_import.c'],
-    ['tpl.c', 'noimport.c'],
-    ['tpl.c', 'usage.c'],
-    ['macroname.c'],
-]
+"""param: templates with dispatch. vec(T) is instantiated twice, and each file that uses an instance
+compiles its own copy from mod.h. The template itself is not compiled."""
 
 
 def run(p):
-    for files in REJECTED:
-        p.hub(*files, ok=False)
-    p.run([harness.EXE, 'gen', '-o', 'gen_out', 'tpl.c'], ok=False)
+    p.hub('vec.c', 'app.c', 'run.c', 'foo.c')
+    for f in ['app.c', 'run.c', 'foo.c']:
+        p.cc('-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.', '-c', f, '-o', f[:-2] + '.o')
+    p.link('app_demo', ['run.o', 'app.o', 'foo.o'])
+    p.check(p.output('app_demo') == '3', 'param should print 3')

@@ -1,5 +1,5 @@
-"""example/c99 with --cpp=cc: the system preprocessor does the expansion, not automod's own."""
-PROJECT = 'example/c99'
+"""The c99 example with --cpp=cc: the system preprocessor does the expansion, not automod's own."""
+PROJECT = 'tests/cases/c99'
 FILES = ['vec.c', 'geom_seg.c', 'geom_pt.c', 'math_a.c', 'math_b.c', 'counter.c', 'stats.c',
          'mac.c', 'app.c', 'main.c']
 

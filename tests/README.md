@@ -9,4 +9,4 @@
 
 A test passes when it returns, fails when a check raises `Check` (or anything else), and skips when it raises `Skip`, with the reason. The trait cases skip unless `C_TRAIT_H` names c-trait's `trait.h`.
 
-The examples in `example/` are the README's examples, and they're tested in place by the `cases/example_*` tests.
+The examples are cases too: `quickstart`, `c99`, `c11`, `param`, and `export` are projects that the README links to, and their `test.py` builds and runs them.

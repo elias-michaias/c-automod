@@ -66,7 +66,7 @@ def run(p):
     s.close()
 
     # fileid: a struct defined in one file answers from that file
-    c99 = scratch(harness.REPO / 'example/c99',
+    c99 = scratch(harness.case('c99'),
                   ['vec.c', 'geom_seg.c', 'geom_pt.c', 'math_a.c', 'math_b.c', 'counter.c', 'stats.c', 'mac.c',
                    'app.c', 'main.c'], 'out=mod.h\n')
     s = Server(c99.dir)

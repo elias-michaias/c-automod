@@ -13,8 +13,8 @@ The modules form a chain:
 The project builds and prints `25 1 2 1`:
 
 ```
-cd example/export
-../../automod hub geom.c shapes.c report.c stack.c app.c run.c
+cd tests/cases/export
+../../../automod hub geom.c shapes.c report.c stack.c app.c run.c
 cc -std=c99 -Wpedantic -Wall -Wextra -I. geom.c shapes.c report.c stack.c app.c run.c -o demo
 ./demo
 ```

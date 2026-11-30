@@ -11,6 +11,6 @@ check: automod
 	CC=$(CC) python3 tests/run.py
 
 clean:
-	rm -rf automod example/*/mod.h example/*/mod.h.symbols example/*/.automod example/*/*.o example/*/app example/*/app_demo example/*/demo
+	rm -rf automod tests/cases/*/mod.h tests/cases/*/mod.h.symbols tests/cases/*/.automod
 
 .PHONY: all check clean

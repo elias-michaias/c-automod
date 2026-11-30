@@ -1,6 +1,5 @@
 """The quick start in README.md, built and run as written: one template, two instances, and
 the dispatching vec_push. Only main.c is compiled, since a template's file isn't a program."""
-PROJECT = 'example/quickstart'
 
 
 def run(p):

@@ -1,9 +1,9 @@
-"""`automod lsp` on example/c99: go-to-definition on each kind of name lands on the line that defines
+"""`automod lsp` on the c99 example: go-to-definition on each kind of name lands on the line that defines
 it, and not in mod.h. Then an unsaved edit: a new function in vec.c, used from app.c, with nothing
 saved, reaches the definition and the regenerated header."""
 from client import Server, check_definition, find_line, header_text
 
-PROJECT = 'example/c99'
+PROJECT = 'tests/cases/c99'
 
 
 def run(p):

@@ -114,13 +114,15 @@ For the editor, see [Editor](doc/editor.md): the server rewrites `mod.h` as you 
 
 ## Examples
 
+The examples are projects under `tests/cases`, and the test suite builds and runs each one, so they stay working.
+
 | Folder | Shows |
 |--------|-------|
-| [`example/quickstart`](example/quickstart/) | The quick start above |
-| [`example/c99`](example/c99/) | A plain project in strict C99, with `-Wpedantic` |
-| [`example/c11`](example/c11/) | The same project in `c11` typedef mode |
-| [`example/param`](example/param/) | Templates, with dispatch |
-| [`example/export`](example/export/) | Re-exports and a template used through a re-export, with a README of editor experiments |
+| [`tests/cases/quickstart`](tests/cases/quickstart/) | The quick start above |
+| [`tests/cases/c99`](tests/cases/c99/) | A plain project in strict C99, with `-Wpedantic` |
+| [`tests/cases/c11`](tests/cases/c11/) | The same project in `c11` typedef mode |
+| [`tests/cases/param`](tests/cases/param/) | Templates, with dispatch |
+| [`tests/cases/export`](tests/cases/export/) | Re-exports and a template used through a re-export, with a README of editor experiments |
 
 ## Testing
 
@@ -129,4 +131,4 @@ make check                    # every test
 python3 tests/run.py functor  # one test, or several by name, or a prefix of their names
 ```
 
-Every test is a project: a folder under `tests/cases` with a `test.py` beside its files, or a file `tests/lsp/test_*.py` that drives the editor server. The runner gives each test a scratch copy of its project, so the repo's folders don't change. The examples in `example/` are tested in place, through `tests/cases/example_*`. [`tests/README.md`](tests/README.md) has the details.
+Every test is a project: a folder under `tests/cases` with a `test.py` beside its files, or a file `tests/lsp/test_*.py` that drives the editor server. The runner gives each test a scratch copy of its project, so the repo's folders don't change. [`tests/README.md`](tests/README.md) has the details.

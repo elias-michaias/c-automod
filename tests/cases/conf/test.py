@@ -7,7 +7,7 @@ PROJECT = None
 
 
 def run(p):
-    shutil.copy(harness.REPO / 'example/c11/counter.c', p.path('counter.c'))
+    shutil.copy(harness.case('c11', 'counter.c'), p.path('counter.c'))
     p.write('automod.conf', 'out=gen/mod.h\ntypedefs=forbid\n')
     p.hub('counter.c', ok=False)
     p.hub('--typedefs=c11', 'counter.c')

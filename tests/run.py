@@ -4,7 +4,7 @@ runs the named ones, or those whose name starts with NAME. A name is a case's fo
 (functor), or lsp/ and then the test's name (lsp/features).
 
 Each test gets a scratch copy of its project: a case's own folder, unless its module sets
-PROJECT to another folder under the repo (example/c99), or to None for an empty folder. So
+PROJECT to another folder under the repo (tests/cases/c99), or to None for an empty folder. So
 the repo's folders aren't changed by a run. A test that passes removes its copy; one that
 fails keeps it, and says where it is."""
 import importlib.util

@@ -2,7 +2,6 @@ automod
 automod.exe
 *.o
 __pycache__/
-example/param/vec_*.c
 
 # what the hub writes: the header, in each project's root (or where out= puts it), and everything
 # else in .automod/, including the symbols, the vendored copies, and the build files
