@@ -1,9 +1,10 @@
+/* vec.c */
 #define module vec, (T: type)
 #include "mod.h"
 #include <stdlib.h>
 
 // -- private
-#define T int  /* for editors only: every instance replaces T */
+#define T int   /* for the editor only: every instance replaces T */
 
 struct vec { T *items; int len, cap; };
 

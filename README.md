@@ -25,7 +25,47 @@ automod is a module system for C. Each file says which module it belongs to and 
 
 ## Quick start
 
-Two files and a config. `vec.c` is a template: one definition that becomes a vector of any type. `main.c` uses it for `int` and `double`.
+The example is the project in [`tests/cases/quickstart`](tests/cases/quickstart/). It has three sections, and each one shows what automod does with a few module files. Build it with the `automod` binary that `make` builds:
+
+```sh
+make                                          # builds ./automod
+printf 'out=mod.h\ndispatch=builtin\n' > automod.conf
+./automod hub *.c                             # writes mod.h
+cc -std=c99 -Wpedantic -Wall -Wextra -o app main.c even.c odd.c sets.c intord.c
+./app
+```
+
+```
+1 1
+2 ints, 1 doubles, first 3
+2 distinct
+```
+
+### Dependencies that just work
+
+Modules can depend on each other, even in a cycle. Each file names its module and its imports, and any function can call any function its module can see, in any file and in any order. There are no prototypes to write. Here `even` and `odd` import each other:
+
+```c
+/* even.c */
+#define module even
+#define import (odd)
+#include "mod.h"
+
+int is_even(int n) { return n == 0 ? 1 : is_odd(n - 1); }
+```
+
+```c
+/* odd.c */
+#define module odd
+#define import (even)
+#include "mod.h"
+
+int is_odd(int n) { return n == 0 ? 0 : is_even(n - 1); }
+```
+
+### Generic modules
+
+`vec` is a template: one definition that becomes a vector of any type. `vec(int)` and `vec(double)` are two instances with their own code, and with `dispatch=builtin`, `vec_push` picks the instance from the type of its first argument. The `// -- private` line gives the editor a placeholder type, which every instance replaces.
 
 ```c
 /* vec.c */
@@ -52,10 +92,98 @@ int vec_push(struct vec *v, T x) {
 }
 ```
 
+### Module composition
+
+A functor is a module that takes a module. `Ordered` is a signature: the names a module must define. `ordered.c` declares it, and `intord.c` asserts that `IntOrd` satisfies it, so automod checks that `IntOrd` defines what `Ordered` asks for, and reports the line if it doesn't. `Set` is a functor over any `Ordered` module. `sets.c` applies it to `IntOrd` and names the result `IntSet`, so its functions are `IntSet_insert`, `IntSet_size`, and so on.
+
+```c
+/* ordered.c */
+#define signature Ordered
+typedef struct Ordered_t Ordered_t;
+int Ordered_compare(const Ordered_t *a, const Ordered_t *b);
+```
+
+```c
+/* intord.c */
+#define module IntOrd: Ordered
+typedef int IntOrd_t;
+int IntOrd_compare(const IntOrd_t *x, const IntOrd_t *y) { return *x < *y ? -1 : *x > *y; }
+```
+
+```c
+/* set.c */
+#define module Set, (O: Ordered)
+#include "mod.h"
+#include <stdlib.h>
+
+struct Set_node {
+    struct Set_node *next;
+    O_t key;
+};
+typedef struct Set_node *Set_t;
+typedef O_t Set_elem;
+
+int Set_insert(Set_t *s, Set_elem x) {
+    Set_t *p = s;
+    while (*p && O_compare(&(*p)->key, &x) < 0)
+        p = &(*p)->next;
+    if (*p && O_compare(&(*p)->key, &x) == 0)
+        return 0;
+    {
+        Set_t n = malloc(sizeof *n);
+        if (!n)
+            return 0;
+        n->key = x;
+        n->next = *p;
+        *p = n;
+    }
+    return 1;
+}
+
+int Set_size(const Set_t *s) {
+    int n = 0;
+    Set_t p;
+    for (p = *s; p; p = p->next)
+        n++;
+    return n;
+}
+
+void Set_clear(Set_t *s) {
+    while (*s) {
+        Set_t next = (*s)->next;
+        free(*s);
+        *s = next;
+    }
+}
+```
+
+```c
+/* sets.c */
+#define module sets
+#define import (Set, IntOrd)
+#include "mod.h"
+
+#define IntSet Set(IntOrd)
+
+int count_distinct(void) {
+    IntSet_t s = 0;
+    IntSet_insert(&s, 3);
+    IntSet_insert(&s, 1);
+    IntSet_insert(&s, 3);
+    int n = IntSet_size(&s);
+    IntSet_clear(&s);
+    return n;
+}
+```
+
+### The program
+
+`main.c` uses all three sections. Only the files with code are compiled: `main.c`, `even.c`, `odd.c`, `sets.c`, and `intord.c`. `vec.c` and `set.c` are templates, so their code is generated into `mod.h`, and `ordered.c` is a signature, which isn't a program.
+
 ```c
 /* main.c */
 #define module app
-#define import (vec)
+#define import (even, odd, vec, sets)
 #include "mod.h"
 #include <stdio.h>
 
@@ -63,23 +191,16 @@ int main(void) {
     vec(int) nums = {0};
     vec(double) reals = {0};
     vec_push(&nums, 3);       /* picks vec_int_push */
+    vec_push(&nums, 4);
     vec_push(&reals, 2.5);    /* picks vec_double_push */
+
+    printf("%d %d\n", is_even(10), is_odd(7));
     printf("%d ints, %d doubles, first %d\n", nums.len, reals.len, nums.items[0]);
+    printf("%d distinct\n", count_distinct());
     return 0;
 }
 ```
 
-```sh
-make                              # builds ./automod
-printf 'out=mod.h\ndispatch=builtin\n' > automod.conf
-./automod hub vec.c main.c        # writes mod.h
-cc -std=c99 -Wpedantic -Wall -Wextra -o app main.c
-./app                             # 2 ints, 1 doubles, first 3
-```
-
-Only `main.c` is compiled. `vec.c` has no `main`, and the two instances, `vec_int` and `vec_double`, are generated into `mod.h`. `vec_push` picks the right one from the type of its first argument.
-
-For the editor, see [Editor](doc/editor.md): the server rewrites `mod.h` as you type.
 
 ## Features
 
@@ -123,6 +244,8 @@ The examples are projects under `tests/cases`, and the test suite builds and run
 | [`tests/cases/c11`](tests/cases/c11/) | The same project in `c11` typedef mode |
 | [`tests/cases/param`](tests/cases/param/) | Templates, with dispatch |
 | [`tests/cases/export`](tests/cases/export/) | Re-exports and a template used through a re-export, with a README of editor experiments |
+| [`tests/cases/functor`](tests/cases/functor/) | A functor, `Set`, over the `Ordered` signature, applied to `IntOrd` and named `IntSet` |
+| [`tests/cases/vendor/project`](tests/cases/vendor/project/) | A vendored package, `pkg`, used through its prefix `lib` |
 
 ## Testing
 
