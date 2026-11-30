@@ -25,10 +25,24 @@ jobs:
         with:
           msystem: UCRT64
           update: false
-          install: make mingw-w64-ucrt-x86_64-gcc
+          install: >-
+            make
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-clang
+
+      - name: Name the tools the tests call (Windows)
+        if: matrix.os == 'windows-latest'
+        run: |
+          # the tests call cc and python3; MSYS2 installs them as gcc and python
+          cp "$(which gcc)" "$(dirname "$(which gcc)")/cc.exe"
+          cp "$(which python)" "$(dirname "$(which python)")/python3.exe"
 
       - name: Build
         run: make CC=gcc
 
       - name: Smoke test
         run: ./automod help
+
+      - name: Test
+        run: make check CC=gcc

@@ -22,7 +22,7 @@ Every scenario takes a size N, the main count, and writes a project into a tempo
 | scenario | what it builds | N is |
 |---|---|---|
 | `plain` | modules that each import the one before, as `synth.py` writes them | modules |
-| `templates` | one template `tpl(t: type)`, with N instances used from about N/10 files | instances |
+| `templates` | one template `tpl, (t: type)`, with N instances used from about N/10 files | instances |
 | `functors` | one functor `Set(O: Ordered): SetS`, applied N times, each argument a module with `Ordered` | applications |
 | `signatures` | N modules that each assert one signature with 5 functions | modules |
 | `dispatch` | one template with 5 operations and N instances, `dispatch=builtin` | instances |
@@ -63,29 +63,13 @@ Both accept `--sizes`, `--decls` (functions per module), `--exe`, and `--json`.
 
 Scenarios with instances run in both template modes: `templates=inline` (instance code in `mod.h`, each file that sees an instance compiles its copy) and `templates=source` (each instance is `gen/<name>.c`, compiled once). Use `--templates inline|source` to run one. The report's last section per scenario gives source divided by inline, so 1.00 is no difference.
 
-## Current performance
+## Results
 
-`bench/REPORT.md` has the full tables for the current build. At 200:
-
-| scenario | inline: hub / compile | source: hub / compile | notes |
-|---|---|---|---|
-| plain | 51 ms / 6.9 s | | about linear in modules |
-| templates, 200 instances | 18 ms / 0.6 s | 20 ms / 3.9 s | template edit in the language server: 17 ms inline, 21 ms source |
-| functors, 200 applications | 57 ms / 11.4 s | 61 ms / 15.5 s | two files per application |
-| dispatch, 200 instances | 25 ms / 1.6 s | 28 ms / 5.4 s | |
-| signatures, 200 modules | 10 ms / 2.7 s | | about linear |
-
-Compile time per instance: about 3 ms inline for templates, and about 20 ms in source mode. Source mode compiles each instance in its own compiler process, so its total compile time is mostly process startup. The headers are 5 to 10% larger in source mode, since they carry the prototypes and the struct bodies.
-
-Functor applications grow faster than linearly in the hub: about 57 ms at 200 applications, 180 ms at 400, and 650 ms at 800. The cause is in the design. A file that imports a template imports every instance of it, so the import count is files times instances: the 800 use files of the 800-application project each import all 800 instances, which is 641,600 imports. Those imports set the size of `deps.mk` (3.2 MB at 400 applications, 12.8 MB at 800) and most of the hub's remaining work on functors.
-
-Changing that is a design decision rather than a speedup. A dependency per template instead of per instance would shrink `deps.mk`, but it changes what make rebuilds, and the imports are part of the language's visibility rules.
+The numbers and what they mean are in [doc/performance.md](../doc/performance.md). `REPORT.md` is the full report for the current build, generated from `results/current.json`.
 
 ## Unity builds
 
-`unity=on` in `automod.conf` compiles the module files as `unity/group<k>.c`, `unity_group` modules to a unit (16 by default). It's opt-in; the default is `off`.
-
-The full sweep, unit sizes 1 to all-in-one at `-O0` and `-O2`, is in `bench/results/unity-sweep.json` (medians of three runs). The tables and the guidance for choosing a size are in [doc/build.md](../doc/build.md#parallel-builds). `--unity on --unity-group N --opt=-O2 --jobs 6` runs one configuration. Hub time doesn't change with unity (within about 7%).
+`--unity on --unity-group N --opt=-O2 --jobs 6` runs one unity configuration. The sweep over unit sizes is in `results/unity-sweep.json`, and [doc/performance.md](../doc/performance.md#unity-builds) has the tables. Hub time doesn't change with unity (within about 7%).
 
 ## Method notes
 

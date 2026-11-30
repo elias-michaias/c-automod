@@ -10,93 +10,114 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick Start</a> &bull;
+  <a href="#quick-start">Quick start</a> &bull;
   <a href="#features">Features</a> &bull;
-  <a href="doc/README.md">Language Reference</a> &bull;
-  <a href="doc/lsp.md">Editor Setup</a> &bull;
-  <a href="#examples">Examples</a>
+  <a href="doc/language.md">Language guide</a> &bull;
+  <a href="doc/build.md">Building</a> &bull;
+  <a href="doc/editor.md">Editor</a>
 </p>
 
 ---
 
-Stop writing headers. `automod` reads your C sources and writes one `mod.h` that declares everything your project exports. Each file says which module it belongs to and what it imports:
-
-```c
-#define module math
-#define import (vec)
-#include "mod.h"
-
-int math_f(void) {
-    return math_g() + 1;  /* math_g lives in math_b.c, same module, no import */
-}
-```
-
-No prototypes, no per-module headers, and no `vec.h` to keep in sync with `vec.c`.
+automod is a module system for C. Each file says which module it belongs to and what it imports, and automod writes one `mod.h` that declares everything the project exports. There are no prototypes to keep in sync and no per-module headers. On top of that, it adds generics, interfaces, and functors, the parts C never had.
 
 ## Quick start
 
+Two files and a config. `vec.c` is a template: one definition that becomes a vector of any type. `main.c` uses it for `int` and `double`.
+
 ```c
 /* vec.c */
-#define module vec
+#define module vec, (T: type)
 #include "mod.h"
+#include <stdlib.h>
 
-struct Vec2 { int x, y; };
-int vec2_dot(Vec2 a, Vec2 b) { return a.x * b.x + a.y * b.y; }
+// -- private
+#define T int   /* for the editor only: every instance replaces T */
+
+struct vec { T *items; int len, cap; };
+
+int vec_push(struct vec *v, T x) {
+    if (v->len == v->cap) {
+        int cap = v->cap ? 2 * v->cap : 4;
+        T *items = realloc(v->items, cap * sizeof *items);
+        if (!items)
+            return 0;
+        v->items = items;
+        v->cap = cap;
+    }
+    v->items[v->len++] = x;
+    return 1;
+}
 ```
 
 ```c
-/* app.c */
+/* main.c */
 #define module app
 #define import (vec)
 #include "mod.h"
+#include <stdio.h>
 
-int dot_self(Vec2 v) { return vec2_dot(v, v); }
+int main(void) {
+    vec(int) nums = {0};
+    vec(double) reals = {0};
+    vec_push(&nums, 3);       /* picks vec_int_push */
+    vec_push(&reals, 2.5);    /* picks vec_double_push */
+    printf("%d ints, %d doubles, first %d\n", nums.len, reals.len, nums.items[0]);
+    return 0;
+}
 ```
 
 ```sh
-make                          # builds ./automod
-./automod hub -o mod.h vec.c app.c
-cc -std=c99 -Wpedantic -c vec.c app.c
+make                              # builds ./automod
+printf 'out=mod.h\ndispatch=builtin\n' > automod.conf
+./automod hub vec.c main.c        # writes mod.h
+cc -std=c99 -Wpedantic -Wall -Wextra -o app main.c
+./app                             # 2 ints, 1 doubles, first 3
 ```
 
-Use the editor integration described in [doc/lsp.md](doc/lsp.md) to regenerate `mod.h` as you type.
+Only `main.c` is compiled. `vec.c` has no `main`, and the two instances, `vec_int` and `vec_double`, are generated into `mod.h`. `vec_push` picks the right one from the type of its first argument.
+
+For the editor, see [Editor](doc/editor.md): the server rewrites `mod.h` as you type.
 
 ## Features
 
-| Feature | Description |
-|---------|-------------|
-| **Modules without ceremony** | Files in a module share functions and macros with no declarations. An `import` line brings in a module's types, functions, and macros. |
-| **Make anything private** | `// -- private` above a declaration keeps it out of the header. |
-| **No ordering headaches** | Call a function before it's defined, in the same file or another file of the module. automod declares it for you. |
-| **Live headers** | `automod lsp` regenerates `mod.h` from unsaved buffers on every change, so the header is current before you save. |
-| **Tiny, fast server** | `automod lsp` is the generator's own ~97 KB binary, linked only against libc. A 50-module project regenerates in about 15 ms per edit. See [`bench/`](bench/README.md). |
-| **Go-to-definition that skips headers** | Jump-to-definition goes to the `.c` file, never into the generated header. clangd still handles everything else. |
-| **Macros and doc comments travel** | `#define`s and doc comments reach the files that import them, and compiler errors point at your source. |
-| **Typedef modes** | Strict C99 by default. A C11 mode keeps typedef names in the header. See [typedefs](doc/README.md#typedefs). |
-| **Template modules** | One module, many types. `#define module vec, (t: type)` generates `vec_int`, `vec_cstr`, and so on, each with its own functions in `mod.h`. See [parametric modules](doc/README.md#parametric-modules). |
-| **Signatures** | `#define signature Ordered` declares what a module must define. `#define module IntOrd: Ordered` checks that `IntOrd_t` and `IntOrd_compare` exist with matching types, and reports what's missing. See [signatures](doc/README.md#signatures). |
-| **Functors** | Modules that take modules. `#define module Set, (O: Ordered): SetS` builds a set for any `O` that satisfies `Ordered`. `#define IntSet Set(IntOrd)` names the instance, so you call `IntSet_insert`. See [parametric modules](doc/README.md#parametric-modules). |
+**Headers that write themselves.** A file names its module and its imports, then includes `mod.h`. Functions can call each other across the files of a module in any order, with no declarations. Importers get what the module exports, and nothing else. [Modules](doc/language.md#modules)
 
-## Editor integration
+**Generics for C.** Define a template once, and call it for any type: `vec(int)`, `vec(cstr)`, and `box(int, float)` each become their own typed instance. With dispatch on, `vec_push(&v, x)` picks the instance from the type of `v`. [Templates](doc/language.md#templates)
 
-Enable clangd and `automod lsp` for C. Automod starts only in directories that contain an `automod.conf`:
+**Interfaces you can check.** A signature says what a module must define. The module asserts it on its own line, `#define module IntOrd: Ordered`, and automod reports a missing or mismatched function on that line. [Signatures](doc/language.md#signatures-and-functors)
 
-```
-out=mod.h
-```
+**Functors.** Modules that take modules. `#define module Set, (O: Ordered): SetS` builds a set for any type that satisfies `Ordered`, and `#define IntSet Set(IntOrd)` gives the instance a name you can use: `IntSet_insert`, `IntSet_size`. [Functors](doc/language.md#functors)
 
-Full setup, the go-to-definition behavior, and troubleshooting are in [doc/lsp.md](doc/lsp.md).
+**A live header in your editor.** `automod lsp` regenerates `mod.h` from unsaved buffers on every change, so importers see new code before you save. Go-to-definition goes to your `.c` files, and module errors show as diagnostics on their lines. [Editor](doc/editor.md)
+
+**Visibility you control.** `// -- private` keeps a declaration out of the header. `#define export (geom)` lets a module's importers see one of its own imports, so a dependency reaches only the code that needs it. [Re-exporting](doc/language.md#re-exporting)
+
+**Any build system.** The hub writes build files for make, ninja, CMake, Meson, just, Bazel, and JSON for your own tool. make, ninja, and just recompile only the files a change touches. [Building](doc/build.md)
+
+**Small and fast.** automod is one C file, a 179 KiB binary linked only against the C library. A 50-module project regenerates its header in about 13 ms. [Performance](doc/performance.md)
+
+**Standard C.** Strict C99 by default, so `-std=c99 -Wpedantic -Werror` builds work. When a public declaration needs a function-pointer typedef name, the `c11` typedef mode keeps it. [Typedef modes](doc/language.md#typedef-modes)
 
 ## Documentation
 
-| Document | Description |
-|----------|-------------|
-| [**Language Reference**](doc/README.md) | Typedef modes, cross-file ownership with `fileid`, preprocessing, and the rules |
-| [**Editor Setup**](doc/lsp.md) | The language server, `automod.conf`, go-to-definition with clangd, troubleshooting |
+| Document | Covers |
+|----------|--------|
+| [**Language guide**](doc/language.md) | Modules, types, templates, signatures, functors, and the naming rules |
+| [**Building**](doc/build.md) | The build tools, rebuilds, and unity builds |
+| [**Editor**](doc/editor.md) | Setup, live headers, go-to-definition, diagnostics, troubleshooting |
+| [**Configuration**](doc/config.md) | Every `automod.conf` key, the commands, and the flags |
+| [**Performance**](doc/performance.md) | Hub, editor, memory, and unity measurements |
 
 ## Examples
 
-[`example/`](example/) is a small project with eight modules. Open [`example/c99`](example/c99/) in an editor with clangd and automod enabled to see it in action. [`example/c11`](example/c11/) is the same code in C11 typedef mode.
+| Folder | Shows |
+|--------|-------|
+| [`example/quickstart`](example/quickstart/) | The quick start above |
+| [`example/c99`](example/c99/) | A plain project in strict C99, with `-Wpedantic` |
+| [`example/c11`](example/c11/) | The same project in `c11` typedef mode |
+| [`example/param`](example/param/) | Templates, with dispatch |
+| [`example/export`](example/export/) | Re-exports and a template used through a re-export, with a README of editor experiments |
 
 ## Testing
 
@@ -104,4 +125,4 @@ Full setup, the go-to-definition behavior, and troubleshooting are in [doc/lsp.m
 make check
 ```
 
-Builds and runs the example in every mode, runs the language server against a scripted client, and checks that known-bad inputs are rejected.
+Builds and runs the examples, runs the editor server against scripted clients, checks each build tool that's installed, and checks that known-bad inputs are rejected.

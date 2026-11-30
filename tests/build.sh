@@ -118,7 +118,7 @@ test -f automod.json
 test "$(cat deps.mk)" = '# my own deps file'
 echo "build: a format that's dropped is removed, a user file stays"
 
-for bad in 'build=make,autotools' 'build=' 'build=make,,json'; do
+for bad in 'build=make,autotools' 'build=' 'dispatch=maybe' 'typedefs=nope' 'build=make,,json'; do
   printf "out=mod.h\n$bad\n" > automod.conf
   if [ "$bad" = 'build=make,,json' ]; then
     "$exe" hub vec.c app.c main.c 2>/dev/null

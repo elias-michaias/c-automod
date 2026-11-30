@@ -1,50 +1,83 @@
 /*
- * automod.c - non-invasive module tooling for C.
+ * automod.c - a module system for C, in one file.
  *
- * Build:  cc -std=c99 -O2 -o automod automod.c
+ * Project:  https://github.com/elias-michaias/c-automod
+ * Build:    cc -std=c99 -O2 -o automod automod.c
  *
  * What it does
- *   Reads plain, unmodified .c files with a fast lexer plus a tiny top-level
- *   parser and derives a module interface from them:
- *     - every non-static function DEFINED in foo.c   -> prototype
- *     - every non-static global variable in foo.c    -> extern declaration
- *     - the .c file's #include lines                 -> copied, so types
- * resolve
- *     - #if/#ifdef context around each symbol        -> preserved
- *   and writes that to <outdir>/<module>.h. Your sources are never touched.
+ *   Each .c file is a module. It names its module and the modules it imports, then
+ *   includes "mod.h":
  *
- * Commands
- *   automod hub   [-o .cmod/mod.h] files...     ONE mod.h, see "Hub mode"
- *   automod gen   [-r root] [-o outdir] files...   headers + outdir/deps.mk
- *   automod print file.c                           show the header on stdout
- *   automod link  [-r root] [-e ext] entry.c files...
- *                                               modules reachable from entry
- *
- * Hub mode
- *   Each file says what it is, then includes the generated hub:
  *       #define module net
  *       #define import (core, log)
  *       #include "mod.h"
- *   mod.h picks, via #if on token-pasted macros, the declarations of the
- *   file's own module (public + cmod:private) and of each imported module
- *   (public only), then #undefs module/import. -m/-i rename those macros.
  *
- * Optional hints (plain comments, first thing on their line; ignored by
- * every compiler):
- *   // cmod:private     module-internal: hidden from importers / classic
- * headers
- *   // cmod:pub         copy the next typedef / struct / enum / #define
- *                       verbatim into the header
+ *   `automod hub` reads the module files and writes one mod.h that declares what they
+ *   export. A file sees its own module and the modules it imports, and nothing else.
+ *   There are no prototypes and no per-module headers to keep in sync. Your sources are
+ *   not changed.
  *
- * Gradual adoption: a module whose .c includes its own hand-written header
- * ("foo.c" includes "foo.h"), or that exports nothing (main.c), gets no
- * generated header, but still takes part in dependency/link analysis.
+ * The module language
+ *   #define module NAME             this file's module
+ *   #define import (A, B)          modules this file uses
+ *   #define export (A)             imports this module passes on to its importers
+ *   #define fileid ID              lets files of one module use each other's types by value
+ *   // -- private                 keeps the next declaration out of mod.h
+ *   // -- private begin / end     the same, for a region
+ *   #define module vec, (T: type)                template; vec(int) is vec_int
+ *   #define signature Ordered                    a file declaring what modules must define
+ *   #define module IntOrd: Ordered               a module asserting a signature
+ *   #define module Set, (O: Ordered): SetS      functor: takes a module that is Ordered
+ *   #define IntSet Set(IntOrd)                   names an instance: IntSet_insert, ...
  *
- * Known limits (by design, it is a lexer, not a compiler): K&R definitions,
- * declarations produced by macros without a trailing ';', and macros or types
- * defined in the .c that appear in public signatures (use cmod:pub).
+ *   Parameters follow a comma: `vec, (T: type)`. That's the form an editor's preprocessor
+ *   reads inside the header's gates.
  *
- * Only ISO C99 except one mkdir() shim in MKDIR below.
+ * Commands
+ *   automod hub  [-o out] [-m mod] [-i import] [--typedefs=expand|c11|forbid]
+ *                [--cpp=local|cc] [--cpp-flags=STRING] files...
+ *       Writes the header (out, default .cmod/mod.h) and the build files named by build=.
+ *       A file that defines no module is skipped with a warning.
+ *   automod lsp  [-o out] [files...]
+ *       The language server an editor runs. It regenerates the header on every edit.
+ *   automod gen  [-r root] [-o outdir] files...
+ *       The older layout: one header per module, outdir/<module>.h, and outdir/deps.mk.
+ *       Templates aren't supported here.
+ *   automod link [-r root] [-e ext] entry.c files...
+ *       Prints the object files one entry point needs: its module, and the modules it
+ *       imports, transitively. -e sets the extension of the names.
+ *   automod print file.c
+ *       Prints the header for one file, on stdout.
+ *
+ *   -r root   the project root. Module names and include paths are relative to it.
+ *   -m, -i    rename the keywords `module` and `import`.
+ *   -o out    where the header goes. Overrides out= in automod.conf.
+ *
+ * Settings
+ *   automod.conf in the project folder: key=value per line, # for comments. Keys: out,
+ *   typedefs, dispatch, templates, gen, fragments, unity, unity_group, unity_exclude,
+ *   build, cc, cflags. A bad value stops the run. An unknown key is reported and ignored.
+ *   doc/config.md has each key's values and default.
+ *
+ * Reading this file. Search for the banner, "---------- name ----------":
+ *   small utilities      paths                 lexer
+ *   module model         parser helpers        preprocessing
+ *   loading, resolution  parametric modules    output
+ *   hub mode             build files          language server
+ *   The parametric section holds templates, signatures, and functors.
+ *
+ * Limits
+ *   This is a lexer with a small parser, not a C compiler. It doesn't handle K&R function
+ *   definitions. A module that asserts a signature can't include mod.h: the assertion
+ *   reads as a C macro call in a compiled file, and the header's gates then fail. See
+ *   doc/language.md for the rest.
+ *
+ * Build and portability
+ *   One compiler command, no dependencies beyond the C library, and no generated code.
+ *   The core is C99: the lexer, the hub, the templates, and the build-file writers. Four
+ *   parts use POSIX calls on Unix: the directory scan (opendir), --cpp=cc (popen), and the
+ *   language server's regeneration child (fork, pipe, waitpid). Each has a Windows branch.
+ *   On Windows the server regenerates in its own process.
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200112L
@@ -279,7 +312,7 @@ static int stem_eq(const char *a, const char *b) {
 /* ---------- lexer ---------- */
 
 enum { T_ID = 1, T_NUM, T_STR, T_P, T_PP };
-enum { F_NONE = 0, F_PUB, F_PRIV };
+enum { F_NONE = 0, F_PRIV };
 typedef struct {
   int kind, flag, ws;
   const char *s;
@@ -379,10 +412,8 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
           region = F_PRIV;
         else if (has(s + i, j - i, "-- private end"))
           region = F_NONE;
-        else if (has(s + i, j - i, "-- private") || has(s + i, j - i, "cmod:private"))
+        else if (has(s + i, j - i, "-- private"))
           flag = F_PRIV;
-        else if (has(s + i, j - i, "cmod:pub"))
-          flag = F_PUB;
       }
       i = j;
       ws = 1;
@@ -1007,14 +1038,15 @@ static const char *dir_skip(const char *r, const char *e, int comma) {
 static void module_head(Mod *m, const Tok *k, const char *r, const char *e) {
   const char *bad = "a parameter is a name and a kind: vec, (t: type) or Set, (O: Ordered)";
   r = dir_skip(r, e, 0);
-  /* the comma form, #define module vec, (T: type), is what an editor's preprocessor reads
-   * (see CMOD_THIS in the header); the call form, vec(T: type), is the same */
+  /* The parameters follow a comma, #define module vec, (T: type). That's the form an
+   * editor's preprocessor reads inside the header's gates (see CMOD_THIS in the header). */
   if (r < e && *r == ',') {
     r++;
     r = dir_skip(r, e, 0);
     if (r >= e || *r != '(')
       fail_at(m, k->line, bad);
-  }
+  } else if (r < e && *r == '(')
+    fail_at(m, k->line, "the parameters go after a comma: #define module vec, (T: type)");
   if (r < e && *r == '(') {
     r++;
     m->aline = k->line;
@@ -1195,9 +1227,6 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
           fail_at(m, k->line, "export takes module names: #define export (a, b)");
         }
       }
-    } else if (nl == 8 && !memcmp(q, "instance", 8)) {
-      fail_at(m, k->line, "instances aren't declared: write vec(int) where you use it, "
-                          "and #define vec(T) to name it");
     } else if (nl == 6 && !memcmp(q, "fileid", 6)) {
       const char *s2;
       r = ne;
@@ -2140,38 +2169,8 @@ static Mod load_text_off(const char *file, char *src, size_t n, const char *root
   return m;
 }
 
-/* Templates are declared on the module line, #define module vec, (t: type), so the old
- * "// -- template" annotation, from before templates were declared on the module line, is
- * an error: the message says where the parameters go now. */
-static void reject_template_annotation(const Mod *m) {
-  const char *pat = "-- template";
-  size_t i = 0, line = 1;
-  /* the annotation is a line comment: "//" then the marker, first on its line. Text that
-   * only mentions it (in a string or a comment's prose) is not one. */
-  while (i < m->srclen) {
-    size_t b = i, e;
-    while (b < m->srclen && (m->src[b] == ' ' || m->src[b] == '\t'))
-      b++;
-    e = b;
-    while (e < m->srclen && m->src[e] != '\n')
-      e++;
-    if (e - b >= 2 && m->src[b] == '/' && m->src[b + 1] == '/') {
-      size_t c = b + 2;
-      while (c < e && m->src[c] == ' ')
-        c++;
-      if (e - c >= strlen(pat) && !memcmp(m->src + c, pat, strlen(pat)))
-        fail_at(m, (int)line,
-                "templates are declared on the module line: #define module vec, (t: type)");
-    }
-    i = e + 1;
-    line++;
-  }
-}
-
 static Mod load_text(const char *file, char *src, size_t n, const char *root) {
-  Mod m = load_text_off(file, src, n, root, 0);
-  reject_template_annotation(&m);
-  return m;
+  return load_text_off(file, src, n, root, 0);
 }
 
 static Mod load(const char *file, const char *root) {
@@ -2217,11 +2216,16 @@ static int find_mod(const Mod *ms, size_t n, const Mod *from, const char *inc) {
 }
 
 /* ---------- parametric modules ----------
- * "#define module vec(T)" makes a template. "#define instance vec(int)" asks for
- * an instance: the template's text with each parameter replaced by its argument,
- * and each name the template declares renamed (vec -> vec_int, vec_push ->
- * vec_int_push). The instance's text is written next to the header, so the build
- * compiles it like any other module. */
+ * Templates, signatures, and functors.
+ *   A template is a module with parameters on its module line: #define module
+ *   vec, (T: type). A call in code or in a #define, vec(int), makes an instance: the
+ *   template's text with each parameter replaced by its argument, and each name the
+ *   template declares renamed (vec -> vec_int, vec_push -> vec_int_push). Instances go
+ *   into the header, or into gen/ files with templates=source.
+ *   A signature file, #define signature Ordered, lists what a module must define. A
+ *   module asserts one with a colon, #define module IntOrd: Ordered, and the hub checks
+ *   the names and types. A functor takes modules that satisfy a signature, #define module
+ *   Set, (O: Ordered): SetS. Instances are named by a #define: #define IntSet Set(IntOrd). */
 
 typedef struct {
   const Mod *tmpl;
@@ -5424,7 +5428,7 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
     emit_param_names(&h, g_fshadow[k], ms, n);
   emit_dispatch(&h, ms, n, first);
   bfmt(&h,
-       "#undef %s\n#undef %s\n#undef export\n#undef instance\n#ifdef CMOD_AUTO_IMPORT\n#undef "
+       "#undef %s\n#undef %s\n#undef export\n#ifdef CMOD_AUTO_IMPORT\n#undef "
        "CMOD_AUTO_IMPORT\n#endif\n"
        "#define CMOD_HUB_SEEN\n#elif !defined(CMOD_HUB_SEEN)\n"
        "#error \"automod: #define %s <name> before including %s\"\n#endif\n"
@@ -5501,9 +5505,10 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
 }
 
 /* ---------- language server (automod lsp) ----------
- * Speaks LSP over stdio. It keeps unsaved buffers, regenerates the header from
- * them, and answers textDocument/definition with source locations instead of
- * mod.h. Regeneration runs in a forked child, so its memory goes away with it. */
+ * Speaks LSP over stdio. It keeps unsaved buffers, regenerates the header from them, and
+ * answers textDocument/definition with source locations instead of mod.h. Regeneration
+ * runs in a forked child on POSIX, so its memory goes away with it. Windows has no fork,
+ * so there it runs in the server's own process, and a failure jumps back with longjmp. */
 
 static void usage(void);
 
@@ -6673,16 +6678,20 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
           val = NULL;
         }
       } else if (!strcmp(key, "typedefs")) {
-        if (!td_given) {
-          if (!strcmp(val, "expand"))
-            g_typedefs = TD_EXPAND;
-          else if (!strcmp(val, "c11"))
-            g_typedefs = TD_C11;
-          else if (!strcmp(val, "forbid"))
-            g_typedefs = TD_FORBID;
-          else
-            fprintf(stderr, "automod: automod.conf: bad typedefs value: %s\n", val);
+        int td = -1;
+        if (!strcmp(val, "expand"))
+          td = TD_EXPAND;
+        else if (!strcmp(val, "c11"))
+          td = TD_C11;
+        else if (!strcmp(val, "forbid"))
+          td = TD_FORBID;
+        if (td < 0) {
+          fprintf(stderr, "automod: automod.conf: bad typedefs value: %s (expand, c11, or forbid)\n",
+                  val);
+          exit(1);
         }
+        if (!td_given)
+          g_typedefs = td;
       } else if (!strcmp(key, "gen")) {
         free(g_gen);
         g_gen = val;
@@ -6743,8 +6752,11 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
           g_dispatch = DISP_C11;
         else if (!strcmp(val, "builtin"))
           g_dispatch = DISP_BUILTIN;
-        else
-          fprintf(stderr, "automod: automod.conf: bad dispatch value: %s\n", val);
+        else {
+          fprintf(stderr, "automod: automod.conf: bad dispatch value: %s (off, c11, or builtin)\n",
+                  val);
+          exit(1);
+        }
       } else {
         fprintf(stderr, "automod: automod.conf: unknown key: %s\n", key);
       }

@@ -1,0 +1,301 @@
+# Language guide
+
+This covers what goes in a module's files: what other files see, and how types, templates, signatures, and functors work. Building is in [build.md](build.md), settings and commands are in [config.md](config.md), and the editor is in [editor.md](editor.md).
+
+## Modules
+
+A module is a set of files that share a name. Each file says which module it belongs to, which modules it uses, and includes the generated header:
+
+```c
+#define module math
+#define import (vec)
+#include "mod.h"
+
+int math_f(void) { return math_g() + 1; }  /* math_g is in math_b.c: same module, no import */
+```
+
+There are no prototypes to write. `mod.h` is generated from all of a module's files, so any file of the module can call a function defined in another file, in either order.
+
+### What importers see
+
+An import brings in the declarations of the imported module: its functions, types, and macros. Only the modules a file imports are visible to it. If `app` imports `vec`, `app` sees `vec`'s declarations, and nothing that `vec` imports.
+
+Put `// -- private` above a declaration to keep it to its own module:
+
+```c
+// -- private
+int cache_slot(int key) { return key & 15; }
+```
+
+`// -- private begin` and `// -- private end` mark a region. Helpers that importers shouldn't call go there.
+
+### Re-exporting
+
+`#define export (geom)` passes imports on. A file that imports the module also sees the modules it exports, as though it had imported them:
+
+```c
+#define module shapes
+#define import (geom, stats)
+#define export (geom)
+#include "mod.h"
+```
+
+A file that imports `shapes` sees `geom`, but not `stats`. Each exported name must be one of the module's own imports. Exports pass on transitively: if `top` imports `shapes`, and `shapes` exports `geom`, `top` sees `geom` too.
+
+## Types
+
+### Structs, unions, and enums
+
+By default, each `struct`, `union`, and `enum` gets a typedef in `mod.h`. After `struct Vec2 { int x, y; };`, the name `Vec2` works in every file that includes the header. Don't write those typedefs yourself: `typedef struct X { ... } X;` and `typedef struct X X;` are errors in the default mode. Other typedefs, such as scalar, function-pointer, and array typedefs, are yours to write.
+
+Importers get the full definitions of an imported module's types, so they can use them by value.
+
+### Using types across files of one module
+
+Files of the same module can use each other's types through pointers (`struct Pt *`). To use a type by value across files of one module, the defining file gives itself a unique id before the include:
+
+```c
+#define fileid geom_pt_c
+#include "mod.h"
+```
+
+A file can't use a type by value when that type contains, by value, a type the file itself defines, because the header is included before the file's own types exist.
+
+### Typedef modes
+
+`typedefs=` in `automod.conf` (or `--typedefs=`) picks how typedefs of other kinds reach the header. The default is `expand`, which is strict C99.
+
+- **`expand`** (default). A scalar typedef is replaced by its underlying type in public declarations. `u32 get(void)` becomes `unsigned int get(void);` in the header, and importers also get `typedef unsigned int u32;`. A function-pointer or array typedef can't be expanded, and the hub stops with `public signature uses a function-pointer or array typedef`. Use one of three fixes: `c11` mode, a `// -- private` declaration, or a struct around the type.
+- **`c11`**. Public declarations keep typedef names, so `void reg(cb f);` stays as written, where `cb` is a function-pointer typedef. The defining file declares the typedef twice, once from the header and once from its own source, which C11 allows and strict C99 doesn't. For strict C99 builds, put a pragma in each defining file before the include:
+
+  ```c
+  #define module geom
+  #if defined(__clang__)
+  #pragma clang diagnostic ignored "-Wtypedef-redefinition"
+  #elif defined(__GNUC__)
+  #pragma GCC diagnostic ignored "-Wpedantic"
+  #endif
+  #include "mod.h"
+  ```
+
+  [Compilers and flags](#appendix-c11-and-strict-c99) lists which combinations build.
+- **`forbid`**. A typedef in a module's source is an error. Structs, unions, and enums still get their typedefs. Use this when a project should have no typedefs of its own.
+
+Redefining a typedef with a different type is an error in every mode, reported by the compiler in the defining file.
+
+## Templates
+
+A template is a module with a type parameter. One definition gives you a family of fully typed instances: `vec(int)` and `vec(cstr)` are separate types with their own functions, all generated into `mod.h`.
+
+### Defining one
+
+```c
+/* vec.c */
+#define module vec, (T: type)
+#include "mod.h"
+#include <stdlib.h>
+
+// -- private
+#define T int   /* for the editor only: every instance replaces T */
+
+struct vec { T *items; int len, cap; };
+
+int vec_push(struct vec *v, T x) {
+    if (v->len == v->cap) {
+        int cap = v->cap ? 2 * v->cap : 4;
+        T *items = realloc(v->items, cap * sizeof *items);
+        if (!items)
+            return 0;
+        v->items = items;
+        v->cap = cap;
+    }
+    v->items[v->len++] = x;
+    return 1;
+}
+```
+
+The parameters follow a comma, `vec, (T: type)`, which is the form an editor's preprocessor reads without errors. The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
+
+### Using one
+
+A file uses a template by calling it, and imports the template to see its instances:
+
+```c
+#define module app
+#define import (vec)
+#include "mod.h"
+
+int app_run(void) {
+    vec(int) nums = {0};        /* vec(int) is vec_int */
+    vec_int_push(&nums, 3);
+    return nums.len;
+}
+```
+
+Each argument must be one identifier, so give a compound type a name first. The name has to be visible where the template is defined, because instances are written into `mod.h` ahead of the calling file. Put the typedef in a header the template includes, as `example/param` does with `types.h`: `typedef const char *cstr;`, then `vec(cstr)`. A call's name is the template's name with the arguments joined by `_`, so `vec(int)` is `vec_int`, and `vec(cstr)` is `vec_cstr`.
+
+A call without an import is an error, so the import line lists what the file depends on. Importing a template gives you all its instances, and importing one instance by name gives you just that one.
+
+### One name for every instance
+
+With `dispatch=builtin` or `dispatch=c11` in `automod.conf`, the template's operations are also available under their plain names, and each call goes to the instance the argument's type selects:
+
+```c
+vec(int) nums = {0};
+vec(double) reals = {0};
+vec_push(&nums, 3);       /* vec_int_push */
+vec_push(&reals, 2.5);    /* vec_double_push */
+```
+
+The instance is selected by the first argument whose type is the template's, in any position, as a pointer or by value. A type with no instance is a compile error. `c11` selects with `_Generic`, which needs C11. `builtin` uses GCC and Clang's `__builtin_choose_expr`, and works in C99. An operation with no argument of the template's type gets no plain name, since nothing selects its instance. The plain names are global, so one can hide an unrelated function with the same name.
+
+### Several parameters
+
+`#define module box, (T: type, U: type)` takes two arguments: `box(int, float)` is `box_int_float`. Names that would collide, such as `box(a_b, c)` and `box(a, b_c)`, are an error.
+
+### Names inside a template
+
+Each name the template declares is renamed per instance, so `vec` becomes `vec_int`, and `vec_push` becomes `vec_int_push`. Every name the template declares therefore starts with the template's name, followed by `_` or nothing. [Names](#names) has the full rule.
+
+### Templates that use other templates
+
+A template can import other templates, and a call inside its body instantiates them. If `vec` imports `Into` and calls `Into(T)` in its body, then `vec(int)` also creates `Into_int`. Wherever an instance is visible, the modules its template imports are visible too, since the instance's code needs them. A file that imports only `(vec)` can still use `vec(int)`, even when `vec` imports `(Into)`.
+
+A template can refer to its own instance: inside `pair`, `pair(T)` is the same instance as the one being built.
+
+### Private parts of a template
+
+Types and typedefs in a template are always public, since a file that uses an instance needs them. `// -- private` on a function or variable keeps it out of the API that importers see, but its code still goes in the header, because the instance's other functions may call it. A `#define` in a private region is a helper: it isn't renamed or checked against the template's name, unless its name starts with the template's name.
+
+### Limits
+
+- Parameter names are reserved inside the template. Don't use them for fields or variables.
+- Parameters are types only.
+- A call inside a disabled `#if` branch still creates its instance.
+- Only `automod hub` and `automod lsp` build instances. `gen`, `link`, and `print` refuse templates.
+
+## Signatures and functors
+
+A signature states what a module must define. It's declared in a file of its own, which isn't compiled:
+
+```c
+/* ordered.c */
+#define signature Ordered
+typedef struct Ordered_t Ordered_t;
+int Ordered_compare(const Ordered_t *a, const Ordered_t *b);
+```
+
+A module asserts that it satisfies the signature on its definition line, with a colon:
+
+```c
+/* intord.c */
+#define module IntOrd: Ordered
+typedef int IntOrd_t;
+int IntOrd_compare(const IntOrd_t *x, const IntOrd_t *y) { return *x < *y ? -1 : *x > *y; }
+```
+
+The hub checks the assertion. The module must define `IntOrd_t` and `IntOrd_compare`, with types that match the signature after its names are mapped. Parameter names don't matter. A mismatch is reported on the assertion line, with the two declarations. The [editor](editor.md#what-the-editor-shows) shows the same error.
+
+A signature isn't imported. `#define import (Ordered)` is an error.
+
+### Functors
+
+A functor is a module that takes modules. A parameter whose kind is a signature accepts any module that satisfies it:
+
+```c
+/* set.c */
+#define module Set, (O: Ordered): SetS
+#include "mod.h"
+#include <stdlib.h>
+
+struct Set_node { struct Set_node *next; O_t key; };
+typedef struct Set_node *Set_t;
+typedef O_t Set_elem;
+
+int Set_insert(Set_t *s, Set_elem x) {
+    Set_t *p = s;
+    while (*p && O_compare(&(*p)->key, &x) < 0)
+        p = &(*p)->next;
+    if (*p && O_compare(&(*p)->key, &x) == 0)
+        return 0;
+    {
+        Set_t n = malloc(sizeof *n);
+        if (!n)
+            return 0;
+        n->key = x;
+        n->next = *p;
+        *p = n;
+    }
+    return 1;
+}
+```
+
+The body names its argument's types and functions as `O_t` and `O_compare`. A call supplies the module, and the functor's names take the module's name:
+
+```c
+/* app.c */
+#define module app
+#define import (Set, IntOrd)
+#include "mod.h"
+
+#define IntSet Set(IntOrd)
+
+int app_count(void) {
+    IntSet_t s = 0;
+    IntSet_insert(&s, 3);
+    IntSet_insert(&s, 1);
+    IntSet_insert(&s, 3);
+    return IntSet_size(&s);       /* 2 */
+}
+```
+
+`#define IntSet Set(IntOrd)` names the instance, so its symbols are `IntSet_insert` and `IntSet_t`. Without a name, `Set(IntOrd)` is `Set_IntOrd`. Two names for one call give two separate instances, and a name can't be used for two different calls. The name is also a macro, so a bare `IntSet` in code means `Set(IntOrd)`.
+
+The call checks its argument. `Set(Other)` reports which function is missing, at the call. The instance imports its arguments, so a file that imports only `(Set)` still sees `IntOrd`. The file that calls a functor imports it: `#define import (Set)`.
+
+A functor can also assert a result signature, `#define module Set, (O: Ordered): SetS`. The hub checks the functor's own body against `SetS`, and checks every instance too. Its own file sees the parameter names declared, so the editor reads the body without placeholders.
+
+Several signatures can be asserted, as in `#define module foo: A, B`.
+
+### Limits
+
+- `type` is reserved. It's the kind of a type parameter, so a signature can't be named `type`.
+- A module that asserts a signature can't include `mod.h`. The assertion line reads as a C macro call, so the header's gates fail to compile. Such a module declares what it uses. Templates and functors can include `mod.h`, and so can any module that doesn't assert a signature.
+
+## Names
+
+Every name in a program is a C name, so names have to be unique, and some are renamed. This table has the rules, and the sections above have the details.
+
+| Name | Rule | Example | Checked |
+|---|---|---|---|
+| Declaration in a plain module | Any name. Keep it unique across the project; a module prefix is the usual convention | `geom_dist2` | No. A clash shows up at link time |
+| `static` function in a plain module | Private to its file | `static int helper` | — |
+| Template's functions, types, and `static`s | Start with the template's name, then `_` or nothing | `vec`, `vec_push` | Yes |
+| Helper macro in a private region | Exempt | `#define For vec(T)` | — |
+| Signature's names | The signature's name, then `_` | `Ordered_t`, `Ordered_compare` | Yes |
+| Module satisfying a signature | The module's name, then the same suffix | `IntOrd_t`, `IntOrd_compare` | Yes |
+
+A plain module's name isn't a prefix requirement, and two plain modules that both declare a non-`static` `dist2` aren't caught by automod. The linker reports `multiple definition`. 
+
+## Macros and preprocessing
+
+A `#define` in a module's file reaches its importers, under the same `#if`. Three things don't: `module`, `import`, and `fileid`; macros in a private region; and macros the file later `#undef`s.
+
+Macros are expanded by a built-in preprocessor (`--cpp=local`), which reads your project's headers. It doesn't read system headers, so a macro from one, such as `INT_MAX` in an array size, is unknown to it. For those, use `--cpp=cc`, which runs the system preprocessor once. See [config.md](config.md#the-preprocessor).
+
+## Appendix: c11 and strict C99
+
+With `typedefs=c11`, a defining file declares its typedef twice. Which combinations build:
+
+| Compiler | Flags | Result |
+|---|---|---|
+| gcc | `-std=c99` | builds, no warning |
+| gcc | `-std=c99 -Wall -Wextra -Werror` | builds |
+| gcc | `-std=c99 -Wpedantic` | warning |
+| gcc | `-std=c99 -Wpedantic -Werror` | error |
+| clang | `-std=c99` | warning: redefinition is a C11 feature |
+| clang | `-std=c99 -Wall -Wextra -Werror` | error |
+| clang | `-std=c99 -Wall -Wextra -Werror -Wno-typedef-redefinition` | builds |
+| gcc or clang | `-std=c11 -Wpedantic -Werror` | builds |
+
+The pragmas in [c11 mode](#typedef-modes) make the strict C99 builds pass. Both compile under `-std=gnu99 -Wpedantic -Werror` too.

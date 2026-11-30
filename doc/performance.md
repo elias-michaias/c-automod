@@ -1,0 +1,92 @@
+# Performance
+
+These numbers come from the scripts in [bench/](../bench/README.md). They're for one machine, a 6-core, 12-thread AMD Ryzen 5 3600 on Linux, so use them to compare versions of automod and to choose settings, and measure your own project before you rely on them. The full runs are in `bench/REPORT.md` and `bench/results/`.
+
+## The language server
+
+Measured with `bench/lsp.py` on the plain test projects, with each edit an unsaved change:
+
+| modules | startup | first header | edit (median) | go-to-definition (median) |
+|---|---|---|---|---|
+| 50 | 0.6 ms | 13 ms | 12 ms | 0.2 ms |
+| 200 | 0.6 ms | 52 ms | 51 ms | 0.8 ms |
+
+Each edit regenerates the whole header, so the edit time follows the header's size. The server is the generator's own binary: 179 KiB on Linux x86-64 with `-O2`, linked only against the C library.
+
+## The hub
+
+`automod hub` at 200 instances or modules, from `bench/REPORT.md`. Hub time is the median wall time, and compile time is `cc -O0 -c` summed over the module files.
+
+| scenario | inline: hub / compile | source: hub / compile |
+|---|---|---|
+| plain modules (200) | 51 ms / 1.3 s | |
+| templates (200 instances) | 18 ms / 0.13 s | 21 ms / 0.77 s |
+| functors (200 applications) | 59 ms / 2.3 s | 62 ms / 3.1 s |
+| dispatch (200 instances) | 27 ms / 0.39 s | 28 ms / 1.1 s |
+| signatures (200 modules) | 11 ms / 0.53 s | |
+
+Compile time per instance is 0.7 ms inline and 3.8 ms as a separate file, for templates. Functors take about 11 ms per application inline. Source mode compiles each instance in its own process, so most of its extra compile time is process startup.
+
+The hub's time grows faster than linearly in the number of functor applications. A file that imports a template imports every instance of it, so the import count is files times instances. In an earlier run, 200 applications took 57 ms, 400 took 180 ms, and 800 took 650 ms, and the imports made `deps.mk` 12.8 MB at 800. Changing that means a dependency per template instead of per instance, which changes what the build rebuilds, so it's a design decision and not a speedup.
+
+## Memory
+
+The peak memory of one `cc -O2` process for the functor project, 403 modules with inline instances:
+
+| layout | peak per process |
+|---|---|
+| separate, largest file | 44 MiB |
+| unit of 4 modules | 33 MiB |
+| unit of 16 modules | 33 MiB |
+| unit of 32 modules | 33 MiB |
+| all 403 in one unit | 1403 MiB |
+
+One unit of everything is a single 1.4 GiB compile that can't be split across jobs. Units of 16 to 32 need 33 MiB per job.
+
+## Unity builds
+
+These are the sweep over unit sizes, at 200 modules, six jobs, and the median of three runs (`bench/results/unity-sweep.json`). Compile time is in seconds. Bold is the fastest unit size in each row.
+
+**`-O0`**
+
+| scenario | files | off | unit 4 | unit 8 | unit 16 | unit 32 | all in one |
+|---|---|---|---|---|---|---|---|
+| dispatch, inline | 21 | 0.40 | **0.31** | 0.55 | 1.00 | 1.25 | 1.25 |
+| dispatch, source | 21 | 1.09 | 0.67 | 0.74 | **0.73** | 1.38 | 2.44 |
+| functors, inline | 403 | 2.31 | 1.07 | 0.93 | **0.83** | 0.89 | 3.35 |
+| functors, source | 403 | 3.06 | 1.61 | 1.33 | **1.24** | 1.24 | 5.32 |
+| plain, inline | 200 | 1.34 | 0.96 | 0.96 | 0.94 | **0.89** | 4.07 |
+| signatures, inline | 201 | 0.54 | 0.16 | 0.11 | 0.08 | **0.06** | 0.18 |
+| templates, inline | 21 | 0.14 | **0.08** | 0.12 | 0.22 | 0.26 | 0.27 |
+| templates, source | 21 | 0.77 | 0.35 | **0.27** | 0.27 | 0.38 | 1.02 |
+
+**`-O2`**
+
+| scenario | files | off | unit 4 | unit 8 | unit 16 | unit 32 | all in one |
+|---|---|---|---|---|---|---|---|
+| dispatch, inline | 21 | 0.39 | **0.32** | 0.55 | 1.01 | 1.25 | 1.29 |
+| dispatch, source | 21 | 1.35 | **0.93** | 1.14 | 1.26 | 2.27 | 3.05 |
+| functors, inline | 403 | 2.63 | 1.36 | 1.21 | **1.07** | 1.19 | 4.24 |
+| functors, source | 403 | 3.37 | 1.88 | 1.57 | **1.49** | 1.58 | 6.82 |
+| plain, inline | 200 | 2.33 | **2.04** | 2.13 | 2.16 | 2.04 | 9.43 |
+| signatures, inline | 201 | 0.63 | 0.25 | 0.19 | 0.16 | **0.14** | 0.55 |
+| templates, inline | 21 | 0.13 | **0.07** | 0.11 | 0.19 | 0.23 | 0.24 |
+| templates, source | 21 | 0.89 | **0.44** | 0.38 | 0.35 | 0.63 | 1.31 |
+
+What the tables say:
+
+- **Units should be at least as many as jobs.** The 21-file projects have 6 units at size 4, one per job, and they're fastest there. At size 16 they have 2 units, which leaves four cores idle, so they're slower than separate files.
+- **Large projects want units of 16 to 32.** That's 13 to 25 units for 400 files, which keeps every core busy.
+- **One unit is always the slowest.** It's one compiler process, so the other cores do nothing. At `-O2` the all-in-one functor build takes 4.2 s, against 1.1 s at size 16.
+- **More cores help both layouts.** With 12 jobs the 200-module functor build takes 1.8 s with separate files and 0.7 s at size 16, against 2.3 s and 0.8 s with 6 jobs.
+- **A unit of one module is a little slower than separate files**, by 5 to 9% in the benchmark. The gain comes from grouping, not from the wrapper.
+
+To choose a size, aim for about two units per job, then measure. For a project with N module files and J jobs, N / (2·J) is a starting point. For 21 files on 6 jobs that gives 2, but a size of 4 was faster than 2 in all four 21-file scenarios. For 200 to 400 files, 16 to 32 was the best range.
+
+Unity builds need a parallel build to pay off. Hub time doesn't change with `unity=on`, within about 7%.
+
+## Method
+
+- Timings include process startup and file I/O. Compile time is reported separately.
+- Peak memory comes from the child process's own peak in `/proc`, sampled about every 0.5 ms. Where `/proc` isn't available, memory is shown as `n/a`. Small runs are noisy.
+- The test projects are synthetic. Real projects will differ, so use these numbers to compare versions of automod, not to predict a particular project.

@@ -1,0 +1,63 @@
+# Configuration and commands
+
+## automod.conf
+
+Settings go in an `automod.conf` in the project's folder, one `key=value` per line. A `#` starts a comment. The hub, the editor server, and `gen` and `link` all read it.
+
+```
+out=mod.h
+dispatch=builtin      # template operations keep their plain names
+```
+
+A bad value for a key is an error, and the run stops. An unknown key is reported and ignored. Command-line options override the file: `-o` replaces `out`, and `--typedefs` replaces `typedefs`.
+
+| Key | Values | Default | What it does |
+|---|---|---|---|
+| `out` | a path | `.cmod/mod.h` | Where the header is written, relative to the config's folder. The editor server writes it too. |
+| `typedefs` | `expand`, `c11`, `forbid` | `expand` | How typedefs reach the header. See [typedef modes](language.md#typedef-modes). |
+| `dispatch` | `off`, `c11`, `builtin` | `off` | Plain-name forwarding for template operations. See [one name for every instance](language.md#one-name-for-every-instance). |
+| `templates` | `inline`, `source` | `inline` | Where instance code goes. See [Layout](#layout). |
+| `gen` | a folder name | `gen` | The folder for instance sources when `templates=source`, next to the header. |
+| `fragments` | `off`, `on` | `off` | Where each module's code goes. See [Layout](#layout). |
+| `unity` | `off`, `on` | `off` | Compile module files in groups. See [Unity builds](build.md#unity-builds). |
+| `unity_group` | a number; `0` for one unit | `16` | Modules per unity group. |
+| `unity_exclude` | comma-separated module names | none | Modules that keep their own file in a unity build. |
+| `build` | comma-separated: `make`, `ninja`, `cmake`, `meson`, `bazel`, `just`, `json` | `make` | Which build files the hub writes. See [Build tools](build.md#build-tools). |
+| `cc` | a compiler | `cc` | The compiler in the generated ninja and just rules. |
+| `cflags` | flags | `-std=gnu11` | The flags in the generated ninja and just rules, and the bazel `copts`. |
+
+`out` is the one setting that differs between the hub and the editor: the editor server writes the same file, so set it to where your editor expects the header.
+
+### Layout
+
+Two settings change where code lives in the output. Neither is a speed setting. They're there for projects that need a particular layout.
+
+- **`templates=inline`** (default) puts each instance's code in the header, so every file that sees an instance compiles its own copy. **`templates=source`** writes each instance as `gen/<name>.c` and you compile those files once. The default needs no extra build step, and `source` gives one copy of each instance's code, at the cost of more files. Both produce the same program.
+- **`fragments=off`** (default) keeps each module's code in `mod.h`. **`fragments=on`** writes it to `mods/<name>.h`, and `mod.h` includes those files. In the functor benchmark, where every file sees every instance, `fragments=on` was about 7% slower. Use it when you want the code of each module in its own file.
+
+## Commands
+
+```
+automod hub   [-o out] [-m module] [-i import] [--typedefs=MODE] [--cpp=local|cc] [--cpp-flags=STRING] files...
+automod lsp   [-o out] [files...]
+automod gen   [-r root] [-o outdir] files...
+automod link  [-r root] [-e ext] entry.c files...
+automod print file.c
+```
+
+- **`hub`** writes the header from the files, and the build files for `build=`. It's the command you run in a build. Files that don't name a module are skipped with a warning.
+- **`lsp`** is the language server, which regenerates the header as you edit. See [Editor](editor.md).
+- **`gen`** writes one header per module into `outdir`, with a `deps.mk`. This is the older layout, from before `mod.h`: each file includes its own module's header. Templates aren't supported.
+- **`link`** prints the object files a program needs when you build from one entry point: the entry's module and every module it reaches through imports. `-e` sets the extension of the printed names.
+- **`print`** shows the header that one file produces on its own, without the rest of the project.
+
+### hub options
+
+- **`-o out`** writes the header there, instead of `out` from the config.
+- **`--typedefs=expand|c11|forbid`** and **`--cpp=local|cc`** are the typedef mode and the preprocessor, see below. `--typedefs` takes precedence over the config's `typedefs`.
+- **`--cpp-flags=STRING`** gives the flags for `--cpp=cc`, such as `-I` and `-D`, so the system preprocessor sees what your build sees.
+- **`-m name`** and **`-i name`** rename the keywords `module` and `import`. A project that already uses one of those words can write `#define mod foo` and `#define uses (bar)` instead.
+
+### The preprocessor
+
+`--cpp=local` is the default. It expands macros, `#if`, `defined`, and token pasting itself, and reads your project's headers for their macros. It doesn't read system headers. A macro from one, such as `INT_MAX` in an array size, is unknown to it, so use `--cpp=cc` for those projects. That runs the system's preprocessor once, with the flags in `--cpp-flags`.
