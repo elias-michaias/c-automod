@@ -10,6 +10,16 @@ automod generates one header, `mod.h`, from a project's C sources. Each file dec
 
 Declarations, types, and macros are visible to importers. `// -- private` above a declaration keeps it out of the header. The editor side is in [lsp.md](lsp.md).
 
+## Names
+
+Every module's names are C names in one program, so the rules below are about making names unique and about which names automod renames.
+
+**Plain modules have no naming rule.** A declaration keeps the name you write: `int dist2(...)` stays `dist2`, and automod doesn't check it against the module's name. A prefix such as `geom_` is a convention, and the examples use it. automod doesn't catch two plain modules that both declare a non-`static` `dist2`. The clash shows up at link time as `multiple definition of 'dist2'`. A `static` function is private to its file, so two modules can each have a `static helper`.
+
+**Templates rename their names per instance.** `vec` becomes `vec_int`, and `vec_push` becomes `vec_int_push`. So every name a template declares starts with the template's name, followed by `_` or nothing: `vec`, `vec_push`, `vec_clamp`. A name that doesn't is an error, `'x' must start with 'vec'`. Helper macros in a `// -- private` region are exempt. See [Parametric modules](#parametric-modules).
+
+**Signatures name their functions by suffix.** A signature's names start with its name and `_`, so `Ordered_t` and `Ordered_compare`. A module that satisfies the signature defines the same suffix under its own name: `IntOrd_t` and `IntOrd_compare`. A bare `Ordered` isn't a valid name in a signature. See [Signatures](#signatures).
+
 ## Typedefs
 
 automod has three typedef modes, set with `--typedefs=` or `typedefs=` in `automod.conf`. Start with the default, `expand`: it generates a typedef for every struct, union, and enum, so don't write those yourself. The other two modes, `c11` and `forbid`, are described below.

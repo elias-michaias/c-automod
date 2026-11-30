@@ -72,6 +72,8 @@ The cost of a rebuild is the cost of the object that has to be compiled again.
 - **A public change** (a declaration, a type, a macro). Every file or unit that depends on the module rebuilds. A unit that holds a dependent is recompiled as a whole, so a public change can cost more in a unit build. The benchmark doesn't measure this case.
 - **An edit to a template** rebuilds the units that hold its instances.
 
+Which objects rebuild after a public change depends on the build file, and only with `unity=off`. Make, ninja, and just record each module's dependencies, the modules it sees, so a public change to `foo` rebuilds `foo` and the modules that import it, and nothing else. CMake and Meson make every object depend on `mod.h`, so the same change rebuilds every object. Measured on a four-module project (`foo` ← `bar` ← `app`, plus an unrelated `qux`), a public change to `foo` rebuilt `foo` and `bar` with make, ninja, and just, and all four objects with CMake and Meson. A body-only change rebuilt `foo` in all four. Bazel isn't run here, but its library lists every header as an input of each compile, so expect the CMake and Meson behavior.
+
 ## Things to know before turning unity on
 
 - **Names must not clash across the files of a unit.** A unit is one translation unit, so `static` functions and variables, macros, and typedefs from different modules must be unique within it. A clash is a compile error, and the fix is to rename one name or to list the module in `unity_exclude`.
@@ -91,6 +93,7 @@ The cost of a rebuild is the cost of the object that has to be compiled again.
 | `cmake` | `automod.cmake` | CMake, through `include` |
 | `meson` | `automod/meson.build` | Meson, through `subdir` |
 | `bazel` | `BUILD.bazel` | Bazel, as a `cc_library` |
+| `just` | `automod.just` | just, through `import` |
 | `json` | `automod.json` | any other tool, or a script that writes its own rules |
 
 Each file names the same objects: one per module file (`unity=off`), or one per unity group (`unity=on`). Automod writes and removes these files, and it stops before writing anything if a file of the same name is yours and not automod's (`automod/meson.build` and `BUILD.bazel`). A format that's left out is removed on the next run.
@@ -109,7 +112,7 @@ executable('app', dependencies: dependency('automod'))
 
 `subdir('automod')` defines the sources and the include folder, and `dependency('automod')` is what targets use. If some of your sources aren't module files, add them to the `executable` line: `executable('app', 'main.c', dependencies: dependency('automod'))`. Meson tracks the headers each source includes, so a change to `mod.h` rebuilds the sources that include it.
 
-Tested with Meson 1.11, both layouts, including a rebuild after an edit.
+Tested with Meson 1.11, both layouts, including a rebuild after an edit. The file lists sources, not the module graph: Meson tracks the headers each object includes, which is `mod.h`, so a public change rebuilds every object, as it does with CMake.
 
 ### Bazel
 
@@ -146,7 +149,7 @@ include(automod.cmake)
 add_executable(app ${AUTOMOD_SOURCES})
 ```
 
-`AUTOMOD_SOURCES` is the object sources, and `AUTOMOD_UNITY_SOURCES` the groups when `unity=on`. Each source's `OBJECT_DEPENDS` lists its signatures or fragments, and `mod.h`. CMake has no order-only dependencies, so `mod.h` is a plain dependency there: a change to it rebuilds every object, which is slower but never misses a rebuild.
+`AUTOMOD_SOURCES` is the object sources, and `AUTOMOD_UNITY_SOURCES` the groups when `unity=on`. Each source's `OBJECT_DEPENDS` lists its signatures or fragments, and `mod.h`. CMake has no order-only dependencies, so `mod.h` is a plain dependency there: any public change rebuilds every object (see [Rebuilds after an edit](#rebuilds-after-an-edit)). That's slower in a large project, but it never misses a rebuild.
 
 ### make
 
@@ -165,13 +168,33 @@ app: $(OBJS)
 
 If a path has spaces, use a rule with quoted names, since make's built-in `%.o: %.c` rule passes `$@` and `$<` unquoted: `%.o: %.c` then `\t$(CC) $(CFLAGS) -c -o "$@" "$<"`. ninja quotes its paths itself.
 
+### just
+
+With `build=just`, import the generated file from your `justfile`, which sits in the same folder:
+
+```just
+import 'automod.just'
+
+app: automod-objects
+    cc -o app app.o main.o
+```
+
+`automod-objects` is every object, and `automod-unity` is the groups when `unity=on`. The link recipe is yours. `automod_cc` and `automod_cflags` are variables, so `just automod_cc=clang app` builds with another compiler.
+
+just has no file dependencies, so the generated recipes do the checking themselves: each object's recipe compiles when its source or one of its dependencies is newer than the object, which is the test make makes. Like make's `|`, the header isn't checked. Two things are different from make:
+
+- **Builds run one at a time.** just runs dependencies in order, so `just app` compiles the objects in series. For a parallel build, use `make -j` or ninja.
+- **It needs bash.** The recipes are bash scripts, so this format assumes a Unix-like shell.
+
+Tested with just 1.59. The recipes use `import` and `[private]`, which older versions of just may not have.
+
 ### json
 
 `automod.json` lists each object: `output`, `source`, `inputs`, and `order_only`, plus `unity_objects` and the `header`. Its paths are relative to the file. A tool that builds from it needs to know that `order_only` inputs must exist but don't trigger a rebuild, as make's `|` does.
 
 ### Checking the outputs
 
-`tests/build.sh` writes each format from the same project and builds with each tool that's installed. The make check is always run; ninja, cmake, and meson are skipped when they're missing. Bazel's file is only checked for its contents.
+`tests/build.sh` writes each format from the same project and builds with each tool that's installed. The make check is always run; ninja, cmake, just, and meson are skipped when they're missing. Bazel's file is only checked for its contents.
 
 ## Memory and time for the benchmark machine
 

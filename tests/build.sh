@@ -51,6 +51,30 @@ make -f Makefile.test demo >/dev/null
 test "$(./demo)" = 4
 echo "build: make ok"
 
+# just: a justfile imports automod.just. A rebuild with nothing changed compiles nothing,
+# and touching one source compiles that object only.
+if command -v just >/dev/null 2>&1; then
+  printf 'out=mod.h\ntemplates=source\nunity=on\nunity_group=1\nbuild=just\n' > automod.conf
+  "$exe" hub vec.c app.c main.c
+  test -f automod.just
+  grep -q '^automod-objects:' automod.just
+  rm -f unity/*.o demo
+  printf "import 'automod.just'\n\ndemo: automod-unity\n    cc -o demo unity/group0.o unity/group1.o unity/group2.o\n" > justfile
+  just demo > just1.log
+  test "$(./demo)" = 4
+  test "$(grep -c '^CC' just1.log)" = 3
+  just demo > just2.log
+  test "$(grep -c '^CC' just2.log)" = 0
+  sleep 1
+  touch app.c
+  just demo > just3.log
+  test "$(grep -c '^CC' just3.log)" = 1
+  rm -f justfile just1.log just2.log just3.log unity/*.o demo
+  echo "build: just ok"
+else
+  echo "build: just not installed, skipped"
+fi
+
 # meson: the project calls subdir('automod') and uses dependency('automod')
 if command -v meson >/dev/null 2>&1; then
   printf 'out=mod.h\ntemplates=source\nunity=on\nunity_group=1\nbuild=meson\n' > automod.conf
