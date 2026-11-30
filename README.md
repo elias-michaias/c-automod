@@ -66,12 +66,12 @@ Use the editor integration described in [doc/lsp.md](doc/lsp.md) to regenerate `
 | Feature | Description |
 |---------|-------------|
 | **Modules without ceremony** | Files in a module share functions and macros with no declarations. An `import` line brings in a module's types, functions, and macros. |
+| **Make anything private** | `// -- private` above a declaration keeps it out of the header. |
 | **No ordering headaches** | Call a function before it's defined, in the same file or another file of the module. automod declares it for you. |
 | **Live headers** | `automod lsp` regenerates `mod.h` from unsaved buffers on every change, so the header is current before you save. |
 | **Go-to-definition that skips headers** | Jump-to-definition goes to the `.c` file, never into the generated header. clangd still handles everything else. |
 | **Macros and doc comments travel** | `#define`s and doc comments reach the files that import them, and compiler errors point at your source. |
 | **Typedef modes** | Strict C99 by default. A C11 mode keeps typedef names in the header. |
-| **Private by comment** | `// -- private` above a declaration keeps it out of the header. |
 
 ## Editor integration
 
