@@ -1,0 +1,12 @@
+#define module vec, (T: type)
+#include "mod.h"
+// -- private
+#define T int
+
+struct vec { T items[4]; int len; };
+int vec_push(struct vec *v, T x) {
+  if (v->len == 4) return 0;
+  v->items[v->len++] = x;
+  return 1;
+}
+int vec_total(struct vec v) { int t = 0, i; for (i = 0; i < v.len; i++) t += v.items[i]; return t; }

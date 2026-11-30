@@ -25,6 +25,7 @@ A bad value for a key is an error, and the run stops. An unknown key is reported
 | `build` | comma-separated: `make`, `ninja`, `cmake`, `meson`, `just`, `json` | `make` | Which build files the hub writes. See [Build tools](build.md#build-tools). |
 | `cc` | a compiler | `cc` | The compiler in the generated ninja and just rules. |
 | `cflags` | flags | `-std=gnu11` | The flags in the generated ninja and just rules. |
+| `vendor.PREFIX` | a folder | none | A package at the folder, used through copies renamed with PREFIX. One line per package. See [Vendored packages](vendor.md). |
 
 `out` is the one setting that differs between the hub and the editor: the editor server writes the same file, so set it to where your editor expects the header.
 
@@ -43,6 +44,7 @@ automod lsp   [-o out] [files...]
 automod gen   [-r root] [-o outdir] files...
 automod link  [-r root] [-e ext] entry.c files...
 automod print file.c
+automod rename -o outdir PREFIX files...
 ```
 
 - **`hub`** writes the header from the files, and the build files for `build=`. It's the command you run in a build. Files that don't name a module are skipped with a warning.
@@ -50,6 +52,7 @@ automod print file.c
 - **`gen`** writes one header per module into `outdir`, with a `deps.mk`. This is the older layout, from before `mod.h`: each file includes its own module's header. Templates aren't supported.
 - **`link`** prints the object files a program needs when you build from one entry point: the entry's module and every module it reaches through imports. `-e` sets the extension of the printed names.
 - **`print`** shows the header that one file produces on its own, without the rest of the project.
+- **`rename`** writes copies of a package's files with every name the package declares prefixed with `PREFIX`, plus `outdir/rename.map` listing each old and new name. The copies differ from the originals only in identifiers, so a diff shows exactly what changed. Member names, labels, names the package only uses (such as system functions), and `main` keep their names. The renamer refuses what it can't place, such as a macro call at file scope, a prefix that would collide with a name the package already uses, or a local include the package doesn't pass in, and it writes nothing in that case. The prefix is the caller's choice, not the package's. Vendoring uses this command, through `vendor=` in `automod.conf`. See [Vendored packages](vendor.md).
 
 ### hub options
 

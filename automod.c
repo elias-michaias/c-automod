@@ -48,6 +48,11 @@
  *       imports, transitively. -e sets the extension of the names.
  *   automod print file.c
  *       Prints the header for one file, on stdout.
+ *   automod rename -o outdir PREFIX files...
+ *       Writes copies of a package's files with every name it declares prefixed, and
+ *       outdir/rename.map with each old and new name. The copies differ from the originals
+ *       only in identifiers. A name the renamer can't place is an error, and nothing is
+ *       written.
  *
  *   -r root   the project root. Module names and include paths are relative to it.
  *   -m, -i    rename the keywords `module` and `import`.
@@ -56,7 +61,9 @@
  * Settings
  *   automod.conf in the project folder: key=value per line, # for comments. Keys: out,
  *   typedefs, dispatch, templates, gen, fragments, unity, unity_group, unity_exclude,
- *   build, cc, cflags. A bad value stops the run. An unknown key is reported and ignored.
+ *   build, cc, cflags, and vendor.PREFIX=DIR (one line per package, a package whose renamed
+ *   copies the project compiles, see doc/vendor.md). A bad value stops the run. An unknown
+ *   key is reported and ignored.
  *   doc/config.md has each key's values and default.
  *
  * Reading this file. Search for the banner, "---------- name ----------":
@@ -2691,18 +2698,27 @@ static int in_list_c(const char **v, size_t n, const char *s) {
  * f->nimp are its imports, as written. */
 static const char **visible_names(const Mod *ms, size_t n, const Mod *f, size_t *cnt) {
   const char **v = NULL;
+  size_t *ex = NULL, nex = 0, cex = 0;
   size_t c = 0, p, x, k;
   *cnt = 0;
   for (k = 0; k < f->nimp; k++)
     PUSH(v, *cnt, c, f->imp[k]);
-  for (p = 0; p < *cnt; p++)
-    for (x = 0; x < n; x++) {
-      if (!ms[x].modname || strcmp(ms[x].modname, v[p]))
+  /* only the modules that export anything can add names: a template's instances can be
+   * many, and each of them is a visible name, so this scan must not go over every module */
+  for (x = 0; x < n; x++)
+    if (ms[x].nexp && ms[x].modname)
+      PUSH(ex, nex, cex, x);
+  for (p = 0; nex && p < *cnt; p++)
+    for (k = 0; k < nex; k++) {
+      const Mod *e = &ms[ex[k]];
+      size_t j;
+      if (strcmp(e->modname, v[p]))
         continue;
-      for (k = 0; k < ms[x].nexp; k++)
-        if (!in_list_c(v, *cnt, ms[x].exp[k]))
-          PUSH(v, *cnt, c, ms[x].exp[k]);
+      for (j = 0; j < e->nexp; j++)
+        if (!in_list_c(v, *cnt, e->exp[j]))
+          PUSH(v, *cnt, c, e->exp[j]);
     }
+  free(ex);
   return v;
 }
 
@@ -6038,27 +6054,50 @@ static int has_module_line(const char *text, size_t len) {
 
 /* Builds one project's header and symbols. It runs with the project's own automod.conf:
  * the settings are reset first, since they are the globals the last project set. */
+static void vendor_refresh(const char *confdir, char ***paths, size_t *np, size_t *cp);
+static int vendor_upstream(const char *path);
+static const char *vendor_clash(const char *modname);
+
 static int lsp_build(Lsp *L, Proj *p) {
   Mod *ms = NULL;
-  size_t n = 0, c = 0, i;
-  char *co;
+  size_t n = 0, c = 0, i, total, nvp = 0, cvp = 0;
+  char *co, **vp = NULL;
   conf_reset(L->td_given);
   co = load_conf(p->root, L->out_given, L->td_given);
   free(co);
   g_hub = strrchr(p->out, '/') ? strrchr(p->out, '/') + 1 : p->out;
-  for (i = 0; i < p->nfiles; i++) {
+  /* the vendored copies are written first, and are project files like the others */
+  vendor_refresh(p->root, &vp, &nvp, &cvp);
+  total = p->nfiles + nvp;
+  for (i = 0; i < total; i++) {
     size_t len = 0;
-    char *text = lsp_text(L, p->files[i], &len);
+    const char *fpath = i < p->nfiles ? p->files[i] : vp[i - p->nfiles];
+    char *text;
     Mod m;
+    if (vendor_upstream(fpath)) /* a package's own file: the project has its copies */
+      continue;
+    /* a copy is read from disk: an open buffer of it would be stale */
+    text = i < p->nfiles ? lsp_text(L, fpath, &len) : slurp(fpath, &len);
     if (!text) /* gone since the scan, e.g. a generated source that was pruned */
       continue;
     if (is_generated(text, len) || !has_module_line(text, len)) {
       free(text);
       continue;
     }
-    m = load_text(p->files[i], text, len, p->root);
+    m = load_text(fpath, text, len, p->root);
+    if (i < p->nfiles && m.modname && vendor_clash(m.modname)) { /* the copies are the prefix's */
+      fprintf(stderr, "automod: module %s has the prefix of vendor %s: rename the module\n",
+              m.modname, vendor_clash(m.modname));
+      for (i = 0; i < nvp; i++)
+        free(vp[i]);
+      free(vp);
+      return 1;
+    }
     PUSH(ms, n, c, m);
   }
+  for (i = 0; i < nvp; i++)
+    free(vp[i]);
+  free(vp);
   {
     char *gd = source_dir(p->out);
     expand_templates(&ms, &n, &c, gd, p->root);
@@ -6341,6 +6380,64 @@ static int name_col(const char *t, size_t n, int line, const char *name) {
   return 0;
 }
 
+/* If file is a vendored copy and the package is still there, the package's file, and the
+ * name as the package writes it (rename.map gives it). The copy keeps the package's line
+ * numbers, so the line is the same. */
+static char *conf_trim(const char *s, size_t n);
+static int path_exists(const char *path);
+
+static int vendor_origin(const char *file, const char *name, char **upath, char **uname) {
+  const char *slash = strrchr(file, '/');
+  char *dir, *from, *origin, *map, *text;
+  const char *p;
+  size_t n = 0;
+  if (!slash)
+    return 0;
+  dir = xstrndup(file, (size_t)(slash - file));
+  if (!strstr(dir, "/.cmod/vendor/")) {
+    free(dir);
+    return 0;
+  }
+  from = join(dir, "from");
+  text = slurp(from, &n);
+  free(from);
+  if (!text) {
+    free(dir);
+    return 0;
+  }
+  origin = conf_trim(text, strcspn(text, "\r\n"));
+  free(text);
+  *upath = join(origin, slash + 1);
+  free(origin);
+  if (!path_exists(*upath)) {
+    free(*upath);
+    free(dir);
+    return 0;
+  }
+  *uname = xstrdup(name);
+  map = join(dir, "rename.map");
+  text = slurp(map, &n);
+  free(map);
+  for (p = text; p && *p;) {
+    const char *eol = strchr(p, '\n');
+    char old[512], nw[512], line[1024];
+    size_t ll = eol ? (size_t)(eol - p) : strlen(p);
+    if (ll < sizeof line) {
+      memcpy(line, p, ll);
+      line[ll] = '\0';
+      if (sscanf(line, "%*s %511s %511s", old, nw) == 2 && !strcmp(nw, name)) {
+        free(*uname);
+        *uname = xstrdup(old);
+        break;
+      }
+    }
+    p = eol ? eol + 1 : p + ll;
+  }
+  free(text);
+  free(dir);
+  return 1;
+}
+
 static void lsp_definition(Lsp *L, const JV *id, const JV *params) {
   const char *uri = jv_strv(jv_get(jv_get(params, "textDocument"), "uri"));
   const JV *pos = jv_get(params, "position");
@@ -6359,6 +6456,15 @@ static void lsp_definition(Lsp *L, const JV *id, const JV *params) {
   if (!name || !lsp_lookup(lsp_proj_of(L, path)->out, name, path, &tfile, &tline)) {
     lsp_reply(id, "null");
     return;
+  }
+  {
+    char *up = NULL, *un = NULL;
+    if (vendor_origin(tfile, name, &up, &un)) {
+      free(tfile);
+      tfile = up;
+      free(name);
+      name = un;
+    }
   }
   ttext = lsp_text(L, tfile, &tlen);
   {
@@ -6383,6 +6489,7 @@ static void lsp_definition(Lsp *L, const JV *id, const JV *params) {
 
 #if defined(_WIN32)
 /* the .c files under dir; with skip, the folders of other projects (those with an automod.conf) are left out */
+static int vendor_upstream(const char *path);
 static void scan_c(const char *dir, char ***files, size_t *n, size_t *c, int skip) {
   struct _finddata_t fd;
   intptr_t h;
@@ -6397,7 +6504,7 @@ static void scan_c(const char *dir, char ***files, size_t *n, size_t *c, int ski
       continue;
     p = join(dir, fd.name);
     if (fd.attrib & _A_SUBDIR) {
-      if (!skip || !has_conf(p))
+      if (!skip || (!has_conf(p) && !vendor_upstream(p)))
         scan_c(p, files, n, c, skip);
       free(p);
     } else if (has_c_suffix(p)) {
@@ -6422,7 +6529,7 @@ static void scan_c(const char *dir, char ***files, size_t *n, size_t *c, int ski
       continue;
     p = join(dir, e->d_name);
     if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) {
-      if (!skip || !has_conf(p))
+      if (!skip || (!has_conf(p) && !vendor_upstream(p)))
         scan_c(p, files, n, c, skip);
       free(p);
     } else if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && has_c_suffix(p)) {
@@ -6496,8 +6603,91 @@ static Proj *lsp_proj_of(Lsp *L, const char *path) {
 }
 
 /* the settings a project starts from, before its automod.conf is read on top of them */
+/* vendor.PREFIX=DIR: a package whose copies, renamed with PREFIX, the project uses. */
+typedef struct {
+  char *dir, *prefix, *root; /* root: the folder of the automod.conf that names dir */
+} Vendor;
+static Vendor *g_vendor;
+static size_t g_nvendor, g_cvendor;
+static int rn_prefix_ok(const char *s);
+static char *conf_trim(const char *s, size_t n);
+
+static void vendor_clear(void) {
+  size_t k;
+  for (k = 0; k < g_nvendor; k++) {
+    free(g_vendor[k].dir);
+    free(g_vendor[k].prefix);
+    free(g_vendor[k].root);
+  }
+  free(g_vendor);
+  g_vendor = NULL;
+  g_nvendor = g_cvendor = 0;
+}
+
+/* One vendor.PREFIX=DIR line: the package at DIR, used through copies renamed with PREFIX.
+ * The prefix names the package, so the lines are an object keyed by prefix. Two prefixes
+ * that are equal, or one the other followed by '_', would name the same things: an error. */
+static void vendor_add(const char *prefix, const char *dir, const char *root) {
+  Vendor v;
+  size_t k;
+  if (!rn_prefix_ok(prefix) || !dir[0]) {
+    fprintf(stderr, "automod: automod.conf: vendor.PREFIX=DIR needs an identifier as the prefix, "
+                    "e.g. vendor.lib=./vendor/foo\n");
+    exit(1);
+  }
+  v.prefix = xstrdup(prefix);
+  v.dir = xstrdup(dir);
+  v.root = xstrdup(root);
+  for (k = 0; k < g_nvendor; k++) {
+    const char *a = g_vendor[k].prefix, *b = v.prefix;
+    size_t al = strlen(a), bl = strlen(b);
+    if (!strcmp(a, b)) {
+      fprintf(stderr, "automod: automod.conf: vendor.%s is given twice\n", a);
+      exit(1);
+    }
+    if ((al < bl && !strncmp(a, b, al) && b[al] == '_') ||
+        (bl < al && !strncmp(a, b, bl) && a[bl] == '_')) {
+      fprintf(stderr, "automod: automod.conf: vendor prefixes '%s' and '%s' would name the same things\n",
+              a, b);
+      exit(1);
+    }
+  }
+  PUSH(g_vendor, g_nvendor, g_cvendor, v);
+}
+
+/* The vendor whose prefix a module of the project would clash with: a module named
+ * prefix, or prefix_ and more, is a name the copies use. NULL if none. */
+static const char *vendor_clash(const char *modname) {
+  size_t k;
+  for (k = 0; k < g_nvendor; k++) {
+    size_t pl = strlen(g_vendor[k].prefix);
+    if (!strncmp(modname, g_vendor[k].prefix, pl) &&
+        (modname[pl] == '\0' || modname[pl] == '_'))
+      return g_vendor[k].prefix;
+  }
+  return NULL;
+}
+
+/* whether path is a vendored package's folder, or inside one: its files are the package's,
+ * not the project's, since the project uses their renamed copies */
+static int vendor_upstream(const char *path) {
+  size_t k, pl;
+  char *q = normpath(path);
+  int r = 0;
+  for (k = 0; k < g_nvendor && !r; k++) {
+    char *up = normpath(join(g_vendor[k].root, g_vendor[k].dir));
+    pl = strlen(up);
+    if (!strncmp(q, up, pl) && (q[pl] == '\0' || q[pl] == '/'))
+      r = 1;
+    free(up);
+  }
+  free(q);
+  return r;
+}
+
 static void conf_reset(int td_given) {
   size_t k;
+  vendor_clear();
   if (!td_given)
     g_typedefs = TD_EXPAND;
   free(g_gen);
@@ -6675,6 +6865,12 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
         set_unity_exclude(val);
       } else if (!strcmp(key, "build")) {
         set_build(val);
+      } else if (!strncmp(key, "vendor.", 7)) {
+        vendor_add(key + 7, val, dir);
+      } else if (!strcmp(key, "vendor")) {
+        fprintf(stderr, "automod: automod.conf: a package is vendor.PREFIX=DIR, e.g. "
+                        "vendor.lib=./vendor/foo\n");
+        exit(1);
       } else if (!strcmp(key, "cc")) {
         free(g_cc);
         g_cc = val;
@@ -6857,13 +7053,1396 @@ static void print_usage(FILE *f) {
       "       automod gen   [-r root] [-o outdir] files...\n"
       "       automod print file.c\n"
       "       automod link  [-r root] [-e ext] entry.c files...\n"
-      "       automod lsp   [-o mod.h] [files...]\n",
+      "       automod lsp   [-o mod.h] [files...]\n"
+      "       automod rename -o outdir PREFIX files...\n",
       f);
 }
 
 static void usage(void) {
   print_usage(stderr);
   exit(2);
+}
+
+/* ---------- renaming: automod rename ----------
+ * Vendoring copies a package's sources with each name it declares prefixed, so the copy
+ * can sit beside a project's own modules. The renamer changes identifiers and nothing
+ * else: every other byte of each file is kept, line breaks included, so a copy differs
+ * from its upstream file only inside renamed identifiers.
+ *
+ * Renamed: the package's file-scope names (functions, variables, typedefs, enumerators,
+ * macros, module and signature names) and its tags. A name is renamed in its own namespace
+ * everywhere it appears, so scopes keep their meaning even where a local shadows it.
+ * Never renamed: member names, labels, and attribute operands, which are separate
+ * namespaces, and names the package doesn't declare, such as system functions.
+ * Anything the renamer can't place is an error, and no file is written. */
+
+typedef struct {
+  char **v;
+  size_t n, c;
+  int sorted;
+} RnSet;
+static RnSet rn_ord, rn_tag;
+static RnSet rn_tmpl, rn_par; /* template names, and their parameters */
+/* a tag a typedef names without defining or declaring it: the package owns it only if it
+ * declares it with struct X; so an undeclared one is an error (see rename_main) */
+typedef struct {
+  char *name;
+  const char *path;
+  int line;
+} RnTref;
+static RnTref *rn_tref;
+static size_t rn_ntref, rn_ctref;
+/* a template instance a package names: pre is as written (vec_int, or an alias), npre
+ * its renamed form, tmpl its template */
+typedef struct {
+  char *pre, *npre, *tmpl;
+} RnInst;
+static RnInst *rn_inst;
+static size_t rn_ninst, rn_cinst;
+static size_t *rn_iord; /* rn_inst's indices, sorted by pre: the lookup in rn_inst_to */
+static const char *rn_prefix;
+
+typedef struct RnFile RnFile;
+/* a file-scope macro call, replaced in the copy by its expansion, renamed: the text is in
+ * ef, lines is the call's line count, which the copy keeps as newlines */
+typedef struct {
+  size_t off, end;
+  int line, endline, nl;
+  const char *path, *macro;
+  RnFile *ef;
+  char *text;
+} RnExp;
+struct RnFile {
+  const char *path, *src;
+  size_t len, nt, np;
+  Tok *t;
+  const Tok **p; /* the tokens that aren't preprocessor lines */
+  int sigfile;   /* a file that declares a signature: its declarations are the package's */
+  int top;       /* a file of the package, not an expansion: its macro calls are expanded */
+  RnExp *exps;
+  size_t nexps, cexps;
+};
+static Pp *rn_pp;             /* the package's macros */
+static RnSet rn_ambig;        /* macros defined more than once, or undefined: not expanded */
+
+typedef struct {
+  size_t off, len;
+  char *to; /* the text that replaces the identifier */
+} RnSpan;
+typedef struct {
+  RnSpan *v;
+  size_t n, c;
+} RnSpans;
+
+typedef struct {
+  int body; /* a struct or union body: its identifiers are members */
+  int pd;   /* the parenthesis depth where it opened */
+} RnBrace;
+
+static const char *rn_kw[] = {
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double",
+    "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long",
+    "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct",
+    "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool",
+    "_Complex", "_Imaginary", "_Alignas", "_Alignof", "_Atomic", "_Generic", "_Noreturn",
+    "_Static_assert", "_Thread_local", "__inline", "__inline__", "__restrict",
+    "__restrict__", "__extension__", "__attribute__", "__declspec", "__asm__", "__asm",
+    "asm", "__typeof__", "typeof", "__volatile__", "__const", "__signed__", NULL};
+
+static int rn_kwd(const Tok *t) {
+  size_t i;
+  if (t->kind != T_ID)
+    return 0;
+  for (i = 0; rn_kw[i]; i++)
+    if (tis(t, rn_kw[i]))
+      return 1;
+  return 0;
+}
+static int rn_isop(const Tok *t, const char *op) {
+  size_t n = strlen(op);
+  return t->kind == T_P && t->len == n && !memcmp(t->s, op, n);
+}
+static int rn_tagkw(const Tok *t) {
+  return tis(t, "struct") || tis(t, "union") || tis(t, "enum");
+}
+static int rn_attr(const Tok *t) {
+  return tis(t, "__attribute__") || tis(t, "__declspec") || tis(t, "__asm__") ||
+         tis(t, "__asm") || tis(t, "asm");
+}
+/* the directive words that aren't names: automod's own keywords and the type kind */
+static int rn_skipword(const Tok *t) {
+  return tis(t, "module") || tis(t, "import") || tis(t, "export") || tis(t, "fileid") ||
+         tis(t, "signature") || tis(t, "type");
+}
+
+static int rn_cmp(const char *a, size_t al, const char *b, size_t bl) {
+  size_t m = al < bl ? al : bl;
+  int r = memcmp(a, b, m);
+  if (r)
+    return r;
+  return al < bl ? -1 : al > bl;
+}
+static int rn_elem_cmp(const void *x, const void *y) {
+  const char *a = *(char *const *)x, *b = *(char *const *)y;
+  return rn_cmp(a, strlen(a), b, strlen(b));
+}
+static int rn_key_cmp(const void *k, const void *y) {
+  const Tok *t = (const Tok *)k;
+  const char *b = *(char *const *)y;
+  return rn_cmp(t->s, t->len, b, strlen(b));
+}
+static void rn_add(RnSet *s, const Tok *t) {
+  PUSH(s->v, s->n, s->c, xstrndup(t->s, t->len));
+  s->sorted = 0;
+}
+static void rn_sort(RnSet *s) {
+  size_t i, w = 0;
+  if (s->sorted)
+    return;
+  if (s->n)
+    qsort(s->v, s->n, sizeof *s->v, rn_elem_cmp);
+  for (i = 0; i < s->n; i++) {
+    if (w && !rn_elem_cmp(&s->v[w - 1], &s->v[i])) {
+      free(s->v[i]);
+      continue;
+    }
+    s->v[w++] = s->v[i];
+  }
+  s->n = w;
+  s->sorted = 1;
+}
+static int rn_find(const RnSet *s, const Tok *t) {
+  return s->n && bsearch(t, s->v, s->n, sizeof *s->v, rn_key_cmp) != NULL;
+}
+/* the first element of s that isn't less than the prefix pfx, or the end of s; elements
+ * with the prefix pfx follow it */
+static size_t rn_lower(const RnSet *s, const char *pfx, size_t pl) {
+  size_t lo = 0, hi = s->n;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    const char *e = s->v[mid];
+    if (rn_cmp(e, strlen(e), pfx, pl) < 0)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+static int rn_has(const RnSet *s, const char *name) {
+  return s->n && bsearch(&name, s->v, s->n, sizeof *s->v, rn_elem_cmp) != NULL;
+}
+
+static void rn_fail(const char *path, int line, const char *msg) {
+  fprintf(stderr, "automod: %s:%d: %s\n", path, line, msg);
+  exit(1);
+}
+
+/* the index of the token that closes the group opened at p[i], or n */
+static size_t rn_close(const Tok **p, size_t n, size_t i) {
+  int d = 0;
+  size_t k;
+  for (k = i; k < n; k++) {
+    if (tp(p[k], '(') || tp(p[k], '[') || tp(p[k], '{'))
+      d++;
+    else if (tp(p[k], ')') || tp(p[k], ']') || tp(p[k], '}')) {
+      if (--d == 0)
+        return k;
+    }
+  }
+  return n;
+}
+
+/* The index of the name the declarator p[a..b) declares, or -1. It's the last identifier
+ * outside any group, before a '(', '[' or '=', and a brace group before it (a struct's
+ * body) is skipped. A lone name in parentheses is the name, and a function pointer's name is
+ * the identifier after its '*'. */
+static long rn_declname(const Tok **p, size_t a, size_t b) {
+  long name = -1;
+  size_t i = a;
+  while (i < b) {
+    if (rn_attr(p[i]) && i + 1 < b && tp(p[i + 1], '(')) {
+      i = rn_close(p, b, i + 1) + 1;
+      continue;
+    }
+    if (tp(p[i], '{')) {
+      i = rn_close(p, b, i) + 1;
+      name = -1;
+      continue;
+    }
+    if (tp(p[i], '=') || tp(p[i], '['))
+      break;
+    if (tp(p[i], '(')) {
+      size_t e = rn_close(p, b, i);
+      if (e == i + 2 && p[i + 1]->kind == T_ID && !rn_kwd(p[i + 1])) {
+        name = (long)(i + 1);
+        i = e + 1;
+        continue;
+      }
+      if (i + 1 < e && tp(p[i + 1], '*'))
+        name = -1;
+      break;
+    }
+    if (p[i]->kind == T_ID && !rn_kwd(p[i]) && !(i > a && rn_tagkw(p[i - 1])))
+      name = (long)i;
+    i++;
+  }
+  if (name < 0 && i < b && tp(p[i], '(')) {
+    size_t e = rn_close(p, b, i), k;
+    for (k = i + 1; k < e; k++) {
+      if (tp(p[k], '*')) {
+        size_t m = k + 1;
+        while (m < e && (tp(p[m], '*') || tis(p[m], "const") || tis(p[m], "volatile")))
+          m++;
+        if (m < e && p[m]->kind == T_ID && !rn_kwd(p[m]))
+          return (long)m;
+        break;
+      }
+    }
+  }
+  return name;
+}
+
+/* whether p[a..b) has an identifier that would declare something, so a declarator the
+ * renamer can't read is an error rather than a silent skip */
+static int rn_declid(const Tok **p, size_t a, size_t b) {
+  size_t i;
+  for (i = a; i < b; i++) {
+    if (rn_attr(p[i]) && i + 1 < b && tp(p[i + 1], '(')) {
+      i = rn_close(p, b, i + 1);
+      continue;
+    }
+    if (tp(p[i], '(') || tp(p[i], '[') || tp(p[i], '{')) {
+      i = rn_close(p, b, i);
+      continue;
+    }
+    if (p[i]->kind == T_ID && !rn_kwd(p[i]) && !(i > a && rn_tagkw(p[i - 1])))
+      return 1;
+  }
+  return 0;
+}
+
+static int is_td_stmt(const Tok **p, size_t a, size_t b) {
+  size_t i;
+  for (i = a; i < b; i++)
+    if (tis(p[i], "typedef"))
+      return 1;
+  return 0;
+}
+
+/* One file-scope statement p[a..b): what it declares goes into the sets. A fdef's body
+ * (from its first top-level '{') declares nothing at file scope. */
+static void rn_stmt(RnFile *f, const Tok **p, size_t a, size_t b, int fdef) {
+  size_t i, hend = b, end, k;
+  int is_static = 0, is_extern = 0, d = 0;
+  if (a >= b)
+    return;
+  if (p[a]->kind == T_ID && !rn_kwd(p[a]) && a + 1 < b && tp(p[a + 1], '(')) {
+    rn_fail(f->path, p[a]->line,
+            "a macro call at file scope: the renamer can't tell what it declares");
+  }
+  if (tis(p[a], "_Static_assert") || rn_attr(p[a]))
+    return;
+  for (i = a; i < b; i++) {
+    if (tp(p[i], '(') || tp(p[i], '[') || tp(p[i], '{')) {
+      if (tp(p[i], '{') && d == 0 && hend == b)
+        hend = i;
+      d++;
+      continue;
+    }
+    if (tp(p[i], ')') || tp(p[i], ']') || tp(p[i], '}')) {
+      d--;
+      continue;
+    }
+    if (d == 0 && tis(p[i], "static"))
+      is_static = 1;
+    if (d == 0 && tis(p[i], "extern"))
+      is_extern = 1;
+  }
+  end = fdef ? hend : b;
+  for (i = a; i + 1 < end; i++) {
+    if (rn_tagkw(p[i]) && p[i + 1]->kind == T_ID && !rn_kwd(p[i + 1])) {
+      if (i + 2 < end && tp(p[i + 2], '{')) {
+        rn_add(&rn_tag, p[i + 1]);
+        /* the hub gives every struct, union, and enum a typedef of its name, so the name
+         * is also an ordinary name of the package */
+        rn_add(&rn_ord, p[i + 1]);
+      }
+      else if (i == a && end == a + 2)
+        rn_add(&rn_tag, p[i + 1]);
+      else if (is_td_stmt(p, a, b)) {
+        RnTref t;
+        t.name = xstrndup(p[i + 1]->s, p[i + 1]->len);
+        t.path = f->path;
+        t.line = p[i + 1]->line;
+        PUSH(rn_tref, rn_ntref, rn_ctref, t);
+      }
+    }
+  }
+  for (i = a; i < end; i++) {
+    if (!tis(p[i], "enum"))
+      continue;
+    k = i + 1;
+    if (k < end && p[k]->kind == T_ID)
+      k++;
+    if (k < end && tp(p[k], '{')) {
+      size_t e = rn_close(p, end, k), j;
+      int entry = 1, dd = 0;
+      for (j = k + 1; j < e; j++) {
+        if (entry && p[j]->kind == T_ID && !rn_kwd(p[j]) && dd == 0)
+          rn_add(&rn_ord, p[j]);
+        entry = 0;
+        if (tp(p[j], '(') || tp(p[j], '[') || tp(p[j], '{'))
+          dd++;
+        else if (tp(p[j], ')') || tp(p[j], ']') || tp(p[j], '}'))
+          dd--;
+        else if (dd == 0 && tp(p[j], ','))
+          entry = 1;
+      }
+      i = e;
+    }
+  }
+  {
+    size_t ps = a;
+    int dd = 0;
+    for (i = a; i <= end; i++) {
+      if (i < end) {
+        if (tp(p[i], '(') || tp(p[i], '[') || tp(p[i], '{')) {
+          dd++;
+          continue;
+        }
+        if (tp(p[i], ')') || tp(p[i], ']') || tp(p[i], '}')) {
+          dd--;
+          continue;
+        }
+        if (!(dd == 0 && tp(p[i], ',')))
+          continue;
+      }
+      if (!is_static && i > ps) {
+        long nm = rn_declname(p, ps, i);
+        /* a prototype or extern declaration names a symbol the package may only use, so
+         * it's not a name of the package unless the package also defines it */
+        int decl = !fdef && !f->sigfile && !is_td_stmt(p, a, b) &&
+                   (is_extern || (nm >= 0 && (size_t)nm + 1 < i && tp(p[nm + 1], '(')));
+        if (nm >= 0) {
+          /* main is a program's entry point, not a name a package exports */
+          if (!decl && !tis(p[nm], "main"))
+            rn_add(&rn_ord, p[nm]);
+        } else if (rn_declid(p, ps, i))
+          rn_fail(f->path, p[ps]->line,
+                  "the renamer can't tell which name this declares");
+      }
+      ps = i + 1;
+    }
+  }
+}
+
+/* a directive's names: #define NAME declares a macro, and module and signature names are
+ * declared on the same line as their keyword. A template's module line declares its
+ * template and parameters. */
+static void rn_pp_names(RnFile *f, const Tok *x) {
+  size_t n, i;
+  Tok *sb = lex(x->s + 1, x->len - 1, &n);
+  if (n >= 2 && tis(&sb[0], "define")) {
+    size_t nm = 1;
+    if (tis(&sb[1], "signature"))
+      f->sigfile = 1;
+    if (tis(&sb[1], "module") || tis(&sb[1], "signature"))
+      nm = 2;
+    if (n > nm && sb[nm].kind == T_ID && !rn_skipword(&sb[nm])) {
+      /* a module's name is also a C name, and a program's main is its entry point, so a
+       * module named main can't be renamed without renaming main: name the module otherwise */
+      if (nm == 2 && tis(&sb[nm], "main"))
+        rn_fail(f->path, x->line, "a module named main: main is the program's entry point, "
+                                  "so the renamer can't rename the module");
+      rn_add(&rn_ord, &sb[nm]);
+    }
+    if (nm == 2 && n > 4 && sb[2].kind == T_ID && tp(&sb[3], ',') && tp(&sb[4], '(')) {
+      rn_add(&rn_tmpl, &sb[2]);
+      for (i = 5; i + 1 < n; i++)
+        if (sb[i].kind == T_ID && tp(&sb[i + 1], ':'))
+          rn_add(&rn_par, &sb[i]);
+    }
+  }
+  free(sb);
+}
+
+static void rn_collect_tokens(RnFile *f);
+
+static int rn_known_macro(const Tok *t) {
+  return rn_pp && t->kind == T_ID && mfind(rn_pp, t->s, t->len) != NULL;
+}
+
+/* A file-scope macro call p[a..close]: its expansion, renamed, replaces it in the copy,
+ * and the names it declares are collected. */
+static void rn_expand(RnFile *f, const Tok **p, size_t a, size_t close) {
+  size_t n = close - a + 1, i, nl = 0, off, end;
+  Tok *cs;
+  TV out = {0};
+  Buf txt = {0};
+  RnFile *ef = calloc(1, sizeof *ef);
+  RnExp e;
+  if (!ef)
+    die("out of memory", NULL);
+  if (rn_find(&rn_ambig, p[a]))
+    rn_fail(f->path, p[a]->line,
+            "a macro defined more than once (or undefined): the renamer can't tell which "
+            "definition this call uses");
+  cs = xrealloc(NULL, n * sizeof *cs);
+  for (i = 0; i < n; i++)
+    cs[i] = *p[a + i];
+  expand_all(rn_pp, cs, n, &out);
+  emit_toks(&txt, out.v, 0, out.n, 0);
+  free(cs);
+  free(out.v);
+  off = (size_t)(p[a]->s - f->src);
+  end = (size_t)(p[close]->s - f->src) + p[close]->len;
+  for (i = off; i < end; i++)
+    if (f->src[i] == '\n')
+      nl++;
+  ef->path = f->path;
+  ef->src = txt.p ? txt.p : "";
+  ef->len = txt.n;
+  ef->t = lex(ef->src, ef->len, &ef->nt);
+  ef->p = xrealloc(NULL, (ef->nt ? ef->nt : 1) * sizeof *ef->p);
+  for (i = 0; i < ef->nt; i++) {
+    if (ef->t[i].kind != T_PP)
+      ef->p[ef->np++] = &ef->t[i];
+  }
+  rn_collect_tokens(ef);
+  e.off = off;
+  e.end = end;
+  e.nl = (int)nl;
+  e.line = p[a]->line;
+  e.endline = p[close]->line;
+  e.path = f->path;
+  e.macro = xstrndup(p[a]->s, p[a]->len);
+  e.ef = ef;
+  e.text = NULL;
+  PUSH(f->exps, f->nexps, f->cexps, e);
+}
+
+static void rn_collect(RnFile *f) {
+  size_t i;
+  for (i = 0; i < f->nt; i++) {
+    if (f->t[i].kind == T_PP)
+      rn_pp_names(f, &f->t[i]);
+  }
+  rn_collect_tokens(f);
+}
+
+static void rn_collect_tokens(RnFile *f) {
+  size_t st = 0, k;
+  int pd = 0, bd = 0, fdef = 0;
+  const Tok **p = f->p;
+  for (k = 0; k < f->np; k++) {
+    if (f->top && k == st && pd == 0 && bd == 0 && p[k]->kind == T_ID && k + 1 < f->np &&
+        tp(p[k + 1], '(') && rn_known_macro(p[k])) {
+      size_t close = rn_close(p, f->np, k + 1);
+      if (close >= f->np)
+        rn_fail(f->path, p[k]->line, "a macro call that isn't closed");
+      if (close + 1 < f->np && tp(p[close + 1], '{'))
+        rn_fail(f->path, p[k]->line,
+                "a macro call followed by a block: write the function out");
+      rn_expand(f, p, k, close);
+      st = close + 1;
+      k = close;
+      continue;
+    }
+    if (tp(p[k], '(') || tp(p[k], '['))
+      pd++;
+    else if (tp(p[k], ')') || tp(p[k], ']'))
+      pd--;
+    else if (tp(p[k], '{')) {
+      if (bd == 0 && pd == 0 && k > st && tp(p[k - 1], ')'))
+        fdef = 1;
+      bd++;
+    } else if (tp(p[k], '}')) {
+      bd--;
+      if (bd == 0 && fdef) {
+        rn_stmt(f, p, st, k + 1, 1);
+        st = k + 1;
+        fdef = 0;
+      }
+    } else if (tp(p[k], ';') && bd == 0 && pd == 0) {
+      rn_stmt(f, p, st, k, 0);
+      st = k + 1;
+    }
+  }
+  if (st < f->np)
+    rn_stmt(f, p, st, f->np, 0);
+}
+
+static char *rn_renamed(const Tok *x) {
+  Buf b = {0};
+  bputs(&b, rn_prefix);
+  bputc(&b, '_');
+  bput(&b, x->s, x->len);
+  return b.p;
+}
+
+/* The package's macros, for expanding file-scope calls. A name defined more than once, or
+ * undefined, is ambiguous: its calls are refused rather than guessed. */
+static void rn_macros(RnFile *fs, size_t nf) {
+  size_t k, i;
+  rn_pp = calloc(1, sizeof *rn_pp);
+  if (!rn_pp)
+    die("out of memory", NULL);
+  for (k = 0; k < nf; k++)
+    for (i = 0; i < fs[k].nt; i++) {
+      size_t n;
+      Tok *sb;
+      const Tok *x = &fs[k].t[i];
+      if (x->kind != T_PP)
+        continue;
+      sb = lex(x->s + 1, x->len - 1, &n);
+      if (n >= 2 && tis(&sb[0], "define") && sb[1].kind == T_ID && !rn_skipword(&sb[1]) &&
+          !tis(&sb[1], "signature")) {
+        if (mfind(rn_pp, sb[1].s, sb[1].len))
+          rn_add(&rn_ambig, &sb[1]);
+        define_macro(rn_pp, &sb[1], n - 1);
+      } else if (n >= 2 && tis(&sb[0], "undef") && sb[1].kind == T_ID) {
+        rn_add(&rn_ambig, &sb[1]);
+        mundef(rn_pp, sb[1].s, sb[1].len);
+      }
+      free(sb);
+    }
+  rn_sort(&rn_ambig);
+}
+
+static int rn_in_exp(const RnFile *f, const Tok *x) {
+  size_t k, o = (size_t)(x->s - f->src);
+  for (k = 0; k < f->nexps; k++)
+    if (o >= f->exps[k].off && o < f->exps[k].end)
+      return 1;
+  return 0;
+}
+
+static void rn_span(RnFile *f, RnSpans *sp, const Tok *x, char *to) {
+  RnSpan s;
+  s.off = (size_t)(x->s - f->src);
+  s.len = x->len;
+  s.to = to;
+  PUSH(sp->v, sp->n, sp->c, s);
+}
+
+static int rn_inst_cmp(const void *a, const void *b) {
+  const RnInst *x = &rn_inst[*(const size_t *)a], *y = &rn_inst[*(const size_t *)b];
+  return strcmp(x->pre, y->pre);
+}
+
+/* the instance whose pre is the first n bytes of s, or -1 */
+static long rn_inst_find(const char *s, size_t n) {
+  size_t lo = 0, hi = rn_ninst;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    const RnInst *e = &rn_inst[rn_iord[mid]];
+    int c = rn_cmp(e->pre, strlen(e->pre), s, n);
+    if (c == 0)
+      return (long)rn_iord[mid];
+    if (c < 0)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return -1;
+}
+
+static void rn_inst_index(void) {
+  size_t i;
+  free(rn_iord);
+  rn_iord = xrealloc(NULL, (rn_ninst ? rn_ninst : 1) * sizeof *rn_iord);
+  for (i = 0; i < rn_ninst; i++)
+    rn_iord[i] = i;
+  if (rn_ninst)
+    qsort(rn_iord, rn_ninst, sizeof *rn_iord, rn_inst_cmp);
+}
+
+/* The renamed form of an identifier that's a template instance, or NULL. An instance's
+ * name is its template's name and arguments, and its functions are that name and the
+ * template's operation: vec_int_push is vec_push of vec(int). The instance is looked up by
+ * each prefix that ends at an '_', so the cost doesn't grow with the number of instances. */
+static char *rn_inst_to(const Tok *x) {
+  size_t k;
+  for (k = 1; k <= x->len; k++) {
+    long idx;
+    const RnInst *e;
+    if (k < x->len && x->s[k] != '_')
+      continue;
+    idx = rn_inst_find(x->s, k);
+    if (idx < 0)
+      continue;
+    e = &rn_inst[idx];
+    if (k == x->len)
+      return xstrdup(e->npre);
+    if (k + 1 < x->len) {
+      Buf op = {0}, to = {0};
+      int hit;
+      bputs(&op, e->tmpl);
+      bputc(&op, '_');
+      bput(&op, x->s + k + 1, x->len - k - 1);
+      hit = rn_has(&rn_ord, op.p);
+      free(op.p);
+      if (hit) {
+        bputs(&to, e->npre);
+        bputc(&to, '_');
+        bput(&to, x->s + k + 1, x->len - k - 1);
+        return to.p;
+      }
+    }
+  }
+  return NULL;
+}
+
+/* identifiers of a directive that name something: the body of a macro, an import list,
+ * a condition. Member names and struct tags are read as in code. */
+static void rn_generic(RnFile *f, const Tok *sb, size_t n, size_t from, RnSpans *sp) {
+  size_t k;
+  for (k = from; k < n; k++) {
+    const Tok *x = &sb[k], *prev = k ? &sb[k - 1] : NULL;
+    const RnSet *set;
+    char *to;
+    if (x->kind != T_ID || rn_kwd(x) || rn_skipword(x))
+      continue;
+    if (prev && (rn_isop(prev, ".") || rn_isop(prev, "->")))
+      continue;
+    set = prev && rn_tagkw(prev) ? &rn_tag : &rn_ord;
+    to = rn_find(set, x) ? rn_renamed(x) : rn_inst_to(x);
+    if (to)
+      rn_span(f, sp, x, to);
+  }
+}
+
+static void rn_pp_spans(RnFile *f, const Tok *x, RnSpans *sp) {
+  size_t n, nm = 1;
+  Tok *sb = lex(x->s + 1, x->len - 1, &n);
+  if (n && tis(&sb[0], "define")) {
+    if (n > 1 && (tis(&sb[1], "module") || tis(&sb[1], "signature")))
+      nm = 2;
+    if (n > nm && sb[nm].kind == T_ID && !rn_skipword(&sb[nm]) && rn_find(&rn_ord, &sb[nm]))
+      rn_span(f, sp, &sb[nm], rn_renamed(&sb[nm]));
+    rn_generic(f, sb, n, nm + 1, sp);
+  } else if (n && (tis(&sb[0], "undef") || tis(&sb[0], "ifdef") || tis(&sb[0], "ifndef") ||
+                   tis(&sb[0], "if") || tis(&sb[0], "elif") || tis(&sb[0], "pragma")))
+    rn_generic(f, sb, n, 1, sp);
+  free(sb);
+}
+
+/* the identifiers in code that refer to the package's names */
+static void rn_occurrences(RnFile *f, RnSpans *sp) {
+  const Tok **p = f->p;
+  size_t np = f->np, i, ns = 0, cs = 0;
+  RnBrace *st = NULL;
+  int pd = 0;
+  for (i = 0; i < np; i++) {
+    const Tok *x = p[i];
+    const Tok *prev = i ? p[i - 1] : NULL;
+    const Tok *next = i + 1 < np ? p[i + 1] : NULL;
+    const RnSet *set;
+    char *to;
+    int tagctx;
+    if (rn_in_exp(f, x))
+      continue;
+    if (rn_attr(x) && next && tp(next, '(')) {
+      /* an attribute's name is not a reference, but the identifiers in its arguments are:
+       * cleanup(fn) names fn */
+      size_t close = rn_close(p, np, i + 1), j;
+      int d = 0;
+      for (j = i + 1; j < close; j++) {
+        char *to;
+        if (tp(p[j], '('))
+          d++;
+        else if (tp(p[j], ')'))
+          d--;
+        else if (d >= 3 && p[j]->kind == T_ID && !rn_kwd(p[j])) {
+          to = rn_find(&rn_ord, p[j]) ? rn_renamed(p[j]) : rn_inst_to(p[j]);
+          if (to)
+            rn_span(f, sp, p[j], to);
+        }
+      }
+      i = close;
+      continue;
+    }
+    if (tp(x, '(') || tp(x, '[')) {
+      pd++;
+      continue;
+    }
+    if (tp(x, ')') || tp(x, ']')) {
+      pd--;
+      continue;
+    }
+    if (tp(x, '{')) {
+      RnBrace b;
+      b.body = prev && (tis(prev, "struct") || tis(prev, "union") ||
+                        (i >= 2 && prev->kind == T_ID &&
+                         (tis(p[i - 2], "struct") || tis(p[i - 2], "union"))));
+      b.pd = pd;
+      PUSH(st, ns, cs, b);
+      continue;
+    }
+    if (tp(x, '}')) {
+      if (ns)
+        ns--;
+      continue;
+    }
+    if (x->kind != T_ID || rn_kwd(x))
+      continue;
+    tagctx = prev && rn_tagkw(prev);
+    set = tagctx ? &rn_tag : &rn_ord;
+    to = rn_find(set, x) ? rn_renamed(x) : rn_inst_to(x);
+    if (!to)
+      continue;
+    if (prev && (rn_isop(prev, ".") || rn_isop(prev, "->"))) {
+      free(to);
+      continue;
+    }
+    if (ns && st[ns - 1].body) {
+      int rel = pd - st[ns - 1].pd;
+      if (rel == 0 && next && (tp(next, ';') || tp(next, ',') || tp(next, '[') || tp(next, ':'))) {
+        free(to);
+        continue;
+      }
+      if (prev && tp(prev, '*') && next && (tp(next, ')') || tp(next, '['))) {
+        free(to);
+        continue;
+      }
+    }
+    if ((prev && tis(prev, "goto")) ||
+        (!tagctx && next && tp(next, ':') && prev &&
+         (tp(prev, ';') || tp(prev, '{') || tp(prev, '}') || tp(prev, ':') ||
+          tis(prev, "else") || tis(prev, "do")))) {
+      free(to);
+      continue;
+    }
+    rn_span(f, sp, x, to);
+  }
+  free(st);
+}
+
+static int rn_by_off(const void *a, const void *b) {
+  const RnSpan *x = a, *y = b;
+  return x->off < y->off ? -1 : x->off > y->off;
+}
+
+/* the file with its names renamed, in out */
+static void rn_write(RnFile *f, RnSpans *sp, Buf *out) {
+  size_t pos = 0, k;
+  if (sp->n)
+    qsort(sp->v, sp->n, sizeof *sp->v, rn_by_off);
+  for (k = 0; k < sp->n; k++) {
+    RnSpan s = sp->v[k];
+    bput(out, f->src + pos, s.off - pos);
+    bputs(out, s.to);
+    pos = s.off + s.len;
+  }
+  bput(out, f->src + pos, f->len - pos);
+}
+
+static int rn_prefix_ok(const char *s) {
+  size_t i;
+  if (!s[0] || !(isalpha((unsigned char)s[0]) || s[0] == '_'))
+    return 0;
+  for (i = 1; s[i]; i++)
+    if (!(isalnum((unsigned char)s[i]) || s[i] == '_'))
+      return 0;
+  return !rn_kwd(&(Tok){.kind = T_ID, .s = s, .len = strlen(s)});
+}
+
+/* Adds the instance a call or alias names: tmpl(a, b) is tmpl_a_b, and its renamed form
+ * uses the renamed arguments, as the hub names instances from the arguments it's given.
+ * The arguments are the tokens p[open+1 .. close-1], one identifier each, or the instance
+ * isn't one. */
+static void rn_add_inst(const Tok **p, size_t tok, size_t open, size_t close,
+                        const char *alias) {
+  Buf pre = {0}, npre = {0};
+  size_t k, a;
+  int nargs = 0;
+  if (alias) {
+    bputs(&pre, alias);
+    bputs(&npre, rn_prefix);
+    bputc(&npre, '_');
+    bputs(&npre, alias);
+  } else {
+    bput(&pre, p[tok]->s, p[tok]->len);
+    bputs(&npre, rn_prefix);
+    bputc(&npre, '_');
+    bput(&npre, p[tok]->s, p[tok]->len);
+  }
+  for (k = open + 1; k < close; k++) {
+    if (tp(p[k], ','))
+      continue;
+    if (p[k]->kind != T_ID)
+      goto none;
+    if (k + 1 < close && !tp(p[k + 1], ','))
+      goto none;
+    if (rn_find(&rn_par, p[k]))
+      goto none;
+    nargs++;
+    if (alias)
+      continue;
+    bputc(&pre, '_');
+    bput(&pre, p[k]->s, p[k]->len);
+    bputc(&npre, '_');
+    if (rn_find(&rn_ord, p[k]) || rn_find(&rn_tag, p[k])) {
+      bputs(&npre, rn_prefix);
+      bputc(&npre, '_');
+    }
+    bput(&npre, p[k]->s, p[k]->len);
+  }
+  if (!nargs && !alias)
+    goto none;
+  for (a = 0; a < rn_ninst; a++)
+    if (!strcmp(rn_inst[a].pre, pre.p))
+      goto none;
+  if (rn_ninst == rn_cinst) {
+    rn_cinst = rn_cinst ? rn_cinst * 2 : 16;
+    rn_inst = xrealloc(rn_inst, rn_cinst * sizeof *rn_inst);
+  }
+  rn_inst[rn_ninst].pre = pre.p;
+  rn_inst[rn_ninst].npre = npre.p;
+  rn_inst[rn_ninst].tmpl = xstrndup(p[tok]->s, p[tok]->len);
+  rn_ninst++;
+  return;
+none:
+  free(pre.p);
+  free(npre.p);
+}
+
+/* the instances of one file's calls and aliases */
+static void rn_instances_in(RnFile *f) {
+  size_t i;
+  for (i = 0; i + 1 < f->np; i++) {
+    if (f->p[i]->kind == T_ID && rn_find(&rn_tmpl, f->p[i]) && tp(f->p[i + 1], '(')) {
+      size_t close = rn_close(f->p, f->np, i + 1);
+      if (close < f->np)
+        rn_add_inst(f->p, i, i + 1, close, NULL);
+    }
+  }
+  for (i = 0; i < f->nt; i++) {
+    size_t n, j;
+    Tok *sb;
+    const Tok **q;
+    if (f->t[i].kind != T_PP)
+      continue;
+    sb = lex(f->t[i].s + 1, f->t[i].len - 1, &n);
+    q = xrealloc(NULL, (n ? n : 1) * sizeof *q);
+    for (j = 0; j < n; j++)
+      q[j] = &sb[j];
+    if (n >= 6 && tis(&sb[0], "define") && sb[1].kind == T_ID && sb[2].kind == T_ID &&
+        rn_find(&rn_tmpl, &sb[2]) && tp(&sb[3], '(')) {
+      size_t close = rn_close(q, n, 3);
+      if (close == n - 1) {
+        char *alias = xstrndup(sb[1].s, sb[1].len);
+        rn_add_inst(q, 2, 3, close, alias);
+        free(alias);
+      }
+    }
+    free(q);
+    free(sb);
+  }
+}
+
+/* the template instances the files name: each call of a template, and each alias
+ * #define NAME tmpl(args), in the files and in their expansions. Run after every name is
+ * known. */
+static void rn_instances(RnFile *fs, size_t nf) {
+  size_t k, e;
+  for (k = 0; k < nf; k++) {
+    rn_instances_in(&fs[k]);
+    for (e = 0; e < fs[k].nexps; e++)
+      rn_instances_in(fs[k].exps[e].ef);
+  }
+}
+
+/* The quoted includes of each file must be files of the package too, since the copy's
+ * declarations have to be renamed with the rest. mod.h is the hub's header, not a file
+ * of the package. */
+static const char *rn_base(const char *path);
+
+static void rn_check_includes(RnFile *fs, const char **names, size_t nf) {
+  size_t k, j;
+  for (k = 0; k < nf; k++) {
+    size_t i;
+    for (i = 0; i < fs[k].nt; i++) {
+      size_t n;
+      Tok *sb;
+      if (fs[k].t[i].kind != T_PP)
+        continue;
+      sb = lex(fs[k].t[i].s + 1, fs[k].t[i].len - 1, &n);
+      if (n >= 2 && tis(&sb[0], "include") && sb[1].kind == T_STR && sb[1].len >= 2 &&
+          sb[1].s[0] == '"') {
+        char *inc = xstrndup(sb[1].s + 1, sb[1].len - 2), *base = (char *)rn_base(inc);
+        int known = !strcmp(base, "mod.h");
+        for (j = 0; j < nf && !known; j++)
+          if (!strcmp(rn_base(names[j]), base))
+            known = 1;
+        if (!known) {
+          Buf dir = {0};
+          FILE *fp;
+          const char *slash = strrchr(names[k], '/');
+          if (slash)
+            bput(&dir, names[k], (size_t)(slash - names[k]) + 1);
+          bputs(&dir, inc);
+          fp = fopen(dir.p, "rb");
+          if (fp) {
+            char msg[512];
+            fclose(fp);
+            snprintf(msg, sizeof msg,
+                     "includes %s, which the package doesn't include: pass it to rename too",
+                     inc);
+            rn_fail(names[k], sb[1].line, msg);
+          }
+          free(dir.p);
+        }
+        free(inc);
+      }
+      free(sb);
+    }
+  }
+}
+
+static const char *rn_base(const char *path) {
+  const char *a = strrchr(path, '/'), *b = strrchr(path, '\\');
+  if (b && (!a || b > a))
+    a = b;
+  return a ? a + 1 : path;
+}
+
+/* automod rename -o outdir PREFIX files...: writes each file with the package's names
+ * prefixed, and outdir/rename.map with every renamed name and its new name */
+static void rn_package(const char *prefix, const char **names, size_t nfiles,
+                       const char *outdir, const char *marker);
+
+static int rename_main(int argc, char **argv) {
+  const char *outdir = NULL, *prefix = NULL;
+  const char **names = NULL;
+  size_t nfiles = 0, cf = 0, i;
+  for (i = 2; i < (size_t)argc; i++) {
+    if (!strcmp(argv[i], "-o") && i + 1 < (size_t)argc)
+      outdir = argv[++i];
+    else if (!prefix)
+      prefix = argv[i];
+    else
+      PUSH(names, nfiles, cf, argv[i]);
+  }
+  if (!outdir || !prefix || !nfiles) {
+    fprintf(stderr, "usage: automod rename -o outdir PREFIX files...\n");
+    return 2;
+  }
+  if (!rn_prefix_ok(prefix)) {
+    fprintf(stderr, "automod: rename: '%s' isn't a valid prefix (an identifier)\n", prefix);
+    return 1;
+  }
+  rn_package(prefix, names, nfiles, outdir, NULL);
+  return 0;
+}
+
+/* exits if a token of f, or of its expansions, is one of the prefixed names cand */
+static void rn_clash_toks(const RnFile *f, const Tok *t, size_t n, const RnSet *cand,
+                          const char *prefix) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    char **hit;
+    if (t[i].kind != T_ID)
+      continue;
+    hit = bsearch(&t[i], cand->v, cand->n, sizeof *cand->v, rn_key_cmp);
+    if (hit) {
+      fprintf(stderr,
+              "automod: rename: '%s' would become '%s', which the package already uses (%s:%d)\n",
+              *hit + strlen(prefix) + 1, *hit, f->path, t[i].line);
+      exit(1);
+    }
+  }
+}
+
+static void rn_clash_in(const RnFile *f, const RnSet *cand, const char *prefix) {
+  size_t i, e;
+  rn_clash_toks(f, f->t, f->nt, cand, prefix);
+  for (i = 0; i < f->nt; i++) {
+    size_t n;
+    Tok *sb;
+    if (f->t[i].kind != T_PP)
+      continue;
+    sb = lex(f->t[i].s + 1, f->t[i].len - 1, &n);
+    rn_clash_toks(f, sb, n, cand, prefix);
+    free(sb);
+  }
+  for (e = 0; e < f->nexps; e++)
+    rn_clash_toks(f->exps[e].ef, f->exps[e].ef->t, f->exps[e].ef->nt, cand, prefix);
+}
+
+static void rn_set_free(RnSet *s) {
+  size_t i;
+  for (i = 0; i < s->n; i++)
+    free(s->v[i]);
+  free(s->v);
+  memset(s, 0, sizeof *s);
+}
+
+/* the renamer's state for one package: the next package starts clean */
+static void rn_reset(void) {
+  size_t i;
+  rn_set_free(&rn_ord);
+  rn_set_free(&rn_tag);
+  rn_set_free(&rn_tmpl);
+  rn_set_free(&rn_par);
+  rn_set_free(&rn_ambig);
+  for (i = 0; i < rn_ninst; i++) {
+    free(rn_inst[i].pre);
+    free(rn_inst[i].npre);
+    free(rn_inst[i].tmpl);
+  }
+  free(rn_inst);
+  rn_inst = NULL;
+  rn_ninst = rn_cinst = 0;
+  free(rn_iord);
+  rn_iord = NULL;
+  for (i = 0; i < rn_ntref; i++)
+    free(rn_tref[i].name);
+  free(rn_tref);
+  rn_tref = NULL;
+  rn_ntref = rn_ctref = 0;
+  if (rn_pp) {
+    free_pp(rn_pp);
+    rn_pp = NULL;
+  }
+}
+
+static void rn_free_all(RnFile *fs, Buf *outs, size_t nf) {
+  size_t k, e;
+  for (k = 0; k < nf; k++) {
+    for (e = 0; e < fs[k].nexps; e++) {
+      RnExp *x = &fs[k].exps[e];
+      free(x->text);
+      free((char *)x->macro);
+      free((char *)fs[k].exps[e].ef->src);
+      free(fs[k].exps[e].ef->t);
+      free(fs[k].exps[e].ef->p);
+      free(fs[k].exps[e].ef);
+    }
+    free(fs[k].exps);
+    free((char *)fs[k].src);
+    free(fs[k].t);
+    free(fs[k].p);
+    free(outs[k].p);
+  }
+  free(fs);
+  free(outs);
+}
+
+/* The copies of one package, written into outdir: each file with its names prefixed, and
+ * rename.map. marker, if not NULL, is appended to each copy as its last line, which keeps
+ * the copy's line numbers. A failure exits, after printing why. */
+static void rn_package(const char *prefix, const char **names, size_t nfiles,
+                       const char *outdir, const char *marker) {
+  size_t k, j;
+  RnFile *fs;
+  Buf *outs;
+  rn_reset();
+  rn_prefix = prefix;
+  fs = calloc(nfiles, sizeof *fs);
+  outs = calloc(nfiles, sizeof *outs);
+  if (!fs || !outs)
+    die("out of memory", NULL);
+  for (k = 0; k < nfiles; k++) {
+    size_t len = 0;
+    char *src = slurp(names[k], &len);
+    if (!src)
+      die("cannot read", names[k]);
+    fs[k].path = names[k];
+    fs[k].src = src;
+    fs[k].len = len;
+    fs[k].t = lex(src, len, &fs[k].nt);
+    fs[k].p = xrealloc(NULL, (fs[k].nt ? fs[k].nt : 1) * sizeof *fs[k].p);
+    fs[k].np = 0;
+    for (j = 0; j < fs[k].nt; j++)
+      if (fs[k].t[j].kind != T_PP)
+        fs[k].p[fs[k].np++] = &fs[k].t[j];
+    for (j = 0; j < k; j++)
+      if (!strcmp(rn_base(names[j]), rn_base(names[k]))) {
+        fprintf(stderr, "automod: rename: %s and %s have the same file name\n", names[j], names[k]);
+        exit(1);
+      }
+  }
+  rn_check_includes(fs, names, nfiles);
+  for (k = 0; k < nfiles; k++)
+    fs[k].top = 1;
+  rn_macros(fs, nfiles);
+  for (k = 0; k < nfiles; k++)
+    rn_collect(&fs[k]);
+  rn_sort(&rn_ord);
+  rn_sort(&rn_tag);
+  rn_sort(&rn_tmpl);
+  rn_sort(&rn_par);
+  for (k = 0; k < rn_ntref; k++)
+    if (!rn_has(&rn_tag, rn_tref[k].name)) {
+      char msg[512];
+      snprintf(msg, sizeof msg,
+               "typedef of struct %s, which the package doesn't define: if the package owns "
+               "it, declare it with 'struct %s;'",
+               rn_tref[k].name, rn_tref[k].name);
+      rn_fail(rn_tref[k].path, rn_tref[k].line, msg);
+    }
+  rn_instances(fs, nfiles);
+  rn_inst_index();
+  {
+    /* a name the package already uses, anywhere in it, would clash with its prefixed form */
+    RnSet cand = {0};
+    for (k = 0; k < rn_ord.n + rn_tag.n; k++) {
+      const RnSet *s = k < rn_ord.n ? &rn_ord : &rn_tag;
+      Buf to = {0};
+      bfmt(&to, "%s_%s", prefix, s->v[k < rn_ord.n ? k : k - rn_ord.n]);
+      PUSH(cand.v, cand.n, cand.c, to.p);
+    }
+    rn_sort(&cand);
+    for (k = 0; k < nfiles; k++)
+      rn_clash_in(&fs[k], &cand, prefix);
+    rn_set_free(&cand);
+  }
+  for (k = 0; k < nfiles; k++) {
+    RnSpans sp = {0};
+    size_t e;
+    rn_occurrences(&fs[k], &sp);
+    for (j = 0; j < fs[k].nt; j++)
+      if (fs[k].t[j].kind == T_PP)
+        rn_pp_spans(&fs[k], &fs[k].t[j], &sp);
+    /* a file-scope macro call becomes its expansion, renamed, and the copy keeps its
+     * line count */
+    for (e = 0; e < fs[k].nexps; e++) {
+      RnExp *x = &fs[k].exps[e];
+      RnSpans esp = {0};
+      RnSpan sx;
+      Buf o = {0};
+      rn_occurrences(x->ef, &esp);
+      rn_write(x->ef, &esp, &o);
+      for (j = 0; j < (size_t)x->nl; j++)
+        bputc(&o, '\n');
+      x->text = o.p ? o.p : xstrdup("");
+      sx.off = x->off;
+      sx.len = x->end - x->off;
+      sx.to = x->text;
+      PUSH(sp.v, sp.n, sp.c, sx);
+      free(esp.v);
+    }
+    rn_write(&fs[k], &sp, &outs[k]);
+    free(sp.v);
+  }
+  for (k = 0; k < nfiles; k++) {
+    Buf path = {0};
+    bfmt(&path, "%s/%s", outdir, rn_base(names[k]));
+    if (marker) {
+      if (outs[k].n && outs[k].p[outs[k].n - 1] != '\n')
+        bputc(&outs[k], '\n');
+      bfmt(&outs[k], "%s\n", marker);
+    }
+    write_str(path.p, &outs[k]);
+    free(path.p);
+  }
+  {
+    Buf m = {0}, path = {0};
+    for (k = 0; k < rn_ord.n; k++)
+      bfmt(&m, "ord %s %s_%s\n", rn_ord.v[k], prefix, rn_ord.v[k]);
+    for (k = 0; k < rn_tag.n; k++)
+      bfmt(&m, "tag %s %s_%s\n", rn_tag.v[k], prefix, rn_tag.v[k]);
+    for (k = 0; k < nfiles; k++)
+      for (j = 0; j < fs[k].nexps; j++)
+        bfmt(&m, "expand %s %d %d %s\n", rn_base(fs[k].exps[j].path), fs[k].exps[j].line,
+             fs[k].exps[j].endline, fs[k].exps[j].macro);
+    for (k = 0; k < rn_ninst; k++) {
+      size_t j, tl = strlen(rn_inst[k].tmpl);
+      Buf pf = {0};
+      bfmt(&m, "ord %s %s\n", rn_inst[k].pre, rn_inst[k].npre);
+      /* the template's operations are a run of rn_ord, from its first name with prefix tmpl_ */
+      bputs(&pf, rn_inst[k].tmpl);
+      bputc(&pf, '_');
+      for (j = rn_lower(&rn_ord, pf.p, tl + 1); j < rn_ord.n; j++) {
+        const char *nm = rn_ord.v[j];
+        if (strncmp(nm, pf.p, tl + 1))
+          break;
+        bfmt(&m, "ord %s_%s %s_%s\n", rn_inst[k].pre, nm + tl + 1, rn_inst[k].npre, nm + tl + 1);
+      }
+      free(pf.p);
+    }
+    bfmt(&path, "%s/rename.map", outdir);
+    write_str(path.p, &m);
+    free(path.p);
+    free(m.p);
+  }
+  rn_free_all(fs, outs, nfiles);
+}
+
+/* ---------- vendoring: vendor.PREFIX=DIR in automod.conf ----------
+ * The project uses a package at DIR through renamed copies of its .c and .h files, written
+ * to .cmod/vendor/PREFIX/. The copies are regenerated on every run, so an edit to the
+ * package reaches the next run. Each copy ends with a marker line, which is how a later run
+ * knows a file is a copy it may replace or remove. The package's own automod.conf isn't read:
+ * the project's settings apply to its copies. */
+#define VENDOR_MARK "automod: vendored from "
+
+static int path_exists(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f)
+    return 0;
+  fclose(f);
+  return 1;
+}
+
+static int vendor_marked(const char *path) {
+  size_t n = 0;
+  char *t = slurp(path, &n);
+  int r;
+  if (!t)
+    return 0;
+  r = strstr(t, VENDOR_MARK) != NULL;
+  free(t);
+  return r;
+}
+
+static int vendor_cmp(const void *a, const void *b) {
+  return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static int vendor_is_src(const char *name) {
+  size_t L = strlen(name);
+  return (L > 2 && !strcmp(name + L - 2, ".c")) || (L > 2 && !strcmp(name + L - 2, ".h"));
+}
+
+static int vendor_in(char **v, size_t n, const char *s) {
+  size_t i;
+  for (i = 0; i < n; i++)
+    if (!strcmp(v[i], s))
+      return 1;
+  return 0;
+}
+
+/* a project's vendored prefixes must not be written into by anything else: a file in the
+ * folder that isn't a copy is the user's, and the run stops rather than replace it */
+static void vendor_remove_stale(const char *dir, char **keep, size_t nkeep) {
+  size_t n, i;
+  char **names = dir_names(dir, &n);
+  for (i = 0; i < n; i++) {
+    char *path;
+    if (!vendor_is_src(names[i]) || vendor_in(keep, nkeep, names[i]))
+      continue;
+    path = join(dir, names[i]);
+    if (vendor_marked(path))
+      remove(path);
+    free(path);
+  }
+  free_names(names, n);
+}
+
+/* Writes the copies of every vendored package under confdir, and returns the copies' .c
+ * paths, which the hub compiles with the project. A package that can't be renamed stops the
+ * run, as rename does. */
+static void vendor_refresh(const char *confdir, char ***paths, size_t *np, size_t *cp) {
+  Buf root = {0};
+  size_t v, i, n;
+  char **prefixes = NULL;
+  size_t nprefix = 0, cprefix = 0;
+  bfmt(&root, "%s/.cmod/vendor", confdir);
+  for (v = 0; v < g_nvendor; v++) {
+    Vendor *V = &g_vendor[v];
+    char *dir = join(confdir, V->dir);
+    char **names = dir_names(dir, &n), **up = NULL, *outdir_s, *marker_s;
+    size_t nsrc = 0, k, cs = 0;
+    Buf outdir = {0}, marker = {0};
+    const char **upstream;
+    for (i = 0; i < n; i++)
+      if (vendor_is_src(names[i]))
+        PUSH(up, nsrc, cs, xstrdup(names[i]));
+    if (!nsrc) {
+      fprintf(stderr, "automod: vendor folder %s is missing, or has no .c or .h files\n", V->dir);
+      exit(1);
+    }
+    qsort(up, nsrc, sizeof *up, vendor_cmp);
+    upstream = xrealloc(NULL, nsrc * sizeof *upstream);
+    for (k = 0; k < nsrc; k++) {
+      char *src = join(dir, up[k]);
+      upstream[k] = src;
+    }
+    bfmt(&outdir, "%s/%s", root.p, V->prefix);
+    outdir_s = outdir.p;
+    bfmt(&marker, "/* %s%s as %s, generated: do not edit */", VENDOR_MARK, V->dir, V->prefix);
+    marker_s = marker.p;
+    for (k = 0; k < nsrc; k++) {
+      char *target = join(outdir_s, up[k]);
+      if (path_exists(target) && !vendor_marked(target)) {
+        fprintf(stderr,
+                "automod: %s is yours, not a vendored copy; move it, or change the prefix of %s\n",
+                target, V->dir);
+        exit(1);
+      }
+      free(target);
+    }
+    rn_package(V->prefix, upstream, nsrc, outdir_s, marker_s);
+    {
+      /* the package's folder, so the editor can send a definition back to the package */
+      Buf fp = {0}, fb = {0};
+      char *origin = abs_path(confdir, V->dir);
+      char *norm = normpath(origin);
+      bfmt(&fp, "%s/from", outdir_s);
+      bfmt(&fb, "%s\n", norm);
+      write_str(fp.p, &fb);
+      free(fp.p);
+      free(fb.p);
+      free(origin);
+      free(norm);
+    }
+    vendor_remove_stale(outdir_s, up, nsrc);
+    for (k = 0; k < nsrc; k++) {
+      if (strlen(up[k]) > 2 && !strcmp(up[k] + strlen(up[k]) - 2, ".c")) {
+        char *copy = join(outdir_s, up[k]);
+        PUSH(*paths, *np, *cp, copy);
+      }
+      free((char *)upstream[k]);
+    }
+    free(upstream);
+    for (k = 0; k < nsrc; k++)
+      free(up[k]);
+    free(up);
+    free_names(names, n);
+    free(dir);
+    free(outdir.p);
+    free(marker.p);
+    PUSH(prefixes, nprefix, cprefix, xstrdup(V->prefix));
+  }
+  /* a folder for a prefix the config no longer names: its copies go, and so does its map */
+  {
+    char **subs = dir_names(root.p, &n);
+    for (i = 0; i < n; i++) {
+      Buf sub = {0};
+      char **files;
+      size_t nf, j;
+      if (vendor_in(prefixes, nprefix, subs[i]))
+        continue;
+      bfmt(&sub, "%s/%s", root.p, subs[i]);
+      files = dir_names(sub.p, &nf);
+      for (j = 0; j < nf; j++) {
+        Buf f = {0};
+        bfmt(&f, "%s/%s", sub.p, files[j]);
+        if (vendor_is_src(files[j]) && vendor_marked(f.p)) {
+          remove(f.p);
+          /* the copies are gone, so the map and the origin that described them go too */
+          Buf map = {0}, from = {0};
+          bfmt(&map, "%s/rename.map", sub.p);
+          remove(map.p);
+          bfmt(&from, "%s/from", sub.p);
+          remove(from.p);
+          free(map.p);
+          free(from.p);
+        }
+        free(f.p);
+      }
+      free_names(files, nf);
+      free(sub.p);
+    }
+    free_names(subs, n);
+  }
+  for (i = 0; i < nprefix; i++)
+    free(prefixes[i]);
+  free(prefixes);
+  free(root.p);
 }
 
 int main(int argc, char **argv) {
@@ -6882,6 +8461,8 @@ int main(int argc, char **argv) {
   cmd = argv[1];
   if (!strcmp(cmd, "lsp"))
     return lsp_main(argc, argv);
+  if (!strcmp(cmd, "rename"))
+    return rename_main(argc, argv);
   if (argc < 3)
     usage();
   for (; i < argc && argv[i][0] == '-' && argv[i][1];) {
@@ -6963,6 +8544,25 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (!strcmp(cmd, "hub")) {
+    /* the project's own modules can't carry a vendored prefix: the copies' names would clash.
+     * With no vendor lines, this still removes the copies of a prefix that was dropped. */
+    char **vp = NULL;
+    size_t nvp = 0, cvp = 0, j;
+    for (k = 0; k < n; k++)
+      if (ms[k].modname && vendor_clash(ms[k].modname)) {
+        fprintf(stderr, "automod: module %s has the prefix of vendor %s: rename the module\n",
+                ms[k].modname, vendor_clash(ms[k].modname));
+        exit(1);
+      }
+    vendor_refresh(".", &vp, &nvp, &cvp);
+    for (j = 0; j < nvp; j++) {
+      Mod m = load(vp[j], nroot);
+      PUSH(ms, n, c, m);
+      free(vp[j]);
+    }
+    free(vp);
+  }
   if (!strcmp(cmd, "hub")) {
     char *gd = source_dir(out);
     expand_templates(&ms, &n, &c, gd, nroot);

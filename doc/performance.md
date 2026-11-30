@@ -29,6 +29,21 @@ Compile time per instance is 0.7 ms inline and 3.8 ms as a separate file, for te
 
 The hub's time grows faster than linearly in the number of functor applications. A file that imports a template imports every instance of it, so the import count is files times instances. In an earlier run, 200 applications took 57 ms, 400 took 180 ms, and 800 took 650 ms, and the imports made `deps.mk` 12.8 MB at 800. Changing that means a dependency per template instead of per instance, which changes what the build rebuilds, so it's a design decision and not a speedup.
 
+## Vendored packages
+
+`bench/rename.py` builds a package of N files, one module per file, with a template that every file instantiates, and times the vendor path. Measured on the same machine as the rest of this page, median of three runs:
+
+| files | lines | `automod rename` | hub on the copies | hub with `vendor.PREFIX=DIR` | vendor cost |
+|---|---|---|---|---|---|
+| 50 | 791 | 6 ms | 7 ms | 12 ms | 5 ms |
+| 200 | 3,191 | 24 ms | 59 ms | 79 ms | 20 ms |
+| 500 | 7,991 | 63 ms | 308 ms | 366 ms | 58 ms |
+| 1000 | 15,991 | 132 ms | 1,174 ms | 1,309 ms | 135 ms |
+
+The renamer is linear: about 0.13 ms per file. The vendor cost is the renamer plus writing the copies. The hub on the copies is the same work as a project that doesn't vendor, and it's where the time is at large sizes. Each file imports the template, so it sees all of its instances, and the build file gets one dependency per instance per file. At 1000 files, `deps.mk` is the largest output and most of the hub's time. Collapsing those dependencies into one file per template would fix it, but it changes what the build files name, so it's a separate decision.
+
+Run `python3 bench/rename.py --files 50,200,500,1000` to reproduce. `bench/results/vendor.json` has the raw numbers.
+
 ## Memory
 
 The peak memory of one `cc -O2` process for the functor project, 403 modules with inline instances:

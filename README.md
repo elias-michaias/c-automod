@@ -107,6 +107,7 @@ For the editor, see [Editor](doc/editor.md): the server rewrites `mod.h` as you 
 | [**Building**](doc/build.md) | The build tools, rebuilds, and unity builds |
 | [**Editor**](doc/editor.md) | Setup, live headers, go-to-definition, diagnostics, troubleshooting |
 | [**Configuration**](doc/config.md) | Every `automod.conf` key, the commands, and the flags |
+| [**Vendored packages**](doc/vendor.md) | Using another automod package from source, with your own prefix |
 | [**Performance**](doc/performance.md) | Hub, editor, memory, and unity measurements |
 
 ## Examples

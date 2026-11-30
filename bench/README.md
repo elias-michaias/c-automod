@@ -11,6 +11,7 @@ python3 bench/features.py --unity on  # compile unity/group<k>.c instead of each
 python3 bench/report.py run.json          # Markdown: each scenario, and inline against source
 python3 bench/hub.py                      # plain modules: wall time per mode, header size, --verify
 python3 bench/lsp.py                      # plain modules in the language server: edits, go-to-definition
+python3 bench/rename.py --files 50,200,500  # the vendor path: the renamer, and the hub with a vendored package
 ```
 
 `make test-bench` runs `features.py` and `report.py` at a tiny size, so they stay working. It's part of `make check`.
@@ -62,6 +63,10 @@ Both accept `--sizes`, `--decls` (functions per module), `--exe`, and `--json`.
 ## Template modes
 
 Scenarios with instances run in both template modes: `templates=inline` (instance code in `mod.h`, each file that sees an instance compiles its copy) and `templates=source` (each instance is `gen/<name>.c`, compiled once). Use `--templates inline|source` to run one. The report's last section per scenario gives source divided by inline, so 1.00 is no difference.
+
+## rename.py: the vendor path
+
+`rename.py` builds a package of N files, where each file declares a module, a struct, a file-scope macro call, and functions that call the previous file's. File 0 is a template, and every other file instantiates it, so the package has N-1 instances. It reports the time of `automod rename` on the package, of `automod hub` on the copies as local files, and of `automod hub` in a project that vendors the package. The difference between the last two is what the vendor step adds.
 
 ## Results
 
