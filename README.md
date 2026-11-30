@@ -1,6 +1,7 @@
 <p align="center">
   <h1 align="center">c-automod</h1>
-  <p align="center">A module system for C. Forget about forward declarations, include order, and package collisions. Stop missing out on encapsulation, generics, interfaces, and module composition.</p>
+  <p align="center">A module system for C.</p>
+  <p align="center">Forget about forward declarations, include order, and package collisions. Stop missing out on encapsulation, generics, interfaces, and module composition.</p>
 </p>
 
 <p align="center">
