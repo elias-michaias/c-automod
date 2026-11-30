@@ -4,6 +4,7 @@ name answers go-to-definition with its source line, and an unsaved edit to a fun
 template reaches the header and the definition. Runs in scratch copies of the fixtures."""
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
+from lspuri import from_uri
 
 repo = Path(__file__).resolve().parent.parent
 exe = str(repo / ('automod.exe' if os.name == 'nt' else 'automod'))
@@ -61,7 +62,7 @@ class Server:
                                                     'position': {'line': ln, 'character': col}})
         if not got:
             return None
-        path = Path(got['uri'][len('file://'):])
+        path = Path(from_uri(got['uri']))
         return path.name, got['range']['start']['line'], path.read_text()
 
     def close(self):

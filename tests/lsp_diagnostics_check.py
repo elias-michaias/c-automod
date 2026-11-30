@@ -5,6 +5,7 @@ output doesn't match its signature. Each is published as an automod diagnostic o
 of the error, and a fixed file's diagnostics are cleared."""
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
+from lspuri import same_file
 
 repo = Path(__file__).resolve().parent.parent
 exe = str(repo / ('automod.exe' if os.name == 'nt' else 'automod'))
@@ -63,7 +64,7 @@ class Server:
         uri = (self.root / name).as_uri()
         last = None
         for m in self.notes:
-            if m.get('method') == 'textDocument/publishDiagnostics' and m['params']['uri'] == uri:
+            if m.get('method') == 'textDocument/publishDiagnostics' and same_file(m['params']['uri'], uri):
                 last = m['params']['diagnostics']
         return last
 

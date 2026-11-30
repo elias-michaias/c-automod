@@ -4,6 +4,7 @@ template reaches its instances, and definitions of instance names point at the
 template, not at a generated file. Runs in a scratch copy of tests/lsp_param."""
 import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
+from lspuri import from_uri
 
 
 def header_text(mod_h):
@@ -70,7 +71,7 @@ def expect(label, got, want_file, want_text, text_of):
         failures.append(label + ': no definition')
         print(f'FAIL {label}: no definition')
         return
-    path = got['uri'][len('file://'):]
+    path = from_uri(got['uri'])
     line = got['range']['start']['line']
     src_line = text_of(os.path.basename(path)).split('\n')[line]
     ok = path.endswith(want_file) and want_text in src_line

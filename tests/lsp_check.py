@@ -2,6 +2,7 @@
 """Drives `automod lsp` over stdio and checks definitions skip mod.h,
 and that unsaved buffers are used when the header is regenerated."""
 import json, os, subprocess, sys, tempfile
+from lspuri import from_uri, to_uri
 
 
 def header_text(mod_h):
@@ -60,7 +61,7 @@ def sync():
     call('$/sync', None)
 
 def uri(rel):
-    return 'file://' + os.path.join(repo, rel)
+    return to_uri(os.path.join(repo, rel))
 
 def find_line(text, needle):
     return next(i for i, l in enumerate(text.split('\n')) if needle in l)
@@ -80,17 +81,17 @@ def expect(label, got, want_file, want_text):
         return
     target = got['uri']
     line = got['range']['start']['line']
-    path = target[len('file://'):]
+    path = from_uri(target)
     text = next((t for k, t in unsaved.items() if path.endswith(k)), None)
     if text is None:
         text = open(path).read()
     src = text.split('\n')[line]
     ok = target.endswith(want_file) and want_text in src and 'mod.h' not in target
-    print(f"{'ok  ' if ok else 'FAIL'} {label}: {os.path.relpath(target[len('file://'):], repo)}:{line + 1}")
+    print(f"{'ok  ' if ok else 'FAIL'} {label}: {os.path.relpath(from_uri(target), repo)}:{line + 1}")
     if not ok:
         failures.append(label)
 
-init = call('initialize', {'processId': None, 'rootUri': 'file://' + repo, 'capabilities': {}})
+init = call('initialize', {'processId': None, 'rootUri': to_uri(repo), 'capabilities': {}})
 assert init and init['capabilities']['definitionProvider'], init
 notify('initialized', {})
 assert os.path.exists(out), 'header was not generated'
