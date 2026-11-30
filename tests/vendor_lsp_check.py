@@ -128,6 +128,16 @@ try:
     res = s.definition('app.c', 'lib_vec_int_push')
     check('a missing vendored folder leaves the server answering',
           s.proc.poll() is None and len(res) == 1)
+    # a project whose automod.conf is wrong: its error is reported, and the server goes on
+    bad = root / 'badconf'
+    bad.mkdir()
+    (bad / 'automod.conf').write_text('out=mod.h\nbuild=gradle\n')
+    (bad / 'own.c').write_text('#define module own\n#include "mod.h"\nint own_f(void) { return 1; }\n')
+    s = Server(root)
+    s.open('badconf/own.c')
+    s.open('app.c')
+    res = s.definition('app.c', 'lib_vec_int_push')
+    check('a bad automod.conf leaves the server answering', s.proc.poll() is None and len(res) == 1)
     s.close()
 finally:
     shutil.rmtree(work, ignore_errors=True)

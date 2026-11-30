@@ -131,7 +131,7 @@ static void die(const char *m, const char *a) {
   fprintf(stderr, "automod: %s%s%s\n", m, a ? ": " : "", a ? a : "");
   if (g_fail_armed)
     longjmp(g_fail_jb, 1);
-  exit(1);
+  automod_bail();
 }
 static void *xrealloc(void *p, size_t n) {
   p = realloc(p, n ? n : 1);
@@ -895,7 +895,7 @@ static void fail_path(const char *path, int line, const char *msg) {
     record_diag(path, line, msg);
   if (g_fail_armed)
     longjmp(g_fail_jb, 1);
-  exit(1);
+  automod_bail();
 }
 
 static void fail_at(const Mod *m, int line, const char *msg) {
@@ -2601,7 +2601,7 @@ static void reject_templates(const Mod *ms, size_t n) {
     if (ms[i].npar) {
       fprintf(stderr, "automod: %s: parametric modules need 'automod hub' or 'automod lsp'\n",
               ms[i].path);
-      exit(1);
+      automod_bail();
     }
 }
 
@@ -5205,7 +5205,7 @@ static void write_build_files(const Edges *E, const char *dir, const char *hdr) 
         fprintf(stderr,
                 "automod: %s is yours, not automod's, so it isn't replaced; move it, or leave %s out of build=\n",
                 path.p, F[f].format);
-        exit(1);
+        automod_bail();
       }
     }
     free(path.p);
@@ -5259,7 +5259,7 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
       if (ms[i].fid && ms[k].fid && !strcmp(ms[i].fid, ms[k].fid)) {
         fprintf(stderr, "automod: fileid '%s' is used by both %s and %s\n",
                 ms[i].fid, ms[i].path, ms[k].path);
-        exit(1);
+        automod_bail();
       }
   for (first = 0; first < n && !ms[first].modname; first++)
     if (!ms[first].signame)
@@ -6578,6 +6578,26 @@ static char *project_root_of(const Lsp *L, const char *path) {
   return xstrdup(L->root);
 }
 
+/* A project's config, read for discovery. A bad value stops the build, not the server: the
+ * error is reported, and the project's settings are the defaults. The build reads the
+ * config again and reports it there. */
+static char *lsp_load_conf(Lsp *L, const char *root) {
+  char *volatile co = NULL;
+  volatile int ok = 0;
+  conf_reset(L->td_given);
+  if (setjmp(g_fail_jb) == 0) {
+    g_fail_armed = 1;
+    co = load_conf(root, L->out_given, L->td_given);
+    ok = 1;
+  }
+  g_fail_armed = 0;
+  if (!ok) {
+    conf_reset(L->td_given);
+    co = NULL;
+  }
+  return co;
+}
+
 /* the project rooted at root, made the first time one of its files is opened */
 static Proj *lsp_proj_for_root(Lsp *L, const char *root) {
   size_t k;
@@ -6595,8 +6615,7 @@ static Proj *lsp_proj_for_root(Lsp *L, const char *root) {
     die("out of memory", NULL);
   L->projs[L->nprojs++] = p;
   p->root = xstrdup(root);
-  conf_reset(L->td_given);
-  co = load_conf(root, L->out_given, L->td_given);
+  co = lsp_load_conf(L, root);
   p->out = abs_path(root, L->cli_out ? L->cli_out : co ? co : ".cmod/mod.h");
   free(co);
   scan_c(root, &p->files, &p->nfiles, &p->cfiles, 1);
@@ -6783,14 +6802,14 @@ static void set_build(const char *list) {
       fprintf(stderr,
               "automod: automod.conf: bad build value: %s (make, ninja, cmake, json, meson, or just)\n",
               name);
-      exit(1);
+      automod_bail();
     }
     free(name);
     p = *e ? e + 1 : e;
   }
   if (!bits) {
     fprintf(stderr, "automod: automod.conf: build needs one or more of make, ninja, cmake, json, meson, just\n");
-    exit(1);
+    automod_bail();
   }
   g_build = bits;
 }
@@ -6843,7 +6862,7 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
         if (td < 0) {
           fprintf(stderr, "automod: automod.conf: bad typedefs value: %s (expand, c11, or forbid)\n",
                   val);
-          exit(1);
+          automod_bail();
         }
         if (!td_given)
           g_typedefs = td;
@@ -6859,7 +6878,7 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
         else {
           fprintf(stderr, "automod: automod.conf: bad templates value: %s (inline or source)\n",
                   val);
-          exit(1);
+          automod_bail();
         }
       } else if (!strcmp(key, "unity")) {
         if (!strcmp(val, "off"))
@@ -6868,7 +6887,7 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
           g_unity = UNITY_ON;
         else {
           fprintf(stderr, "automod: automod.conf: bad unity value: %s (off or on)\n", val);
-          exit(1);
+          automod_bail();
         }
       } else if (!strcmp(key, "unity_group")) {
         char *end = NULL;
@@ -6876,7 +6895,7 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
         if (!val[0] || *end) {
           fprintf(stderr, "automod: automod.conf: bad unity_group value: %s (a number; 0 for all)\n",
                   val);
-          exit(1);
+          automod_bail();
         }
         g_unity_group = (size_t)v;
       } else if (!strcmp(key, "unity_exclude")) {
@@ -6888,7 +6907,7 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
       } else if (!strcmp(key, "vendor")) {
         fprintf(stderr, "automod: automod.conf: a package is vendor.PREFIX=DIR, e.g. "
                         "vendor.lib=./vendor/foo\n");
-        exit(1);
+        automod_bail();
       } else if (!strcmp(key, "cc")) {
         free(g_cc);
         g_cc = val;
@@ -6904,7 +6923,7 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
           g_fragments = FRAG_ON;
         else {
           fprintf(stderr, "automod: automod.conf: bad fragments value: %s (off or on)\n", val);
-          exit(1);
+          automod_bail();
         }
       } else if (!strcmp(key, "dispatch")) {
         if (!strcmp(val, "off"))
@@ -6916,7 +6935,7 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
         else {
           fprintf(stderr, "automod: automod.conf: bad dispatch value: %s (off, c11, or builtin)\n",
                   val);
-          exit(1);
+          automod_bail();
         }
       } else {
         fprintf(stderr, "automod: automod.conf: unknown key: %s\n", key);
@@ -8571,7 +8590,7 @@ int main(int argc, char **argv) {
       if (ms[k].modname && vendor_clash(ms[k].modname)) {
         fprintf(stderr, "automod: module %s has the prefix of vendor %s: rename the module\n",
                 ms[k].modname, vendor_clash(ms[k].modname));
-        exit(1);
+        automod_bail();
       }
     vendor_refresh(".", &vp, &nvp, &cvp);
     for (j = 0; j < nvp; j++) {
