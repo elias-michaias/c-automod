@@ -1,8 +1,8 @@
 #define module store
 #define import (Table, IntOrd, Name, Label)
-#define export (Names, Labels)
 #define Names Table(IntOrd, Name)
 #define Labels Table(IntOrd, Label)
+#define export (Names, Labels)
 #include "mod.h"
 
 int store_names(char *buf, int n) {

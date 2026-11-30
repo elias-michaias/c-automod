@@ -252,7 +252,7 @@ int app_count(void) {
 
 `#define IntSet Set(IntOrd)` names the instance, so its symbols are `IntSet_insert` and `IntSet_t`. Without a name, `Set(IntOrd)` is `Set_IntOrd`. Two names for one call give two separate instances, and a name can't be used for two different calls. The name is also a macro, so a bare `IntSet` in code means `Set(IntOrd)`.
 
-The name can be defined above or below `#include "mod.h"`. Above it, the module line, the imports, and the instances of what it applies sit together, and the export above can name an instance defined below it.
+The name can be defined above or below `#include "mod.h"`, and an export can name an instance defined below it. The usual order is the module line, the imports, the instances, the export, then the include, so each line refers to what is already defined.
 
 The call checks its argument. `Set(Other)` reports which function is missing, at the call. The instance imports its arguments, so a file that imports only `(Set)` still sees `IntOrd`. The file that calls a functor imports it: `#define import (Set)`.
 

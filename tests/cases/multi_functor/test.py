@@ -32,10 +32,12 @@ def run(p):
     p.check(text.count('len += Label_show(&p->val') == 1, 'Labels should call Label_show once')
     p.check(text.count('IntOrd_compare(&(*p)->key') >= 2, 'both should compare with IntOrd_compare')
 
-    # the instances are named above the include, and the export can come before them
+    # the instances are named above the export and the include, so the export names what exists
     store = p.read('store.c')
-    p.check(store.index('#define Names') < store.index('#include'), 'Names should be defined above the include')
-    p.check(store.index('#define export') < store.index('#define Names'), 'the export should be above the instances')
+    p.check(store.index('#define Names') < store.index('#define export'),
+            'the instances should be named above the export')
+    p.check(store.index('#define export') < store.index('#include'),
+            'the export should be above the include')
 
     # the export names the instances, and app sees them through store alone
     p.write('pick.c', OK_PICK)
