@@ -507,6 +507,9 @@ typedef struct {
   char *modname; /* from "#define module X" */
   char **imp;
   size_t nimp, cimp; /* from "#define import (a, b)" */
+  char **exp; /* from "#define export (a, b)": the imports this module passes on */
+  size_t nexp, cexp;
+  int expline;
   Alias *al;
   size_t nal, cal; /* scalar typedefs expanded in --typedefs=expand */
   char *fid; /* from "#define fileid <name>" */
@@ -975,6 +978,14 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
 
 /* Skips whitespace in a directive's text, from r up to e. A backslash at the end of a line
  * continues the directive, so it counts as a space; with comma, so does a comma. */
+/* A name in a directive is one identifier: a dot after it means a submodule path, which isn't
+ * supported yet, and is an error rather than a silent truncation of the name. */
+static void no_dots(const Mod *m, int line, const char *r, const char *e) {
+  if (r < e && *r == '.')
+    fail_at(m, line, "a module name is one identifier: dotted submodules (foo.bar) aren't "
+                     "supported yet; name it foo_bar");
+}
+
 static const char *dir_skip(const char *r, const char *e, int comma) {
   for (;;) {
     if (r + 1 < e && r[0] == '\\' && r[1] == '\n')
@@ -1121,6 +1132,7 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         r++;
       if (r == s2)
         fail_at(m, k->line, "#define signature needs a name");
+      no_dots(m, k->line, r, e);
       if (m->modname || m->signame)
         fail_at(m, k->line, "a file is either a module or a signature, not both");
       if (r - s2 == 4 && !memcmp(s2, "type", 4))
@@ -1135,6 +1147,7 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         r++;
       if (r > s2 && !m->modname) {
         m->modname = xstrndup(s2, (size_t)(r - s2));
+        no_dots(m, k->line, r, e);
         module_head(m, k, r, e);
       }
     } else if (nl == strlen(g_iname) && !memcmp(q, g_iname, nl)) {
@@ -1153,10 +1166,32 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
           char *nm = xstrndup(s2, (size_t)(r - s2));
           PUSH(m->imp, m->nimp, m->cimp, nm);
         } else if (r < e && *r != ')') {
+          no_dots(m, k->line, r, e);
           if (*r == '(')
             fail_at(m, k->line, "import takes module names: an instance needs no import, "
                               "write vec(int) where you use it");
           r++;
+        }
+      }
+    } else if (nl == 6 && !memcmp(q, "export", 6)) {
+      if (!m->expline)
+        m->expline = k->line;
+      r = ne;
+      while (r < e && *r != '(')
+        r++;
+      if (r < e)
+        r++;
+      while (r < e && *r != ')') {
+        const char *s2;
+        r = dir_skip(r, e, 1);
+        s2 = r;
+        while (r < e && idchar((unsigned char)*r))
+          r++;
+        if (r > s2) {
+          PUSH(m->exp, m->nexp, m->cexp, xstrndup(s2, (size_t)(r - s2)));
+        } else if (r < e && *r != ')') {
+          no_dots(m, k->line, r, e);
+          fail_at(m, k->line, "export takes module names: #define export (a, b)");
         }
       }
     } else if (nl == 8 && !memcmp(q, "instance", 8)) {
@@ -1776,7 +1811,8 @@ static void define_macro(Pp *pp, const Tok *dt, size_t dn) {
   size_t bi = 1, i;
   if (dn == 0 || dt[0].kind != T_ID)
     return;
-  if (name_is(&dt[0], g_mname) || name_is(&dt[0], g_iname) || name_is(&dt[0], "fileid"))
+  if (name_is(&dt[0], g_mname) || name_is(&dt[0], g_iname) || name_is(&dt[0], "fileid") ||
+      name_is(&dt[0], "export"))
     return;
   m = calloc(1, sizeof *m);
   if (!m)
@@ -2637,6 +2673,82 @@ static int is_functor(const Mod *m) {
   return 0;
 }
 
+static int in_list_c(const char **v, size_t n, const char *s) {
+  size_t i;
+  for (i = 0; i < n; i++)
+    if (!strcmp(v[i], s))
+      return 1;
+  return 0;
+}
+
+/* The modules f sees: its imports, then what those export, transitively. The first
+ * f->nimp are its imports, as written. */
+static const char **visible_names(const Mod *ms, size_t n, const Mod *f, size_t *cnt) {
+  const char **v = NULL;
+  size_t c = 0, p, x, k;
+  *cnt = 0;
+  for (k = 0; k < f->nimp; k++)
+    PUSH(v, *cnt, c, f->imp[k]);
+  for (p = 0; p < *cnt; p++)
+    for (x = 0; x < n; x++) {
+      if (!ms[x].modname || strcmp(ms[x].modname, v[p]))
+        continue;
+      for (k = 0; k < ms[x].nexp; k++)
+        if (!in_list_c(v, *cnt, ms[x].exp[k]))
+          PUSH(v, *cnt, c, ms[x].exp[k]);
+    }
+  return v;
+}
+
+/* A module's import or export list, with each template replaced by its instances. */
+static void expand_names(Mod *ms, size_t n, char ***lp, size_t *np, size_t *cp) {
+  char **ni = NULL;
+  size_t nni = 0, cni = 0, x, j;
+  for (x = 0; x < *np; x++) {
+    long ti = find_module(ms, n, (*lp)[x]);
+    if (ti >= 0 && ms[ti].npar) {
+      for (j = 0; j < n; j++)
+        if (ms[j].is_inst && !strcmp(ms[j].tmpl, (*lp)[x]))
+          PUSH(ni, nni, cni, xstrdup(ms[j].modname));
+    } else
+      PUSH(ni, nni, cni, xstrdup((*lp)[x]));
+  }
+  *lp = ni;
+  *np = nni;
+  *cp = cni;
+}
+
+/* An export must be one of the module's imports, and only a module exports: not a
+ * template (import it where it's used) and not a signature. Runs before the imports are
+ * expanded, so the names are as written. */
+static void check_exports(const Mod *ms, size_t n) {
+  size_t i, k, x;
+  for (i = 0; i < n; i++) {
+    const Mod *m = &ms[i];
+    if (!m->nexp)
+      continue;
+    if (m->signame)
+      fail_at(m, m->expline, "a signature can't export: #define export is for a module");
+    if (!m->modname)
+      fail_at(m, m->expline, "#define export needs a #define module in the same file");
+    if (m->npar)
+      fail_at(m, m->expline, "a template can't export: import it and export it from the "
+                             "module that uses it");
+    for (k = 0; k < m->nexp; k++) {
+      int imported = 0;
+      char msg[256];
+      for (x = 0; x < m->nimp; x++)
+        if (!strcmp(m->imp[x], m->exp[k]))
+          imported = 1;
+      if (!imported) {
+        snprintf(msg, sizeof msg, "export of %s needs #define import (%s)", m->exp[k],
+                 m->exp[k]);
+        fail_at(m, m->expline, msg);
+      }
+    }
+  }
+}
+
 static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gendir,
                              const char *root) {
   size_t i, q, nreq = 0, creq = 0;
@@ -2810,9 +2922,13 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
     char msg[512];
     size_t x;
     int imported = 0;
-    for (x = 0; x < f->nimp; x++)
-      if (!strcmp(f->imp[x], (*msp)[req[q].tmpl].modname) || !strcmp(f->imp[x], req[q].name))
+    const char **vis;
+    size_t nv;
+    vis = visible_names(*msp, *np, f, &nv);
+    for (x = 0; x < nv; x++)
+      if (!strcmp(vis[x], (*msp)[req[q].tmpl].modname) || !strcmp(vis[x], req[q].name))
         imported = 1;
+    free(vis);
     if (f->is_inst && !strcmp(f->tmpl, (*msp)[req[q].tmpl].modname))
       imported = 1; /* an instance calls its own template: that is its own macro */
     if (!imported) {
@@ -2822,25 +2938,14 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
     }
   }
 
+  check_exports(*msp, *np);
   /* importing a template means importing each of its instances */
   for (i = 0; i < *np; i++) {
     Mod *ms = *msp;
-    char **ni = NULL;
-    size_t x, j, nni = 0, cni = 0;
     if (ms[i].npar)
       continue;
-    for (x = 0; x < ms[i].nimp; x++) {
-      long ti = find_module(ms, *np, ms[i].imp[x]);
-      if (ti >= 0 && ms[ti].npar) {
-        for (j = 0; j < *np; j++)
-          if (ms[j].is_inst && !strcmp(ms[j].tmpl, ms[i].imp[x]))
-            PUSH(ni, nni, cni, xstrdup(ms[j].modname));
-      } else
-        PUSH(ni, nni, cni, xstrdup(ms[i].imp[x]));
-    }
-    ms[i].imp = ni;
-    ms[i].nimp = nni;
-    ms[i].cimp = cni;
+    expand_names(ms, *np, &ms[i].imp, &ms[i].nimp, &ms[i].cimp);
+    expand_names(ms, *np, &ms[i].exp, &ms[i].nexp, &ms[i].cexp);
   }
 
   {
@@ -3234,7 +3339,8 @@ static void inst_paste(Buf *o, const Mod *m, const char *hdir) {
         if (q)
           qe = memchr(q + 1, '"', (size_t)(e - q - 1));
       }
-      if (w && (wis(w, wl, g_mname) || wis(w, wl, g_iname) || wis(w, wl, "fileid"))) {
+      if (w && (wis(w, wl, g_mname) || wis(w, wl, g_iname) || wis(w, wl, "fileid") ||
+                wis(w, wl, "export"))) {
         bput(o, m->src + pos, k->off - pos);
         put_newlines(o, k->s, k->len);
         pos = end;
@@ -3501,6 +3607,9 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
   size_t *ord;
   char *mod = mod_macro(ms[lo].modname);
   int inst = ms[lo].is_inst && g_templates == TPL_INLINE;
+  for (f = lo; !inst && f < hi; f++)
+    for (i = 0; i < ms[f].nexp; i++)
+      bfmt(pub, "/* automod: exports %s */\n", ms[f].exp[i]);
   for (f = lo; !inst && f < hi; f++)
     for (i = 0; i < ms[f].nit; i++) {
       char *t;
@@ -4217,6 +4326,19 @@ static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t fi
         break;
       }
   }
+  for (x = first; x < n; x++) {
+    size_t i;
+    if (ms[x].is_inst || !ms[x].modname || !strcmp(ms[x].modname, name))
+      continue;
+    for (i = 0; i < ms[x].nexp; i++)
+      if (!strcmp(ms[x].exp[i], name)) {
+        Buf sub = {0};
+        gate_of(&sub, ms, uses, n, first, ms[x].modname, depth + 1);
+        bfmt(g, " || (%s)", sub.p);
+        free(sub.p);
+        break;
+      }
+  }
 }
 
 /* The signature file named name, or NULL. */
@@ -4533,7 +4655,7 @@ static void write_unity(const char *dir, const Mod *ms, size_t ng, const long *u
         continue;
       src = member_src(m, gd);
       rel = unity_rel(udir, src);
-      bfmt(&body, "#include \"%s\"\n#undef %s\n#undef %s\n#undef fileid\n", rel, g_mname,
+      bfmt(&body, "#include \"%s\"\n#undef %s\n#undef %s\n#undef export\n#undef fileid\n", rel, g_mname,
            g_iname);
       free(rel);
       free(src);
@@ -4588,6 +4710,26 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
     }
     free(sl);
     free(si);
+  }
+  {
+    const char **vis;
+    size_t nv, q;
+    vis = visible_names(ms, n, &ms[i], &nv);
+    for (q = ms[i].nimp; q < nv; q++) {
+      size_t j;
+      int known = 0;
+      char *dep;
+      for (j = name_lower(ms, n, vis[q]); j < n && !strcmp(mod_name(&ms[j]), vis[q]); j++)
+        known = 1;
+      if (!known || !strcmp(vis[q], ms[i].modname))
+        continue;
+      dep = dep_file(dir, vis[q]);
+      if (in_list(d->v, d->n, dep))
+        free(dep);
+      else
+        PUSH(d->v, d->n, d->c, dep);
+    }
+    free(vis);
   }
 }
 
@@ -5148,7 +5290,7 @@ static void run_hub(Mod *ms, size_t n, const char *out) {
     emit_param_names(&h, g_fshadow[k], ms, n);
   emit_dispatch(&h, ms, n, first);
   bfmt(&h,
-       "#undef %s\n#undef %s\n#undef instance\n#ifdef CMOD_AUTO_IMPORT\n#undef "
+       "#undef %s\n#undef %s\n#undef export\n#undef instance\n#ifdef CMOD_AUTO_IMPORT\n#undef "
        "CMOD_AUTO_IMPORT\n#endif\n"
        "#define CMOD_HUB_SEEN\n#elif !defined(CMOD_HUB_SEEN)\n"
        "#error \"automod: #define %s <name> before including %s\"\n#endif\n"
@@ -6812,16 +6954,18 @@ int main(int argc, char **argv) {
       free(p);
       if (m->modname) { /* explicit module graph: same module + imported modules
                          */
-        size_t j, x;
+        size_t j, x, nv;
+        const char **vis = visible_names(ms, n, m, &nv);
         for (j = 0; j < n; j++) {
           int want = ms[j].modname && !strcmp(ms[j].modname, m->modname);
-          for (x = 0; x < m->nimp && ms[j].modname && !want; x++)
-            want = !strcmp(ms[j].modname, m->imp[x]);
+          for (x = 0; x < nv && ms[j].modname && !want; x++)
+            want = !strcmp(ms[j].modname, vis[x]);
           if (want && !seen[j]) {
             seen[j] = 1;
             q[qt++] = j;
           }
         }
+        free(vis);
       }
       for (k = 0; k < m->ninc; k++) {
         int j;

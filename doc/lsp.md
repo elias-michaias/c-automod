@@ -1,6 +1,6 @@
 # The language server
 
-`automod lsp` regenerates `mod.h` from your unsaved buffers. Every change in the editor rewrites the header, so importers see new declarations while you type, without saving. That includes edits to a template: its instances update as you type. It also answers go-to-definition for top-level names (functions, types, macros, typedefs, globals). It does not do diagnostics, completion, or hover; pair it with clangd for those.
+`automod lsp` regenerates `mod.h` from your unsaved buffers. Every change in the editor rewrites the header, so importers see new declarations while you type, without saving. That includes edits to a template: its instances update as you type. It also answers go-to-definition for top-level names (functions, types, macros, typedefs, globals), and reports the module system's own errors as diagnostics (see [Diagnostics](#diagnostics)). It does not do completion or hover; pair it with clangd for those.
 
 ## Small and fast
 

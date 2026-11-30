@@ -96,8 +96,23 @@ To use a type by value across files of one module, the defining file declares a 
 Limits:
 
 - A file can't use another file's type by value when that type depends by value on a type the file defines itself. The header is included at the top, before those types exist.
-- Importing a module doesn't import the modules it uses. If `stats` has a `Counter` member, a file importing only `stats` can't declare a `Histo` by value.
+- Importing a module doesn't import the modules it uses, unless it exports them (see below). If `stats` has a `Counter` member, a file importing only `stats` can't declare a `Histo` by value.
 - `fileid` is a macro in its file, so don't use it as an identifier there.
+
+## Re-exporting
+
+`#define export (a, b)` makes a module pass some of its imports on. A file that imports the module also sees the listed modules, as if it had imported them itself:
+
+```c
+#define module app
+#define import (geom, stats)
+#define export (geom)
+#include "mod.h"
+```
+
+A file importing `app` sees `geom` and not `stats`. Each name in the list must be one of the module's imports, and a template can be exported like a module (its instances go with it). Exports pass on transitively: a file that imports a module which exports `app` sees `app`'s exports too.
+
+Exports are explicit: a module doesn't pass on its imports unless it lists them. A change to an export list rebuilds the files that see the changed module.
 
 ## Parametric modules
 
