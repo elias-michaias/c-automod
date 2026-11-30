@@ -6,8 +6,6 @@
 <p align="center">
   <img src="https://img.shields.io/badge/implementation-single--file-brightgreen" alt="single file">
   <img src="https://img.shields.io/badge/standard-ISO%20C99-blue" alt="ISO C99">
-  <img src="https://img.shields.io/badge/platforms-linux%20%7C%20macOS%20%7C%20windows-lightgrey" alt="linux, macOS, windows">
-  <a href="https://github.com/elias-michaias/c-automod/actions/workflows/build.yml"><img src="https://github.com/elias-michaias/c-automod/actions/workflows/build.yml/badge.svg" alt="build status"></a>
   <a href="https://github.com/elias-michaias/c-automod"><img src="https://img.shields.io/github/stars/elias-michaias/c-automod?style=social" alt="GitHub stars"></a>
 </p>
 
