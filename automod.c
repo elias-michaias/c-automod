@@ -835,7 +835,9 @@ static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
 /* The language server reports a failed check as a line: path TAB line TAB message. The
  * regeneration child writes it to a pipe (POSIX); an in-process build (Windows) keeps it in
  * g_diag_buf. */
+#if !defined(_WIN32)
 static int g_diag_fd = -1;
+#endif
 static Buf g_diag_buf;
 static void record_diag(const char *path, int line, const char *msg) {
   Buf b = {0};

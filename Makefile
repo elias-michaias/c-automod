@@ -62,7 +62,7 @@ test-negative: automod
 	! ./automod hub -o /tmp/automod-neg.h tests/fnptr_signature.c 2>/dev/null
 	! ./automod hub --typedefs=forbid -o /tmp/automod-neg.h $(C99_SRCS) 2>/dev/null
 	rm -rf /tmp/automod-nofid && mkdir -p /tmp/automod-nofid && cp example/c99/*.c /tmp/automod-nofid/
-	sed -i '/#define fileid/d' /tmp/automod-nofid/geom_pt.c
+	grep -v '#define fileid' /tmp/automod-nofid/geom_pt.c > /tmp/automod-nofid/geom_pt.tmp && mv /tmp/automod-nofid/geom_pt.tmp /tmp/automod-nofid/geom_pt.c
 	./automod hub -o /tmp/automod-nofid/mod.h $(addprefix /tmp/automod-nofid/,$(EX_FILES))
 	! $(CC) -std=c99 -I/tmp/automod-nofid -c /tmp/automod-nofid/geom_seg.c -o /dev/null 2>/dev/null
 	rm -rf /tmp/automod-priv && mkdir -p /tmp/automod-priv && cp example/c99/*.c /tmp/automod-priv/
