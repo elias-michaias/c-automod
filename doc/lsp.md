@@ -1,6 +1,6 @@
 # The language server
 
-`automod lsp` regenerates `mod.h` from your unsaved buffers. Every change in the editor rewrites the header, so importers see new declarations while you type, without saving. It also answers go-to-definition for top-level names (functions, types, macros, typedefs, globals). It does not do diagnostics, completion, or hover; run clangd alongside it for those.
+`automod lsp` regenerates `mod.h` from your unsaved buffers. Every change in the editor rewrites the header, so importers see new declarations while you type, without saving. It also answers go-to-definition for top-level names (functions, types, macros, typedefs, globals). It does not do diagnostics, completion, or hover; pair it with clangd for those.
 
 ## Small and fast
 
@@ -19,22 +19,29 @@ typedefs=c11  # the header repeats identical typedefs
 
 `out` defaults to `.cmod/mod.h` and is used by `hub` when `-o` is absent. `typedefs` defaults to `expand`. Command-line options override the file.
 
-## Editor setup
+## Running it
 
-Enable both servers for C. Automod starts only where `automod.conf` exists. clangd needs the same `-std` and `-I` flags as your build, for example in `compile_flags.txt`. After the first generation, restart clangd once so it reads the new `mod.h`.
+Start `automod lsp` for C files, with the workspace root set to the directory that holds `automod.conf`. The server runs without the file, using the defaults, but keep the file in the project root so `out` and `typedefs` are where you expect.
+
+clangd needs the same `-std` and `-I` flags as your build, for example in `compile_flags.txt`. After the first generation, restart clangd once so it reads the new `mod.h`.
 
 ## Go-to-definition
 
-With both servers running, `gd` asks clangd first. An answer inside `mod.h` is mapped back to the source line through the `#line` directives automod writes, and the identifier must match the word under the cursor; otherwise clangd is looking at an old header and its answer is dropped. If clangd has nothing, automod's top-level symbol table answers. Fields and locals come from clangd. Without clangd they get a "no definition found" message.
+Go-to-definition can land in `mod.h`, because clangd answers with the declaration it sees there. There are two ways to avoid that, and they combine well:
 
-Turn the override off with `vim.g.automod_gd = false` in `init.lua`. That keeps the server but leaves `gd` to NvChad's default, which merges every server's answer, so `mod.h` can still show up. To run clangd alone, set `vim.g.automod_lsp = false`.
+- Use `automod lsp`'s answer for top-level names. It points at the `.c` file, never at the header.
+- Ask clangd first, and map any answer inside `mod.h` back to the source. Each declaration in `mod.h` has a `#line` directive that gives its source file and line, so the position maps to a source line. Check that the identifier at that line is the word under the cursor. If it isn't, clangd is looking at an older header, so drop that answer and use automod's.
+
+Fields and locals come from clangd. automod's symbol table has top-level names only, so without clangd those get no answer.
+
+If go-to-definition goes wrong, turn automod off in your editor and compare with clangd alone. If clangd gives the same answer, the problem is in clangd.
 
 ## Troubleshooting
 
-- **`gd` lands in `mod.h`:** check that both servers are attached (`:lua print(vim.inspect(vim.tbl_map(function(c) return c.name end, vim.lsp.get_clients({ bufnr = 0 }))))`) and what `gd` maps to (`:verbose nmap gd`). Restart clangd. If it still happens with `vim.g.automod_lsp = false` too, the problem is clangd's, not automod's.
-- **`mod.h` isn't updating:** read the log with `:lua vim.cmd.edit(vim.lsp.get_log_path())`. `header generation failed` means regeneration stopped, usually at a typedef or ownership error printed just before it.
+- **Definition lands in `mod.h`:** check that both servers are attached to the buffer, and that your editor's go-to-definition asks clangd first. Restart clangd. If it still happens with automod off, the problem is clangd's.
+- **`mod.h` isn't updating:** check the server's log output in your editor. `header generation failed` means regeneration stopped, usually at a typedef or ownership error printed just before it.
 - **A declaration is missing from `mod.h`:** check that it isn't `// -- private`, that its macro is expanded (`--cpp=cc` for system macros), and whether it's a by-value cross-file type.
 
 ## Reporting a problem
 
-If `gd` is breaking, open an issue at https://github.com/elias-michaias/c-automod/issues with the output of `:checkhealth vim.lsp`, the output of `:verbose nmap gd`, the log, a minimal set of files that shows the problem, and what you expected. Say whether it still happens with `vim.g.automod_lsp = false`.
+If go-to-definition is breaking, open an issue at https://github.com/elias-michaias/c-automod/issues. Include your editor and its LSP client setup, the server's log, a minimal set of files that shows the problem, what you expected, and whether it still happens with automod turned off.
