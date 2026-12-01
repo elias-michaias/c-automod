@@ -87,22 +87,23 @@ Redefining a typedef with a different type is an error in every mode, reported b
 
 ## Templates
 
-A template is a type constructor: `#define template vec, (T: type)` declares one, and `vec` alone is not a type. `vec(int)` is a type, with its own functions, and `vec(cstr)` is another. One definition gives you a family of fully typed instances: `vec(int)` and `vec(cstr)` are separate types with their own functions, all generated into `mod.h`.
+A template is a type constructor, and it lives inside a module: in the file of module `vec`, `#define template vec, (T: type)` declares the template `vec(T)`. Importing `vec` gives the importing file `vec(int)` and `vec(cstr)`. `vec` alone is not a type. `vec(int)` is a type, with its own functions, and `vec(cstr)` is another. One definition gives you a family of fully typed instances: `vec(int)` and `vec(cstr)` are separate types with their own functions, all generated into `mod.h`.
 
 ### Defining one
 
 ```c
 /* vec.c */
-#define template vec, (T: type)
+#define module vec
 #include "mod.h"
 #include <stdlib.h>
 
 // -- private
-#define T int   /* for the editor only: every instance replaces T */
+typedef int T;   /* for the editor only: every instance replaces T */
+#define template vec, (T: type)
 
 struct vec(T) { T *items; int len, cap; };
 
-int vec_push(struct vec(T) *v, T x) {
+int vec_push(vec(T) *v, T x) {
     if (v->len == v->cap) {
         int cap = v->cap ? 2 * v->cap : 4;
         T *items = realloc(v->items, cap * sizeof *items);
@@ -116,7 +117,7 @@ int vec_push(struct vec(T) *v, T x) {
 }
 ```
 
-The parameters follow a comma, `vec, (T: type)`, which is the form an editor's preprocessor reads without errors. A parameter's editor default is a private `#define T int` or a private `typedef int T;`, which names the parameter without a prefix and isn't copied into instances. When the template declares its own type as a struct, union, or enum, the header declares that type for the editor, named by its private defaults (`vec_int` for `#define T int`). A template with no such type, such as a trait, gets only the macro for its name, so `vec(T)` is a type in the template's file without a typedef written by hand. A module has no parameters, so `#define module vec, (T: type)` is an error that points to `template`. A template is also not imported as a module's namespace: see [Using one](#using-one). The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
+The parameters follow a comma, `vec, (T: type)`, which is the form an editor's preprocessor reads without errors. The template takes the module's name, since only the module's name is imported. A parameter's editor default is a private `#define T int` or a private `typedef int T;`, which names the parameter without a prefix and isn't copied into instances. When the template declares its own type as a struct, union, or enum, the header declares that type for the editor, named by its private defaults (`vec_int` for `#define T int`). A template with no such type, such as a trait, gets only the macro for its name, so `vec(T)` is a type in the template's file without a typedef written by hand. A module has no parameters, so `#define module vec, (T: type)` is an error that points to `template`. A template is also not imported as a module's namespace: see [Using one](#using-one). The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
 
 ### Using one
 
@@ -161,8 +162,9 @@ A parameter can be a template, so one module works with any type constructor. In
 
 ```c
 /* user.c */
-#define template user, (f: type)
+#define module user
 #include "mod.h"
+#define template user, (f: type)
 
 struct user(f) { int filled; f(int) value; };
 void user_fill(struct user(f) *s, f(int) v) { s->filled = 1; s->value = v; }
@@ -186,10 +188,11 @@ A template can refer to its own instance: inside `pair`, `pair(T)` is the same i
 A function whose type is the template's parameter is called with that type in its own parentheses. Declare it as `NAME(T)(params)`:
 
 ```c
-#define template vec, (T: type)
+#define module vec
 #include "mod.h"
 // -- private
-#define T int
+typedef int T;
+#define template vec, (T: type)
 struct vec(T) { T items[8]; int len; };
 struct vec(T) vec_new(T)(void) { vec(T) v = {{0}, 0}; return v; }
 ```

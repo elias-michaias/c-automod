@@ -114,6 +114,8 @@ def run(p):
     check_definition("the other project's own function goes to its own package",
                      s.definition('b/app.c', 'lib_b_only', 'lib_b_only'), 'b/vendor/foo/util.c', 'int b_only(')
     s.close()
+    inner_hits = [line for line in multi.read('a/inner/mod.h').split('\n') if 'lib_' in line]
     p.check('lib_b_only' in multi.read('b/mod.h') and 'lib_b_only' not in multi.read('a/mod.h') and
-            'lib_' not in multi.read('a/inner/mod.h'),
-            "a project's header has only its own package's names")
+            not inner_hits,
+            "a project's header has only its own package's names; a/inner/mod.h has: "
+            + ' | '.join(line[:160] for line in inner_hits[:5]))

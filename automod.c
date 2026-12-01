@@ -3746,7 +3746,8 @@ static void write_str(const char *path, const Buf *b);
  * behind, the marker would make the next declaration private */
 static void blank_marker(char *buf, size_t a) {
   size_t k = a;
-  while (k > 0 && (buf[k - 1] == ' ' || buf[k - 1] == '\t' || buf[k - 1] == '\n'))
+  /* CRLF files end the marker's line with \r\n, so the \r is space too */
+  while (k > 0 && (buf[k - 1] == ' ' || buf[k - 1] == '\t' || buf[k - 1] == '\n' || buf[k - 1] == '\r'))
     k--;
   if (k >= 13 && !memcmp(buf + k - 13, "// -- private", 13) &&
       (k == 13 || buf[k - 14] == '\n')) {

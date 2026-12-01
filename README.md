@@ -72,20 +72,21 @@ The order doesn't matter, either way. The hub takes the files in any order, and 
 
 ### Generic modules
 
-`vec` is a template: one definition that becomes a vector of any type. `vec(int)` and `vec(double)` are two instances with their own code, and with `dispatch=builtin`, `vec_push` picks the instance from the type of its first argument. The `// -- private` line gives the editor a placeholder type, which every instance replaces.
+`vec` is a module, and it holds a template, `vec(T)`: one definition that becomes a vector of any type. `vec(int)` and `vec(double)` are two instances with their own code, and with `dispatch=builtin`, `vec_push` picks the instance from the type of its first argument. The `// -- private` line gives the editor a placeholder type, which every instance replaces.
 
 ```c
 /* vec.c */
-#define template vec, (T: type)
+#define module vec
 #include "mod.h"
 #include <stdlib.h>
 
 // -- private
-#define T int   /* for the editor only: every instance replaces T */
+typedef int T;   /* for the editor only: every instance replaces T */
+#define template vec, (T: type)
 
 struct vec(T) { T *items; int len, cap; };
 
-int vec_push(struct vec(T) *v, T x) {
+int vec_push(vec(T) *v, T x) {
     if (v->len == v->cap) {
         int cap = v->cap ? 2 * v->cap : 4;
         T *items = realloc(v->items, cap * sizeof *items);
