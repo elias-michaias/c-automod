@@ -7,6 +7,8 @@ There are two ways to change the names, and you pick one per package with `vendo
 - **Module prefixing**, `names=modules`. The package's modules get your prefix, and its internal names stay as they are. It's enough when the collisions are between modules.
 - **Source renaming**, `names=all`, the default. The renamer changes every name the package declares that it can safely change, including types, macros, tags, and internal helpers. It's what lets you use packages whose internal names would collide with yours, such as most single-file C libraries.
 
+Both are in use. The renamer has been run on real libraries, including stb, sqlite, miniaudio, raylib, lua, libuv, libpng, PCRE2, SDL, and FreeType, and [Libraries it's been run on](#libraries-its-been-run-on) lists each one and how far it got.
+
 The rest of this page explains both, then what the renamer does, then the details.
 
 ## Two approaches
