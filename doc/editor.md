@@ -51,7 +51,7 @@ Fields and local variables are clangd's, not automod's.
 
 - **A signature assertion that doesn't match**, such as `#define module IntOrd: Ordered`. The error is on the assertion line: `IntOrd does not define 'IntOrd_compare' (required by Ordered)`, or `'IntOrd_compare' does not match Ordered`, with the two declarations.
 - **A functor applied to a module that doesn't satisfy its signature**, such as `Set(Other)`. The error is on the application line: `Other does not define 'Other_compare' (required by Ordered)`.
-- **A functor whose output doesn't match its result signature**, such as `#define module Set2, (O: Ordered): SetS`. The error is on the functor's own line: `Set2 does not define the type 'Set2_t' (required by SetS)`.
+- **A functor whose output doesn't match its result signature**, such as `#define template Set2, (O: Ordered): SetS`. The error is on the functor's own line: `Set2 does not define the type 'Set2_t' (required by SetS)`.
 
 Diagnostics come from the same build that writes the header, so they update on every change and clear when the error is fixed. A project stops at its first error, so each project shows one error at a time. Fix it, and the next one appears.
 
@@ -59,8 +59,8 @@ Diagnostics come from the same build that writes the header, so they update on e
 
 clangd reads each file on its own, so a file has to be readable without the build's settings.
 
-- **Put the parameter list after a comma**, `#define module vec, (T: type)`, as every template does. An editor's preprocessor reads that form inside the header's `#if` gates.
-- **Give a template's parameters a default in a private region**, as `vec` does with `#define T int`. Every instance replaces it, so the default is only for the editor.
+- **Put the parameter list after a comma**, `#define template vec, (T: type)`, as every template does. An editor's preprocessor reads that form inside the header's `#if` gates.
+- **Give a template's parameters a default in a private region**, as `vec` does with `#define T int`. Every instance replaces it, so the default is only for the editor. A private default can also describe any struct or union with the fields a function needs, such as `x` and `y`.
 - **A functor's parameter names are declared for its own file.** The body of `Set` reads `O_t` and `O_compare` with no placeholders.
 
 ## Limits

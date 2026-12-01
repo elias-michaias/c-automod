@@ -48,7 +48,7 @@ def run(p):
     p.check(p.path('.automod/vendor/lib/util.c').exists(), 'the copy of util.c')
     p.check(p.path('.automod/vendor/lib/rename.map').exists(), 'the rename map')
     p.check('automod: vendored from vendor/foo as lib' in p.read('.automod/vendor/lib/vec.c'), 'the copy is marked')
-    p.check(harness.has_line(p.read('.automod/vendor/lib/vec.c'), '#define module lib_vec, (lib_T: type)'),
+    p.check(harness.has_line(p.read('.automod/vendor/lib/vec.c'), '#define template lib_vec, (lib_T: type)'),
             'the template is renamed')
     p.check(build_and_run(p) == '15', 'the copies should build and print 15')
     p.note('vendor: copies built and run ok')

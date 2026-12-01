@@ -24,7 +24,7 @@ The trick is that it gets most of its work from C's own preprocessor, and from C
 
 ## Generics without a parser
 
-A template is a module with parameters: `#define module vec, (T: type)`. automod doesn't parse its body. A call such as `vec(int)` makes an instance, and the instance is the template's tokens, copied, with three rewrites:
+A template is a type constructor, declared as `#define template vec, (T: type)`. It isn't a module with parameters: it's the name of a family of types, and a plain module is the only unit that's imported as a namespace. automod doesn't parse its body. automod doesn't parse its body. A call such as `vec(int)` makes an instance, and the instance is the template's tokens, copied, with three rewrites:
 
 - a parameter, such as `T`, becomes its argument, `int`;
 - a name the template declares is renamed with the instance's prefix, so `vec_push` becomes `vec_int_push`, and `struct vec` becomes `struct vec_int`;
@@ -69,13 +69,13 @@ C has no type inference, so `vec_push(&nums, 3)` can't know which instance it wa
 
 ## Functors: composition by substitution
 
-A functor is a module with a signature parameter: `#define module Set, (O: Ordered)`. Applying it, `Set(IntOrd)`, is the same operation as a template call, with a difference: the argument is a module, not a type.
+A functor is a template with a signature parameter: `#define template Set, (O: Ordered)`. Applying it, `Set(IntOrd)`, is the same operation as a template call, with a difference: the argument is a module, not a type.
 
 - A parameter's name, used as a prefix, is replaced by the argument's name. `O_t` becomes `IntOrd_t`, and `O_compare` becomes `IntOrd_compare`.
 - The functor's import list is rewritten the same way. The instance's `O` becomes an import of `IntOrd`, so it sees `IntOrd`, and nothing else is imported for it.
 - The argument is checked against the signature. The hub compares the names and the types of the items the scanner found in `IntOrd` with those of `Ordered`, and reports the line where they disagree.
 - `#define IntSet Set(IntOrd)` names the instance. The hub reads the alias from the `#define`, so the instance's functions are `IntSet_insert` and so on, and the alias is local to the file that writes it.
-- A functor takes one parameter per module, `#define module Table, (K: Ordered, V: Showable)`, and each argument is checked against its own signature. The instance is the functor's text with each parameter replaced by its argument, so `Table(IntOrd, Name)` calls `IntOrd_compare` and `Name_show`.
+- A functor takes one parameter per module, `#define template Table, (K: Ordered, V: Showable)`, and each argument is checked against its own signature. The instance is the functor's text with each parameter replaced by its argument, so `Table(IntOrd, Name)` calls `IntOrd_compare` and `Name_show`.
 - A file can export an instance it applies itself, without importing that name. Each instance records the file that asked for it, so the export check accepts the name when that file is the same one. An instance another file applied, or a name the file doesn't define, is still refused.
 
 ## Visibility is preprocessor state
@@ -106,7 +106,7 @@ The header also guards itself:
 
 ## Macros are data
 
-Each automod keyword is a macro, and its value is a token stream the hub reads: `#define module vec, (T: type)`, `#define import (even, odd)`, `#define export (geom)`, `#define signature Ordered`. The lexer keeps each directive as a single token, so the hub can read the arguments however it likes, including the comma form that separates a module's name from its parameters.
+Each automod keyword is a macro, and its value is a token stream the hub reads: `#define template vec, (T: type)`, `#define import (even, odd)`, `#define export (geom)`, `#define signature Ordered`. The lexer keeps each directive as a single token, so the hub can read the arguments however it likes, including the comma form that separates a module's name from its parameters.
 
 Because these are real macros, the same lines work in an editor. clangd, or any C preprocessor, reads `#define import (even, odd)` as an ordinary macro that nothing uses. A template is therefore valid C to the editor as well, with the default `#define T int` in its private region, so the editor can parse and check the file.
 
@@ -150,7 +150,7 @@ Start at the banners in `automod.c`:
 - `lexer`, for the tokens and the private markers;
 - `module model`, for the items the scanner finds;
 - `preprocessing`, for `--cpp=local`, the hide sets, and `#if`;
-- `parametric modules`, for templates, signatures, and functors;
+- `templates`, for type constructors, signatures, and functors;
 - `hub mode`, for the header, the gates, and the dispatch macros;
 - `build files`, for the make, ninja, cmake, meson, just, and json writers;
 - `language server`, for the editor's regeneration and its lookups;

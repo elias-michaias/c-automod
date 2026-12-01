@@ -1,4 +1,4 @@
-#define module user, (f: type)
+#define template user, (f: type)
 #include "mod.h"
 
 struct user { int filled; f(int) value; };

@@ -32,14 +32,14 @@ def run(p):
     p.hub('app.c', 'run.c')
     vec = p.read('.automod/vendor/lib/vec.c')
     util = p.read('.automod/vendor/lib/util.c')
-    p.check(harness.has_line(vec, '#define module lib_vec, (T: type)'), 'the module is renamed')
+    p.check(harness.has_line(vec, '#define template lib_vec, (T: type)'), 'the module is renamed')
     p.check('int twice(int x)' in util, 'the internal function keeps its name')
     p.check('lib_twice' not in util, 'the internal function is not prefixed')
     p.check('ord twice' not in p.read('.automod/vendor/lib/rename.map'), 'the map has no internal name')
     p.check(build_and_run(p) == '15', 'the copies should build and print 15')
     p.note('vendor_names: modules renamed, internal names kept ok')
 
-    p.write('vendor/bad/box.c', '#define module box, (T: type)\n#include "mod.h"\n// -- private\n'
+    p.write('vendor/bad/box.c', '#define template box, (T: type)\n#include "mod.h"\n// -- private\n'
             '#define T int\nstruct box { T v; };\nint helper(T x) { return x; }\n')
     p.write('automod.conf', 'out=mod.h\nvendor.lib=vendor/bad\nvendor.lib.names=modules\n')
     p.hub('app.c', 'run.c', ok=False, msg="'helper' is internal to the vendored template")

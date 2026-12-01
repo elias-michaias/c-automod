@@ -1,4 +1,4 @@
-"""A functor with two module arguments: #define module Table, (K: Ordered, V: Showable). The
+"""A functor with two module arguments: #define template Table, (K: Ordered, V: Showable). The
 program applies it twice, to IntOrd and Name and to IntOrd and Label, exports both
 specializations from store.c, and main.c uses them without importing either argument. Each
 argument is signature-checked, each instance is monomorphized from its own arguments, and a

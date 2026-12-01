@@ -81,7 +81,7 @@ def gen_templates(p, n):
     p.add('types.h', '#ifndef TYPES_H\n#define TYPES_H\n' +
           ''.join(f'typedef int ty{i};\n' for i in range(n)) + '#endif\n', hub=False)
     p.add('tpl.c', '\n'.join([
-        '#define module tpl, (t: type)',
+        '#define template tpl, (t: type)',
         '#include "mod.h" // IWYU pragma: keep',
         '#include "types.h" // IWYU pragma: keep',
         'struct tpl { t items[8]; int len; };',
@@ -113,7 +113,7 @@ def gen_functors(p, n):
         'int SetS_insert(SetS_t *s, SetS_elem x);',
         'int SetS_size(const SetS_t *s);', '']))
     p.add('set.c', '\n'.join([
-        '#define module Set, (O: Ordered): SetS',
+        '#define template Set, (O: Ordered): SetS',
         '#include "mod.h" // IWYU pragma: keep',
         '#include <stdlib.h>',
         'struct Set_node { struct Set_node *next; O_t key; };',
@@ -163,7 +163,7 @@ def gen_dispatch(p, n):
     p.add('types.h', '#ifndef TYPES_H\n#define TYPES_H\n' +
           ''.join(f'typedef int ty{i};\n' for i in range(n)) + '#endif\n', hub=False)
     p.conf_extra = 'dispatch=builtin\n'
-    body = ['#define module vec, (t: type)', '#include "mod.h" // IWYU pragma: keep',
+    body = ['#define template vec, (t: type)', '#include "mod.h" // IWYU pragma: keep',
             '#include "types.h" // IWYU pragma: keep',
             'struct vec { t items[8]; int len; };']
     body += [f'int vec_op{j}(struct vec *v, t x) {{ return (int)x + {j} + v->len; }}'

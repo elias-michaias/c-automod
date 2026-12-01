@@ -1,4 +1,4 @@
-"""Parametric modules that must be rejected: each file below breaks one rule of templates,
+"""Templates that must be rejected: each file below breaks one rule of templates,
 and each must fail the hub. The gen command doesn't build templates at all."""
 import harness
 
@@ -14,8 +14,16 @@ REJECTED = [
     ['macroname.c'],
 ]
 
+# each is refused with its own message
+REFUSED_WITH = [
+    (['old_module_params.c'], 'a module has no parameters: a parametric unit is a template'),
+    (['template_no_params.c'], 'a template needs parameters'),
+]
+
 
 def run(p):
     for files in REJECTED:
         p.hub(*files, ok=False)
+    for files, msg in REFUSED_WITH:
+        p.hub(*files, ok=False, msg=msg)
     p.run([harness.EXE, 'gen', '-o', 'gen_out', 'tpl.c'], ok=False)

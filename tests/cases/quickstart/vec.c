@@ -1,5 +1,5 @@
 /* vec.c */
-#define module vec, (T: type)
+#define template vec, (T: type)
 #include "mod.h"
 #include <stdlib.h>
 

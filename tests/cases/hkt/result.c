@@ -1,4 +1,4 @@
-#define module result, (T: type)
+#define template result, (T: type)
 #include "mod.h"
 
 // -- private

@@ -607,7 +607,7 @@ typedef struct {
 static Vendor *g_vendor;
 static size_t g_nvendor, g_cvendor;
 
-static const char *g_mname = "module", *g_iname = "import", *g_hub = "mod.h";
+static const char *g_mname = "module", *g_tname = "template", *g_iname = "import", *g_hub = "mod.h";
 
 enum { TD_EXPAND, TD_C11, TD_FORBID };
 static int g_typedefs = TD_EXPAND;
@@ -1130,18 +1130,23 @@ static char *pkg_arg(const Mod *m, int line, const char **rp, const char *e) {
 /* After "#define module name": the parameters, "(t: type, O: Ordered)", then the
  * signatures the module asserts, ": Sig, Sig". A parameter's kind is type for a type,
  * or a signature for a module. */
-static void module_head(Mod *m, const Tok *k, const char *r, const char *e) {
+static void module_head(Mod *m, const Tok *k, const char *r, const char *e, int tmpl) {
   const char *bad = "a parameter is a name and a kind: vec, (t: type) or Set, (O: Ordered)";
   r = dir_skip(r, e, 0);
-  /* The parameters follow a comma, #define module vec, (T: type). That's the form an
-   * editor's preprocessor reads inside the header's gates (see CMOD_THIS in the header). */
-  if (r < e && *r == ',') {
+  /* The parameters follow a comma, #define template vec, (T: type). That's the form an
+   * editor's preprocessor reads inside the header's gates (see CMOD_THIS in the header). A
+   * module has no parameters: a parametric unit is a template, a type constructor. */
+  if (!tmpl) {
+    if (r < e && (*r == ',' || *r == '('))
+      fail_at(m, k->line, "a module has no parameters: a parametric unit is a template, "
+                          "#define template vec, (T: type)");
+  } else if (r < e && *r == ',') {
     r++;
     r = dir_skip(r, e, 0);
     if (r >= e || *r != '(')
       fail_at(m, k->line, bad);
-  } else if (r < e && *r == '(')
-    fail_at(m, k->line, "the parameters go after a comma: #define module vec, (T: type)");
+  } else
+    fail_at(m, k->line, "a template needs parameters: #define template vec, (T: type)");
   if (r < e && *r == '(') {
     r++;
     m->aline = k->line;
@@ -1266,8 +1271,10 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
       if (r - s2 == 4 && !memcmp(s2, "type", 4))
         fail_at(m, k->line, "'type' is reserved: it's the kind of a template parameter");
       m->signame = xstrndup(s2, (size_t)(r - s2));
-    } else if (nl == strlen(g_mname) && !memcmp(q, g_mname, nl)) {
+    } else if ((nl == strlen(g_mname) && !memcmp(q, g_mname, nl)) ||
+               (nl == strlen(g_tname) && !memcmp(q, g_tname, nl))) {
       const char *s2;
+      int tmpl = nl == strlen(g_tname) && !memcmp(q, g_tname, nl);
       r = ne;
       r = dir_skip(r, e, 0);
       s2 = r;
@@ -1276,7 +1283,7 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
       if (r > s2 && !m->modname) {
         m->modname = xstrndup(s2, (size_t)(r - s2));
         no_dots(m, k->line, r, e);
-        module_head(m, k, r, e);
+        module_head(m, k, r, e, tmpl);
       }
     } else if (nl == strlen(g_iname) && !memcmp(q, g_iname, nl)) {
       r = ne;
@@ -1965,8 +1972,8 @@ static void define_macro(Pp *pp, const Tok *dt, size_t dn) {
   size_t bi = 1, i;
   if (dn == 0 || dt[0].kind != T_ID)
     return;
-  if (name_is(&dt[0], g_mname) || name_is(&dt[0], g_iname) || name_is(&dt[0], "fileid") ||
-      name_is(&dt[0], "export"))
+  if (name_is(&dt[0], g_mname) || name_is(&dt[0], g_tname) || name_is(&dt[0], g_iname) ||
+      name_is(&dt[0], "fileid") || name_is(&dt[0], "export"))
     return;
   m = calloc(1, sizeof *m);
   if (!m)
@@ -2465,7 +2472,8 @@ static void inst_text(Buf *o, const char *s, size_t n, const Inst *in) {
     }
     bput(o, s + pos, k->off - pos);
     pos = k->off;
-    if (w && wl == strlen(g_mname) && !memcmp(w, g_mname, wl)) {
+    if (w && ((wl == strlen(g_mname) && !memcmp(w, g_mname, wl)) ||
+              (wl == strlen(g_tname) && !memcmp(w, g_tname, wl)))) {
       bfmt(o, "#define %s %s", g_mname, in->inst);
       put_newlines(o, k->s, k->len);
     } else if (k->kind == T_PP) {
@@ -3512,8 +3520,8 @@ static void inst_paste(Buf *o, const Mod *m, const char *hdir) {
         if (q)
           qe = memchr(q + 1, '"', (size_t)(e - q - 1));
       }
-      if (w && (wis(w, wl, g_mname) || wis(w, wl, g_iname) || wis(w, wl, "fileid") ||
-                wis(w, wl, "export"))) {
+      if (w && (wis(w, wl, g_mname) || wis(w, wl, g_tname) || wis(w, wl, g_iname) ||
+                wis(w, wl, "fileid") || wis(w, wl, "export"))) {
         bput(o, m->src + pos, k->off - pos);
         put_newlines(o, k->s, k->len);
         pos = end;
@@ -4868,8 +4876,8 @@ static void write_unity(const char *dir, const Mod *ms, size_t ng, const long *u
         continue;
       src = member_src(m, gd);
       rel = unity_rel(udir, src);
-      bfmt(&body, "#include \"%s\"\n#undef %s\n#undef %s\n#undef export\n#undef fileid\n", rel, g_mname,
-           g_iname);
+      bfmt(&body, "#include \"%s\"\n#undef %s\n#undef %s\n#undef %s\n#undef export\n#undef fileid\n", rel,
+           g_mname, g_tname, g_iname);
       free(rel);
       free(src);
     }
@@ -5650,9 +5658,9 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
             "#if defined(__GNUC__)\n#pragma GCC diagnostic push\n#pragma GCC "
             "diagnostic ignored \"-Wundef\"\n#endif\n");
   bfmt(&h,
-       "#ifdef %s\n#ifndef %s\n#define %s ()\n#define "
+       "#if defined(%s) || defined(%s)\n#ifndef %s\n#define %s ()\n#define "
        "CMOD_AUTO_IMPORT\n#endif\n",
-       g_mname, g_iname, g_iname);
+       g_mname, g_tname, g_iname, g_iname);
   bputs(&h, "#ifndef CMOD_HUB_DEFS\n#define CMOD_HUB_DEFS\n"
             "#define CMOD_EQ(a, b) CMOD_EQ_(a, b)\n"
             "#define CMOD_EQ_(a, b) CMOD_EQ__##a##_##b\n"
@@ -5686,7 +5694,8 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   for (i = first; i < n; i++)
     if (ms[i].is_inst && first_of_tmpl(ms, first, i))
       bfmt(&h, "#define CMOD_EQ__%s_%s 1\n", ms[i].tmpl, ms[i].tmpl);
-  bfmt(&h, "#define CMOD_THIS CMOD_MOD_NAME(%s)\n", g_mname);
+  bfmt(&h, "#ifdef %s\n#define CMOD_THIS CMOD_MOD_NAME(%s)\n#else\n#define CMOD_THIS CMOD_MOD_NAME(%s)\n#endif\n",
+       g_tname, g_tname, g_mname);
   if (g_nvendor) {
     /* package(P) in an import list is the marker CMOD_PKG_P, which the gate of each module
      * of P tests once: a whole package is one test, not a list of its modules */
@@ -5780,12 +5789,12 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   if (g_nvendor)
     bputs(&h, "#undef package\n");
   bfmt(&h,
-       "#undef %s\n#undef %s\n#undef export\n#ifdef CMOD_AUTO_IMPORT\n#undef "
+       "#undef %s\n#undef %s\n#undef %s\n#undef export\n#ifdef CMOD_AUTO_IMPORT\n#undef "
        "CMOD_AUTO_IMPORT\n#endif\n"
        "#define CMOD_HUB_SEEN\n#elif !defined(CMOD_HUB_SEEN)\n"
-       "#error \"automod: #define %s <name> before including %s\"\n#endif\n"
+       "#error \"automod: #define %s <name> or #define %s <name, (params)> before including %s\"\n#endif\n"
        "#if defined(__GNUC__)\n#pragma GCC diagnostic pop\n#endif\n",
-       g_mname, g_iname, g_mname, g_hub);
+       g_mname, g_tname, g_iname, g_mname, g_tname, g_hub);
   bputs(&h, "#endif /* AUTOMOD_SCAN */\n");
   write_str(out, &h);
 
@@ -6443,6 +6452,9 @@ static int has_module_line(const char *text, size_t len) {
       if (e - k > 6 && (!memcmp(text + k, "module", 6) || !memcmp(text + k, "signature", 9)) &&
           (text[k + 6] == ' ' || text[k + 6] == '\t' || text[k + 6] == '\r' || text[k + 6] == '\0' ||
            (e - k > 9 && text[k + 9] == ' ')))
+        return 1;
+      if (e - k > 8 && !memcmp(text + k, "template", 8) &&
+          (text[k + 8] == ' ' || text[k + 8] == '\t' || text[k + 8] == '\r' || text[k + 8] == '\0'))
         return 1;
     }
     i = e + 1;
@@ -7823,7 +7835,7 @@ static int rn_attr(const Tok *t) {
 }
 /* the directive words that aren't names: automod's own keywords and the type kind */
 static int rn_skipword(const Tok *t) {
-  return tis(t, "module") || tis(t, "import") || tis(t, "export") || tis(t, "fileid") ||
+  return tis(t, "module") || tis(t, "template") || tis(t, "import") || tis(t, "export") || tis(t, "fileid") ||
          tis(t, "signature") || tis(t, "type");
 }
 
@@ -8366,7 +8378,7 @@ static void rn_pp_names(RnFile *f, const Tok *x, int cond) {
     size_t nm = 1;
     if (tis(&sb[1], "signature"))
       f->sigfile = 1;
-    if (tis(&sb[1], "module") || tis(&sb[1], "signature"))
+    if (tis(&sb[1], "module") || tis(&sb[1], "template") || tis(&sb[1], "signature"))
       nm = 2;
     /* An ordinary macro defined under #if isn't renamed: its definition is platform-specific.
      * rn_typedef_guards later renames the X11-style guard that suppresses one of the
@@ -8375,7 +8387,7 @@ static void rn_pp_names(RnFile *f, const Tok *x, int cond) {
       PUSH(rn_cdef.v, rn_cdef.n, rn_cdef.c, xstrndup(sb[1].s, sb[1].len));
     if (nm == 1 && n > 1 && sb[1].kind == T_ID)
       rn_add(&rn_pkg_macros, &sb[1]);
-    if (nm == 2 && tis(&sb[1], "module") && n > 2 && sb[2].kind == T_ID)
+    if (nm == 2 && (tis(&sb[1], "module") || tis(&sb[1], "template")) && n > 2 && sb[2].kind == T_ID)
       rn_add(&rn_modnames, &sb[2]);
     if (n > nm && sb[nm].kind == T_ID && !rn_skipword(&sb[nm]) &&
         (nm == 2 || (!cond && !rn_std_name(&sb[nm])))) {
@@ -8918,7 +8930,7 @@ static void rn_pp_spans(RnFile *f, const Tok *x, RnSpans *sp) {
   size_t n, nm = 1;
   Tok *sb = lex(x->s + 1, x->len - 1, &n);
   if (n && tis(&sb[0], "define")) {
-    if (n > 1 && (tis(&sb[1], "module") || tis(&sb[1], "signature")))
+    if (n > 1 && (tis(&sb[1], "module") || tis(&sb[1], "template") || tis(&sb[1], "signature")))
       nm = 2;
     if (n > nm && sb[nm].kind == T_ID && !rn_skipword(&sb[nm]) && rn_find(&rn_ord, &sb[nm]))
       rn_span(f, sp, &sb[nm], rn_renamed(&sb[nm]));

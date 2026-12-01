@@ -1,5 +1,5 @@
 /* set.c */
-#define module Set, (O: Ordered)
+#define template Set, (O: Ordered)
 #include "mod.h"
 #include <stdlib.h>
 

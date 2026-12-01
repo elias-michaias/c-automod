@@ -87,13 +87,13 @@ Redefining a typedef with a different type is an error in every mode, reported b
 
 ## Templates
 
-A template is a module with a type parameter. One definition gives you a family of fully typed instances: `vec(int)` and `vec(cstr)` are separate types with their own functions, all generated into `mod.h`.
+A template is a type constructor: `#define template vec, (T: type)` declares one, and `vec` alone is not a type. `vec(int)` is a type, with its own functions, and `vec(cstr)` is another. One definition gives you a family of fully typed instances: `vec(int)` and `vec(cstr)` are separate types with their own functions, all generated into `mod.h`.
 
 ### Defining one
 
 ```c
 /* vec.c */
-#define module vec, (T: type)
+#define template vec, (T: type)
 #include "mod.h"
 #include <stdlib.h>
 
@@ -116,7 +116,7 @@ int vec_push(struct vec *v, T x) {
 }
 ```
 
-The parameters follow a comma, `vec, (T: type)`, which is the form an editor's preprocessor reads without errors. The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
+The parameters follow a comma, `vec, (T: type)`, which is the form an editor's preprocessor reads without errors. A module has no parameters, so `#define module vec, (T: type)` is an error that points to `template`. A template is also not imported as a module's namespace: see [Using one](#using-one). The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
 
 ### Using one
 
@@ -153,15 +153,15 @@ The instance is selected by the first argument whose type is the template's, in 
 
 ### Several parameters
 
-`#define module box, (T: type, U: type)` takes two arguments: `box(int, float)` is `box_int_float`. Names that would collide, such as `box(a_b, c)` and `box(a, b_c)`, are an error.
+`#define template box, (T: type, U: type)` takes two arguments: `box(int, float)` is `box_int_float`. Names that would collide, such as `box(a_b, c)` and `box(a, b_c)`, are an error.
 
 ### Higher-kinded parameters
 
-A parameter can be a template, so one module works with any type constructor. In `#define module user, (f: type)`, the body applies the parameter to a type: `f(int)` is the constructor's instance for `int`. `user(option)` then holds `option_int`, and `user(result)` holds `result_int`:
+A parameter can be a template, so one module works with any type constructor. In `#define template user, (f: type)`, the body applies the parameter to a type: `f(int)` is the constructor's instance for `int`. `user(option)` then holds `option_int`, and `user(result)` holds `result_int`:
 
 ```c
 /* user.c */
-#define module user, (f: type)
+#define template user, (f: type)
 #include "mod.h"
 
 struct user { int filled; f(int) value; };
@@ -222,7 +222,7 @@ A functor is a module that takes modules. A parameter whose kind is a signature 
 
 ```c
 /* set.c */
-#define module Set, (O: Ordered): SetS
+#define template Set, (O: Ordered): SetS
 #include "mod.h"
 #include <stdlib.h>
 
@@ -272,9 +272,9 @@ The name can be defined above or below `#include "mod.h"`, and an export can nam
 
 The call checks its argument. `Set(Other)` reports which function is missing, at the call. The instance imports its arguments, so a file that imports only `(Set)` still sees `IntOrd`. The file that calls a functor imports it: `#define import (Set)`.
 
-A functor can take several modules, `#define module Table, (K: Ordered, V: Showable)`, applied as `Table(IntOrd, Name)`. Each argument is checked against its own signature, and each parameter is replaced by its own argument. A file can export an instance it applies itself: with `#define export (IntSet)` and `#define IntSet Set(IntOrd)`, importers of the file see `IntSet_insert` and `IntSet_t`, and the file doesn't import `IntSet`. The export is refused if the name is an instance some other file applied, or a name the file doesn't define.
+A functor can take several modules, `#define template Table, (K: Ordered, V: Showable)`, applied as `Table(IntOrd, Name)`. Each argument is checked against its own signature, and each parameter is replaced by its own argument. A file can export an instance it applies itself: with `#define export (IntSet)` and `#define IntSet Set(IntOrd)`, importers of the file see `IntSet_insert` and `IntSet_t`, and the file doesn't import `IntSet`. The export is refused if the name is an instance some other file applied, or a name the file doesn't define.
 
-A functor can also assert a result signature, `#define module Set, (O: Ordered): SetS`. The hub checks the functor's own body against `SetS`, and checks every instance too. Its own file sees the parameter names declared, so the editor reads the body without placeholders.
+A functor can also assert a result signature, `#define template Set, (O: Ordered): SetS`. The hub checks the functor's own body against `SetS`, and checks every instance too. Its own file sees the parameter names declared, so the editor reads the body without placeholders.
 
 Several signatures can be asserted, as in `#define module foo: A, B`.
 

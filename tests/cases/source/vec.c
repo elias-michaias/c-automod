@@ -1,4 +1,4 @@
-#define module vec, (t: type)
+#define template vec, (t: type)
 #include "mod.h" // IWYU pragma: keep
 struct vec { t items[8]; int len; };
 int vec_push(struct vec *v, t x) { if (v->len == 8) return 0; v->items[v->len++] = x; return 1; }
