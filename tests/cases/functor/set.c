@@ -1,4 +1,4 @@
-#define template Set, (O : Ordered) : SetS
+#define module Set, (O : Ordered) : SetS
 #include "mod.h" // IWYU pragma: keep
 #include <stdlib.h>
 

@@ -119,7 +119,7 @@ int IntOrd_compare(const IntOrd_t *x, const IntOrd_t *y) { return *x < *y ? -1 :
 
 ```c
 /* set.c */
-#define template Set, (O: Ordered)
+#define module Set, (O: Ordered)
 #include "mod.h"
 #include <stdlib.h>
 
@@ -217,7 +217,7 @@ int main(void) {
 
 **Interfaces you can check.** A signature says what a module must define. The module asserts it on its own line, `#define module IntOrd: Ordered`, and automod reports a missing or mismatched function on that line. [Signatures](doc/language.md#signatures-and-functors)
 
-**Functors.** Modules that take modules. `#define template Set, (O: Ordered): SetS` builds a set for any type that satisfies `Ordered`, and `#define IntSet Set(IntOrd)` gives the instance a name you can use: `IntSet_insert`, `IntSet_size`. [Functors](doc/language.md#functors)
+**Functors.** Modules that take modules. `#define module Set, (O: Ordered): SetS` builds a set for any type that satisfies `Ordered`, and `#define IntSet Set(IntOrd)` gives the instance a name you can use: `IntSet_insert`, `IntSet_size`. [Functors](doc/language.md#functors)
 
 **A live header in your editor.** `automod lsp` regenerates `mod.h` from unsaved buffers on every change, so importers see new code before you save. Go-to-definition goes to your `.c` files, and module errors show as diagnostics on their lines. [Editor](doc/editor.md)
 

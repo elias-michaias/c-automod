@@ -69,13 +69,13 @@ C has no type inference, so `vec_push(&nums, 3)` can't know which instance it wa
 
 ## Functors: composition by substitution
 
-A functor is a template with a signature parameter: `#define template Set, (O: Ordered)`. Applying it, `Set(IntOrd)`, is the same operation as a template call, with a difference: the argument is a module, not a type.
+A functor is a parametric module, with a signature parameter: `#define module Set, (O: Ordered)`. Applying it, `Set(IntOrd)`, is the same operation as a template call, with a difference: the argument is a module, not a type.
 
 - A parameter's name, used as a prefix, is replaced by the argument's name. `O_t` becomes `IntOrd_t`, and `O_compare` becomes `IntOrd_compare`.
 - The functor's import list is rewritten the same way. The instance's `O` becomes an import of `IntOrd`, so it sees `IntOrd`, and nothing else is imported for it.
 - The argument is checked against the signature. The hub compares the names and the types of the items the scanner found in `IntOrd` with those of `Ordered`, and reports the line where they disagree.
 - `#define IntSet Set(IntOrd)` names the instance. The hub reads the alias from the `#define`, so the instance's functions are `IntSet_insert` and so on, and the alias is local to the file that writes it.
-- A functor takes one parameter per module, `#define template Table, (K: Ordered, V: Showable)`, and each argument is checked against its own signature. The instance is the functor's text with each parameter replaced by its argument, so `Table(IntOrd, Name)` calls `IntOrd_compare` and `Name_show`.
+- A functor takes one parameter per module, `#define module Table, (K: Ordered, V: Showable)`, and each argument is checked against its own signature. The instance is the functor's text with each parameter replaced by its argument, so `Table(IntOrd, Name)` calls `IntOrd_compare` and `Name_show`.
 - A file can export an instance it applies itself, without importing that name. Each instance records the file that asked for it, so the export check accepts the name when that file is the same one. An instance another file applied, or a name the file doesn't define, is still refused.
 
 ## Visibility is preprocessor state

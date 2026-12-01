@@ -16,7 +16,10 @@ REJECTED = [
 
 # each is refused with its own message
 REFUSED_WITH = [
-    (['old_module_params.c'], 'a module has no parameters: a parametric unit is a template'),
+    (['old_module_params.c'], 'a type parameter needs #define template'),
+    (['sig_template.c'], 'a signature parameter needs #define module'),
+    (['mixed_params.c'], 'a parameter list is all types'),
+    (['member_name.c'], 'a template in a module is named as the module'),
     (['template_no_params.c'], 'a template needs parameters'),
     (['explicit_wrong_param.c'], "'vec_new' mixes the template's parameters with its own type arguments"),
     (['explicit_wrong_name.c'], "a function with explicit type arguments must start with the template's name"),

@@ -113,7 +113,7 @@ def gen_functors(p, n):
         'int SetS_insert(SetS_t *s, SetS_elem x);',
         'int SetS_size(const SetS_t *s);', '']))
     p.add('set.c', '\n'.join([
-        '#define template Set, (O: Ordered): SetS',
+        '#define module Set, (O: Ordered): SetS',
         '#include "mod.h" // IWYU pragma: keep',
         '#include <stdlib.h>',
         'struct Set_node { struct Set_node *next; O_t key; };',

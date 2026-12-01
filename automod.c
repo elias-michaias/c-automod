@@ -633,6 +633,11 @@ typedef struct {
   size_t nparsig, cparsig;
   char **decl; /* names a template declares: renamed in each instance */
   size_t ndecl, cdecl;
+  int has_mem;     /* a module file with a template member: #define template <the module's name>, (...) */
+  int mem_line;
+  size_t mem_off, mem_len;
+  char *mem_text;
+  char *unit; /* a split module's generated source, which the build compiles in place of path */
   int is_inst; /* generated from a template */
   char *ispec; /* for an instance: "vec(int)", to spot a name used twice */
   char *tmpl; /* for an instance: the template it comes from */
@@ -1225,6 +1230,8 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
     }
     it = &m->it[m->nit - 1];
     it->priv = t[a].flag == F_PRIV;
+    it->soff = t[a].off;
+    it->eoff = t[semi].off + t[semi].len;
     it->is_type = 1;
     it->is_td = is_td;
     it->is_agg = is_agg;
@@ -1272,6 +1279,8 @@ static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
     collect_tags(m, t, a, b);
   add_item(m, I_BODY, cs, o.p, o.n, &t[a]);
   m->it[m->nit - 1].priv = t[a].flag == F_PRIV;
+  m->it[m->nit - 1].soff = t[a].off;
+  m->it[m->nit - 1].eoff = t[semi].off + t[semi].len;
   m->it[m->nit - 1].name = decl_name(t, a, b);
   free(o.p);
 }
@@ -1337,19 +1346,17 @@ static char *pkg_arg(const Mod *m, int line, const char **rp, const char *e) {
 static void module_head(Mod *m, const Tok *k, const char *r, const char *e, int tmpl) {
   const char *bad = "a parameter is a name and a kind: vec, (t: type) or Set, (O: Ordered)";
   r = dir_skip(r, e, 0);
-  /* The parameters follow a comma, #define template vec, (T: type). That's the form an
-   * editor's preprocessor reads inside the header's gates (see CMOD_THIS in the header). A
-   * module has no parameters: a parametric unit is a template, a type constructor. */
-  if (!tmpl) {
-    if (r < e && (*r == ',' || *r == '('))
-      fail_at(m, k->line, "a module has no parameters: a parametric unit is a template, "
-                          "#define template vec, (T: type)");
-  } else if (r < e && *r == ',') {
+  /* The parameters follow a comma: #define template vec, (T: type) for types, and
+   * #define module Set, (O: Ordered) for signatures. That's the form an editor's preprocessor
+   * reads inside the header's gates (see CMOD_THIS in the header). The keyword follows the kind. */
+  if (r < e && *r == ',') {
     r++;
     r = dir_skip(r, e, 0);
     if (r >= e || *r != '(')
       fail_at(m, k->line, bad);
-  } else
+  } else if (r < e && *r == '(')
+    fail_at(m, k->line, bad);
+  else if (tmpl)
     fail_at(m, k->line, "a template needs parameters: #define template vec, (T: type)");
   if (r < e && *r == '(') {
     r++;
@@ -1384,7 +1391,25 @@ static void module_head(Mod *m, const Tok *k, const char *r, const char *e, int 
     }
     r++;
     if (!m->npar)
-      fail_at(m, k->line, "a template needs at least one parameter");
+      fail_at(m, k->line, "a parametric unit needs at least one parameter");
+    {
+      size_t j, nt = 0, ns = 0;
+      for (j = 0; j < m->nparsig; j++) {
+        if (m->parsig[j])
+          ns++;
+        else
+          nt++;
+      }
+      if (nt && ns)
+        fail_at(m, k->line, "a parameter list is all types, #define template vec, (T: type), or all "
+                            "signatures, #define module Set, (O: Ordered), not both");
+      if (tmpl && ns)
+        fail_at(m, k->line, "a signature parameter needs #define module: a parametric module is "
+                            "#define module Set, (O: Ordered)");
+      if (!tmpl && nt)
+        fail_at(m, k->line, "a type parameter needs #define template: a type constructor is "
+                            "#define template vec, (T: type)");
+    }
     r = dir_skip(r, e, 0);
   }
   if (r < e && *r == ':') {
@@ -1488,6 +1513,19 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         m->modname = xstrndup(s2, (size_t)(r - s2));
         no_dots(m, k->line, r, e);
         module_head(m, k, r, e, tmpl);
+      } else if (r > s2 && tmpl) {
+        /* a template in a module is the module's type: its name is the module's, since only the
+         * module's name registers in the gates and imports */
+        if (strlen(m->modname) != (size_t)(r - s2) || memcmp(m->modname, s2, (size_t)(r - s2)))
+          fail_at(m, k->line, "a template in a module is named as the module: "
+                              "#define template <the module's name>, (T: type)");
+        if (m->has_mem)
+          fail_at(m, k->line, "a module has one template member");
+        m->has_mem = 1;
+        m->mem_line = k->line;
+        m->mem_off = k->off;
+        m->mem_len = k->len;
+        m->mem_text = xstrndup(k->s, k->len);
       }
     } else if (nl == strlen(g_iname) && !memcmp(q, g_iname, nl)) {
       r = ne;
@@ -2820,6 +2858,108 @@ static int is_generated(const char *src, size_t n) {
   return 0;
 }
 
+static int cls_ident(char c) {
+  return isalnum((unsigned char)c) || c == '_';
+}
+
+/* the identifiers of a list (a, b, c) that starts at s[p], which is '('. Returns the index of the
+ * ')' that closes it, or n if the list isn't identifiers only. */
+static size_t cls_list(const char *s, size_t n, size_t p, char ***ids, size_t *nid) {
+  size_t k = p + 1;
+  for (;;) {
+    size_t a;
+    while (k < n && isspace((unsigned char)s[k]))
+      k++;
+    if (k < n && s[k] == ')')
+      return k;
+    a = k;
+    while (k < n && cls_ident(s[k]))
+      k++;
+    if (k == a || isdigit((unsigned char)s[a]))
+      return n;
+    *ids = xrealloc(*ids, (*nid + 1) * sizeof **ids);
+    (*ids)[(*nid)++] = xstrndup(s + a, k - a);
+    while (k < n && isspace((unsigned char)s[k]))
+      k++;
+    if (k < n && s[k] == ',') {
+      k++;
+      continue;
+    }
+    if (k < n && s[k] == ')')
+      return k;
+    return n;
+  }
+}
+
+/* Which parameters a declaration depends on, for the template tmpl with parameters par: bit 1 when
+ * it applies the template to one of its own parameters (vec(T)), bit 2 when it applies it to a
+ * parameter of its own, one that is listed as NAME(U)(...). Concrete arguments, vec(int), add
+ * neither bit. */
+static int classify_text(const char *s, size_t n, const char *tmpl, char **par, size_t npar) {
+  size_t i, tl = strlen(tmpl), nu = 0, cu = 0;
+  char **ul = NULL;
+  int bits = 0;
+  for (i = 0; i < n; i++) {
+    size_t b;
+    if (!cls_ident(s[i]) || (i > 0 && cls_ident(s[i - 1])))
+      continue;
+    b = i;
+    while (b < n && cls_ident(s[b]))
+      b++;
+    if (b < n && s[b] == '(') {
+      char **ids = NULL;
+      size_t nid = 0, c, q = b;
+      c = cls_list(s, n, b, &ids, &nid);
+      if (c < n) {
+        q = c + 1;
+        while (q < n && isspace((unsigned char)s[q]))
+          q++;
+        if (q < n && s[q] == '(') {
+          size_t w;
+          for (w = 0; w < nid; w++)
+            if (name_index(par, npar, ids[w], strlen(ids[w])) < 0)
+              PUSH(ul, nu, cu, xstrdup(ids[w]));
+        }
+      }
+      {
+        size_t w2;
+        for (w2 = 0; w2 < nid; w2++)
+          free(ids[w2]);
+      }
+      free(ids);
+    }
+    i = b - 1;
+  }
+  for (i = 0; i < n; i++) {
+    size_t b;
+    if (!cls_ident(s[i]) || (i > 0 && cls_ident(s[i - 1])))
+      continue;
+    b = i;
+    while (b < n && cls_ident(s[b]))
+      b++;
+    if (b - i == tl && !memcmp(s + i, tmpl, tl) && b < n && s[b] == '(') {
+      char **ids = NULL;
+      size_t nid = 0, c, w;
+      c = cls_list(s, n, b, &ids, &nid);
+      if (c < n)
+        for (w = 0; w < nid; w++) {
+          if (name_index(par, npar, ids[w], strlen(ids[w])) >= 0)
+            bits |= 1;
+          else if (name_index(ul, nu, ids[w], strlen(ids[w])) >= 0)
+            bits |= 2;
+        }
+      for (w = 0; w < nid; w++)
+        free(ids[w]);
+      free(ids);
+    }
+    i = b - 1;
+  }
+  for (i = 0; i < nu; i++)
+    free(ul[i]);
+  free(ul);
+  return bits;
+}
+
 /* whether name is a type a template's text names as its own: a parameter, or the type argument of an
  * explicit function, as U in option_map(U)(...). A typedef of such a name is its editor default. */
 static int is_default_name(const char *src, size_t n, char **par, size_t npar, const char *name,
@@ -3592,6 +3732,232 @@ static char *default_type_name(const Mod *tm) {
   return b.p;
 }
 
+/* blanks the bytes of buf from a to b, keeping its newlines, so line numbers stay put */
+static void blank_span(char *buf, size_t a, size_t b) {
+  size_t x;
+  for (x = a; x < b; x++)
+    if (buf[x] != '\n')
+      buf[x] = ' ';
+}
+
+static void write_str(const char *path, const Buf *b);
+
+/* blanks a declaration and the `// -- private` line just above it, which is the declaration's own: left
+ * behind, the marker would make the next declaration private */
+static void blank_marker(char *buf, size_t a) {
+  size_t k = a;
+  while (k > 0 && (buf[k - 1] == ' ' || buf[k - 1] == '\t' || buf[k - 1] == '\n'))
+    k--;
+  if (k >= 13 && !memcmp(buf + k - 13, "// -- private", 13) &&
+      (k == 13 || buf[k - 14] == '\n')) {
+    size_t m = k - 13;
+    blank_span(buf, m, k);
+  }
+}
+
+static void blank_decl(char *buf, size_t a, size_t b) {
+  blank_span(buf, a, b);
+  blank_marker(buf, a);
+}
+
+static char **dir_names(const char *dir, size_t *n);
+static void free_names(char **v, size_t n);
+
+/* removes the units no module uses now: a module that lost its template member */
+static void prune_units(const char *dir, const Mod *ms, size_t n) {
+  size_t i, k, nn;
+  char **names;
+  Buf pat = {0};
+  bfmt(&pat, "automod: unit for %s,", g_hub);
+  names = dir_names(dir, &nn);
+  for (i = 0; i < nn; i++) {
+    const char *nm = names[i];
+    size_t L = strlen(nm), len = 0, eol = 0, live = 0;
+    char *p, *text;
+    if (L < 3 || strcmp(nm + L - 2, ".c"))
+      continue;
+    p = join(dir, nm);
+    text = slurp(p, &len);
+    if (text) {
+      while (eol < len && text[eol] != '\n')
+        eol++;
+      char *first = xstrndup(text, eol);
+      if (strstr(first, pat.p)) {
+        for (k = 0; k < n; k++)
+          if (ms[k].unit) {
+            const char *u = strrchr(ms[k].unit, '/');
+            if (u && !strcmp(u + 1, nm))
+              live = 1;
+          }
+        if (!live)
+          remove(p);
+      }
+      free(first);
+      free(text);
+    }
+    free(p);
+  }
+  free_names(names, nn);
+  free(pat.p);
+}
+
+/* A module file with a template member, #define template <its name>, (T: type), is two units: the
+ * module, which keeps the declarations that don't depend on the template's parameters, and the
+ * template, which keeps those that do (classify_text). Each unit is a file of its own, with the
+ * other's text blanked out, so the rest of the hub sees ordinary units. */
+static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, const char *out) {
+  size_t i, n0 = *np;
+  for (i = 0; i < n0; i++) {
+    Mod t, tm, tmp, nm_mod, nm_tpl;
+    Tok fk;
+    char *copy, *mtext, *ttext;
+    size_t srclen_t;
+    const char *q, *r, *e, *d;
+    size_t k;
+    Span *sp = NULL;
+    size_t ns = 0, cs = 0;
+    const char *path;
+    size_t srclen;
+    if (!(*msp)[i].has_mem)
+      continue;
+    path = (*msp)[i].path;
+    srclen = (*msp)[i].srclen;
+    copy = xstrndup((*msp)[i].src, srclen);
+    t = load_text(path, copy, srclen, root);
+    preprocess_local(&t);
+    parse(&t);
+    memset(&tm, 0, sizeof tm);
+    memset(&fk, 0, sizeof fk);
+    fk.line = (*msp)[i].mem_line;
+    q = strstr((*msp)[i].mem_text, "template") + 8;
+    while (*q == ' ' || *q == '\t')
+      q++;
+    while (idchar((unsigned char)*q))
+      q++;
+    r = q;
+    e = (*msp)[i].mem_text + strlen((*msp)[i].mem_text);
+    module_head(&tm, &fk, r, e, 1);
+    mtext = xstrndup(copy, srclen);
+    ttext = xstrndup(copy, srclen);
+    srclen_t = srclen;
+    /* the defaults, #define-like typedefs of the parameters, are the template's: the module's parse sees
+     * them as ordinary typedefs, so they are found here, and kept out of the module's declarations */
+    memset(&tmp, 0, sizeof tmp);
+    tmp.src = copy;
+    tmp.srclen = srclen;
+    tmp.par = tm.par;
+    tmp.npar = tm.npar;
+    default_spans(&tmp, &sp, &ns, &cs);
+    for (k = 0; k < ns; k++) {
+      blank_decl(mtext, sp[k].soff, sp[k].eoff);
+      /* the default stays in the template, for the editor, but its marker would make the template's next
+       * declaration private */
+      blank_marker(ttext, sp[k].soff);
+    }
+    for (k = 0; k < t.nit; k++) {
+      const Item *it = &t.it[k];
+      size_t a, b, dk;
+      int isdef = 0;
+      if (it->kind != I_BODY || it->eoff <= it->soff)
+        continue;
+      a = it->soff;
+      b = it->eoff;
+      for (dk = 0; dk < ns; dk++)
+        if (a >= sp[dk].soff && a < sp[dk].eoff)
+          isdef = 1;
+      if (isdef)
+        continue;
+      if (classify_text(copy + a, b - a, (*msp)[i].modname, tm.par, tm.npar) == 0)
+        blank_decl(ttext, a, b);
+      else
+        blank_decl(mtext, a, b);
+    }
+    free(sp);
+    blank_span(mtext, (*msp)[i].mem_off, (*msp)[i].mem_off + (*msp)[i].mem_len);
+    d = strstr(copy, "#define module");
+    if (d) {
+      /* the template's directive takes the module's line, so it comes before the include, as a
+       * template's directive does; the line count stays the same */
+      size_t ds = (size_t)(d - copy), dl = strcspn(d, "\n");
+      Buf nb = {0};
+      blank_span(ttext, ds, ds + dl);
+      blank_span(ttext, (*msp)[i].mem_off, (*msp)[i].mem_off + (*msp)[i].mem_len);
+      bput(&nb, ttext, ds);
+      bputs(&nb, (*msp)[i].mem_text);
+      bput(&nb, ttext + ds + dl, srclen - ds - dl);
+      free(ttext);
+      ttext = nb.p;
+      srclen_t = nb.n;
+    }
+    {
+      /* the module's unit: the file's text as the build compiles it, with #line pointing at the file
+       * and #include "mod.h" pointing at the header from .automod/units/ */
+      Buf ub = {0}, up = {0}, full = {0};
+      const char *base = strrchr((*msp)[i].noext, '/');
+      const char *inc = "#include \"mod.h\"", *hit;
+      char *hdr;
+      base = base ? base + 1 : (*msp)[i].noext;
+      bfmt(&up, "%s/units/%s.c", AUTO_DIR, base);
+      hdr = out[0] == '/' ? xstrdup(out) : NULL;
+      if (!hdr) {
+        hdr = xrealloc(NULL, strlen(out) + 7);
+        strcpy(hdr, "../../");
+        strcat(hdr, out);
+      }
+      /* the unit is compiled, so the editor's overrides of the template's own names stay off in it */
+      bfmt(&ub, "#define CMOD_IS_UNIT 1 /* automod: unit for %s, generated: do not edit */\n#line 1 ", g_hub);
+      put_c_string(&ub, path);
+      bputc(&ub, '\n');
+      hit = strstr(mtext, inc);
+      if (hit) {
+        bput(&ub, mtext, (size_t)(hit - mtext));
+        bfmt(&ub, "#include \"%s\"", hdr);
+        bputs(&ub, hit + strlen(inc));
+      } else
+        bputs(&ub, mtext);
+      if (root && *root)
+        bfmt(&full, "%s/%s", root, up.p);
+      else
+        bfmt(&full, "%s", up.p);
+      mkdirs(full.p);
+      write_str(full.p, &ub);
+      free(hdr);
+      free(full.p);
+      free(ub.p);
+      nm_mod = load_text(path, mtext, srclen, root);
+      nm_mod.unit = up.p;
+    }
+    nm_tpl = load_text(path, ttext, srclen_t, root);
+    if ((*msp)[i].pkg) {
+      nm_mod.pkg = xstrdup((*msp)[i].pkg);
+      nm_tpl.pkg = xstrdup((*msp)[i].pkg);
+    }
+    (*msp)[i] = nm_mod;
+    PUSH(*msp, *np, *cp, nm_tpl);
+    free(copy);
+  }
+}
+
+/* a manual function that takes only its own type arguments, not the template's: a generic member, which
+ * has no owner, so it's copied per explicit argument and has no dispatch */
+static int xit_is_generic(const Mod *tm, const XItem *x) {
+  int b = classify_text(tm->src + x->soff, x->eoff - x->soff, tm->modname, tm->par, tm->npar);
+  return (b & 1) == 0;
+}
+
+/* the start of a copy's text, as an instance's is: the copy names its module, and includes the header, so
+ * it compiles on its own in source mode. Its body starts on line `line` of the template, as the padding
+ * says. */
+static void copy_head(Buf *ct, const char *path, const char *what, const char *cname, int line) {
+  int pad;
+  bputs(ct, "#line 1 ");
+  put_c_string(ct, path);
+  bfmt(ct, " /* automod: copy of %s, generated: do not edit */\n", what);
+  bfmt(ct, "#define %s %s\n#include \"%s\"\n", g_mname, cname, g_hub);
+  for (pad = 3; pad < line; pad++)
+    bputc(ct, '\n');
+}
+
 static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gendir,
                              const char *root) {
   size_t i, q, nreq = 0, creq = 0, copy_start = 0, copy_end = 0;
@@ -3635,6 +4001,15 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
     t = load_text(ms[i].path, copy, ms[i].srclen, root);
     preprocess_local(&t);
     parse(&t);
+    if (getenv("AUTOMOD_CLASSIFY")) {
+      size_t k2;
+      for (k2 = 0; k2 < t.nit; k2++)
+        if (t.it[k2].kind == I_BODY && t.it[k2].text)
+          fprintf(stderr, "classify %s line %d group %d span %.40s\n", ms[i].modname, t.it[k2].oline,
+                  classify_text(t.it[k2].text, strlen(t.it[k2].text), ms[i].modname, ms[i].par,
+                                ms[i].npar),
+                  t.src + t.it[k2].soff);
+    }
     for (j = 1; j + 1 < t.ntok; j++) {
       /* a bare template name as a type is refused: the template's own type is written NAME(params) */
       int tag, decl;
@@ -3727,7 +4102,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         /* two levels, so the parameters are expanded before they are pasted (a #define T int
          * in the template's file must reach the name) */
         Buf scratch = {0}, *mb = &g_xmacro;
-        if (!nparam && !g_dispatch) {
+        if (!nparam && !g_dispatch && !xit_is_generic(&ms[i], &x)) {
           /* without dispatch, NAME(A.., B..) names the copy for the owner of the arguments A.., with the
            * function's own type arguments B..: option_map(int, float) is option_int_map_float */
           size_t o;
@@ -3779,7 +4154,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
               Buf nm = {0};
               if (strcmp(g_xtup[g].name, x.name) || g_xtup[g].nargs != x.nxpar)
                 continue;
-              if (!g_dispatch)
+              if (!g_dispatch || xit_is_generic(&ms[i], &x))
                 continue;
               owner = manual_sig(&ms[i], &x, &ar);
               if (owner < 0 || ar < 1) {
@@ -3876,7 +4251,8 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           continue;
         tk = lex(tm->src + x->soff, x->eoff - x->soff, &cnt);
         for (g2 = 0; g2 < g_nxtup; g2++) {
-          if (strcmp(g_xtup[g2].name, x->name) || g_xtup[g2].nargs != x->nxpar + tuple_owner_n(tm))
+          if (strcmp(g_xtup[g2].name, x->name) ||
+              g_xtup[g2].nargs != x->nxpar + (xit_is_generic(tm, x) ? 0 : tuple_owner_n(tm)))
             continue;
           for (k2 = 0; k2 + 3 < cnt; k2++) {
             size_t j2, mi = (size_t)-1, nb = 0, w;
@@ -3897,7 +4273,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
               }
               ui = name_index(x->xpar, x->nxpar, tk[j2].s, tk[j2].len);
               bind = xrealloc(bind, (nb + 1) * sizeof *bind);
-              bind[nb++] = xstrdup(ui >= 0 ? g_xtup[g2].args[tuple_owner_n(tm) + ui] : "");
+              bind[nb++] = xstrdup(ui >= 0 ? g_xtup[g2].args[(xit_is_generic(tm, x) ? 0 : tuple_owner_n(tm)) + ui] : "");
               if (ui < 0) {
                 nb = 0;
                 break;
@@ -4092,14 +4468,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
                 c.msuffix = suf.p;
                 /* the function starts on its own line in the template: the copy's lines are
                  * counted from the first line, so pad it there and the symbol table is right */
-                bputs(&ct, "#line 1 ");
-                put_c_string(&ct, tm->path);
-                bfmt(&ct, " /* automod: copy of %s, generated: do not edit */\n", x->name);
-                {
-                  int pad;
-                  for (pad = 1; pad < x->line; pad++)
-                    bputc(&ct, '\n');
-                }
+                copy_head(&ct, tm->path, x->name, cname.p, x->line);
                 inst_text(&ct, tm->src + x->soff, x->eoff - x->soff, &c);
                 bfmt(&ct, "\n#define %s %s\n", g_mname, cname.p);
                 cm = load_text_off(tm->path, ct.p, ct.n, root, 1);
@@ -4123,6 +4492,61 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         }
       }
     } while (*np > before);
+  /* a generic member is copied for each explicit argument: it has no owner, so its name is its own and
+   * its arguments' (box_get(int) is box_get_int). The indices are read again after each copy, since adding a
+   * module can move the array. */
+  {
+    size_t i3, x3, g3, w3;
+    for (i3 = 0; i3 < *np; i3++) {
+      if (!(*msp)[i3].npar || !(*msp)[i3].modname)
+        continue;
+      for (x3 = 0; x3 < (*msp)[i3].nxit; x3++) {
+        XItem xc;
+        if (!(*msp)[i3].xit[x3].manual || !xit_is_generic(&(*msp)[i3], &(*msp)[i3].xit[x3]))
+          continue;
+        xc = (*msp)[i3].xit[x3];
+        for (g3 = 0; g3 < g_nxtup; g3++) {
+          Inst c;
+          Buf suf = {0}, cname = {0}, ct = {0};
+          Mod cm;
+          size_t cr;
+          const Mod *tm = &(*msp)[i3];
+          if (strcmp(g_xtup[g3].name, xc.name) || g_xtup[g3].nargs != xc.nxpar)
+            continue;
+          for (w3 = 0; w3 < g_xtup[g3].nargs; w3++)
+            bfmt(&suf, "%s%s", w3 ? "_" : "", g_xtup[g3].args[w3]);
+          bfmt(&cname, "%s_%s", xc.name, suf.p);
+          if (has_copy(*msp, *np, cname.p)) {
+            free(suf.p);
+            free(cname.p);
+            continue;
+          }
+          memset(&c, 0, sizeof c);
+          c.tmpl = tm;
+          c.inst = tm->modname;
+          c.fpar = xc.xpar;
+          c.farg = g_xtup[g3].args;
+          c.nfpar = xc.nxpar;
+          c.mname = xc.name;
+          c.msuffix = suf.p;
+          copy_head(&ct, tm->path, xc.name, cname.p, xc.line);
+          inst_text(&ct, tm->src + xc.soff, xc.eoff - xc.soff, &c);
+          bfmt(&ct, "\n#define %s %s\n", g_mname, cname.p);
+          cm = load_text_off(tm->path, ct.p, ct.n, root, 1);
+          cm.is_inst = 1;
+          cm.ispec = xstrdup(cname.p);
+          cm.tmpl = xstrdup(tm->modname);
+          for (cr = copy_start; cr < copy_end; cr++)
+            if (req[cr].file == i3)
+              PUSH(cm.imp, cm.nimp, cm.cimp, xstrdup(req[cr].name));
+          cm.sigline = tm->sigline;
+          PUSH(*msp, *np, *cp, cm);
+          free(suf.p);
+          free(cname.p);
+        }
+      }
+    }
+  }
   }
 
   for (q = 0; q < nreq; q++) {
@@ -5037,8 +5461,20 @@ static void order_groups(const Mod *ms, const size_t *gl, const size_t *gh,
   for (x = gl[g]; x < gh[g]; x++)
     for (k = 0; k < ms[x].nimp; k++) {
       long j = group_named(ms, gl, ng, ms[x].imp[k]);
+      size_t j2;
       if (j >= 0 && (size_t)j != g)
         order_groups(ms, gl, gh, ng, (size_t)j, state, ord, no);
+      /* importing a template means importing its instances, which must come before this group */
+      for (j2 = 0; j2 < ng; j2++) {
+        size_t y;
+        if (j2 == g)
+          continue;
+        for (y = gl[j2]; y < gh[j2]; y++)
+          if (ms[y].is_inst && ms[y].tmpl && !strcmp(ms[y].tmpl, ms[x].imp[k])) {
+            order_groups(ms, gl, gh, ng, j2, state, ord, no);
+            break;
+          }
+      }
     }
   ord[(*no)++] = g;
 }
@@ -5857,6 +6293,8 @@ static char *unity_rel(const char *udir, const char *src) {
 /* The source file of module m: an instance's is its file in the gen folder. */
 static char *member_src(const Mod *m, const char *gd) {
   Buf b = {0};
+  if (m->unit)
+    return xstrdup(m->unit);
   if (!m->is_inst)
     return xstrdup(m->path);
   bfmt(&b, "%s/%s.c", gd, m->modname);
@@ -6851,12 +7289,16 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   if (g_nvendor)
     bputs(&h, "#define package(P) CMOD_PKG_##P\n");
   emit_config(&h, out);
+  /* the template macros are the same in every unit: one guard, so a unity group can include the header
+   * more than once */
+  bputs(&h, "#ifndef CMOD_XMACROS\n#define CMOD_XMACROS\n");
   bputs(&h, g_xmacro.p ? g_xmacro.p : "");
+  bputs(&h, "#endif\n");
   {
     size_t td;
     for (td = 0; td < g_ntdef; td++) {
       size_t a;
-      bfmt(&h, "#define CMOD_EQ__%s_%s 1\n#if CMOD_EQ(CMOD_THIS, %s)\n",
+      bfmt(&h, "#define CMOD_EQ__%s_%s 1\n#if !defined(CMOD_IS_UNIT) && CMOD_EQ(CMOD_THIS, %s)\n",
            g_tdef[td].tmpl, g_tdef[td].tmpl, g_tdef[td].tmpl);
       if (g_tdef[td].tag)
         bfmt(&h, "typedef struct %s %s;\n", g_tdef[td].name, g_tdef[td].name);
@@ -6872,7 +7314,8 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
     for (md = 0; md < g_nmdef; md++) {
       /* a manual function's (U) is not its parameter list: the macro drops it; a plain operation's
        * parameters are its own, so the macro keeps them */
-      bfmt(&h, "#if CMOD_EQ(CMOD_THIS, %s)\n#undef %s\n", g_mdef[md].tmpl, g_mdef[md].name);
+      /* only in the template's own file: a unit of the same module, in a unity group, must not see it */
+      bfmt(&h, "#if !defined(CMOD_IS_UNIT) && CMOD_EQ(CMOD_THIS, %s)\n#undef %s\n", g_mdef[md].tmpl, g_mdef[md].name);
       if (g_mdef[md].narg)
         bfmt(&h, "#define %s(...) %s(__VA_ARGS__)\n", g_mdef[md].name, g_mdef[md].name);
       else
@@ -7702,6 +8145,16 @@ static int lsp_build(Lsp *L, Proj *p) {
     pkg_expand(&ms[i], ms, n);
   {
     char *ad = join(p->root, AUTO_DIR), *gd = source_dir(ad);
+    split_members(&ms, &n, &c, p->root, p->out);
+    {
+      Buf ud = {0};
+      if (p->root && *p->root)
+        bfmt(&ud, "%s/%s/units", p->root, AUTO_DIR);
+      else
+        bfmt(&ud, "%s/units", AUTO_DIR);
+      prune_units(ud.p, ms, n);
+      free(ud.p);
+    }
     expand_templates(&ms, &n, &c, gd, p->root);
     free(gd);
     free(ad);
@@ -11902,6 +12355,16 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(cmd, "hub")) {
     char *gd = source_dir(AUTO_DIR);
+    split_members(&ms, &n, &c, nroot, out);
+    {
+      Buf ud = {0};
+      if (*nroot)
+        bfmt(&ud, "%s/%s/units", nroot, AUTO_DIR);
+      else
+        bfmt(&ud, "%s/units", AUTO_DIR);
+      prune_units(ud.p, ms, n);
+      free(ud.p);
+    }
     for (k = 0; k < n; k++)
       pkg_expand(&ms[k], ms, n);
     expand_templates(&ms, &n, &c, gd, nroot);

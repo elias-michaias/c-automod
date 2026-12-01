@@ -1,4 +1,4 @@
-#define template Table, (K: Ordered, V: Showable)
+#define module Table, (K: Ordered, V: Showable)
 #include "mod.h" // IWYU pragma: keep
 #include <stdlib.h>
 

@@ -221,6 +221,34 @@ Types and typedefs in a template are always public, since a file that uses an in
 - A call inside a disabled `#if` branch still creates its instance.
 - Only `automod hub` and `automod lsp` build instances. `gen`, `link`, and `print` refuse templates.
 
+### Templates in modules
+
+A template can be a member of a module, declared in the module's file. The template takes the module's name, since only the module's name is what other files import:
+
+```c
+/* vec.c */
+#define module vec
+#include "mod.h"
+// -- private
+typedef int T;                       /* the editor's default for T */
+#define template vec, (T: type)
+struct vec(T) { T items[8]; int len; };
+int vec_push(vec(T) *v, T x) { /* ... */ return 1; }
+int vec_banner(void) { return 42; }  /* an ordinary member of the module */
+```
+
+`vec(int)` is then a type in any file that imports `vec`. Each declaration in the file goes to one of four groups, by the parameters it uses:
+- **The template's parameter** (`vec(T)`): copied for each instance, like `vec_push` for `vec(int)`.
+- **The function's own type argument** (`box_get(U)` with `box(U)`): a generic member, copied for each explicit argument. It has no owner: `box_get(int)` is `box_get_int`.
+- **Both** (`option_map(U)` that uses `option(T)`): copied for each explicit argument and each owner. With `dispatch=builtin` or `c11`, the owner is chosen from the value.
+- **Neither**: an ordinary member, compiled once in the module's own file.
+
+Dispatch only changes the group with an owner. A generic member is called the same way with dispatch on or off: `box_get(int)`. A function with an owner takes one argument when dispatch is on, and the owner is chosen from the value: `option_map(float)(&a, half)`. With dispatch off, it takes the owner explicitly: `option_map(int, float)(&a, half)`.
+
+The module's file splits into a module unit and a template unit, and the build compiles the module unit from `.automod/units/`. This works with unity on or off, with fragments on or off, and with `templates=inline` or `templates=source`. The language server shows the template's own file the same way: the editor default, `typedef int T;`, gives the template's own names a type. A parameter's own editor default is a private `typedef` or `#define`, as above.
+
+Remove the template line and the unit goes with it.
+
 ## Signatures and functors
 
 A signature states what a module must define. It's declared in a file of its own, which isn't compiled:
@@ -247,11 +275,11 @@ A signature isn't imported. `#define import (Ordered)` is an error.
 
 ### Functors
 
-A functor is a module that takes modules. A parameter whose kind is a signature accepts any module that satisfies it:
+A functor is a parametric module: `#define module Set, (O: Ordered)` takes modules. A parameter whose kind is a signature accepts any module that satisfies it. The keyword follows the parameters: `template` takes type parameters, `module` takes signature parameters, and one list can't mix them:
 
 ```c
 /* set.c */
-#define template Set, (O: Ordered): SetS
+#define module Set, (O: Ordered): SetS
 #include "mod.h"
 #include <stdlib.h>
 
@@ -301,16 +329,16 @@ The name can be defined above or below `#include "mod.h"`, and an export can nam
 
 The call checks its argument. `Set(Other)` reports which function is missing, at the call. The instance imports its arguments, so a file that imports only `(Set)` still sees `IntOrd`. The file that calls a functor imports it: `#define import (Set)`.
 
-A functor can take several modules, `#define template Table, (K: Ordered, V: Showable)`, applied as `Table(IntOrd, Name)`. Each argument is checked against its own signature, and each parameter is replaced by its own argument. A file can export an instance it applies itself: with `#define export (IntSet)` and `#define IntSet Set(IntOrd)`, importers of the file see `IntSet_insert` and `IntSet_t`, and the file doesn't import `IntSet`. The export is refused if the name is an instance some other file applied, or a name the file doesn't define.
+A functor can take several modules, `#define module Table, (K: Ordered, V: Showable)`, applied as `Table(IntOrd, Name)`. Each argument is checked against its own signature, and each parameter is replaced by its own argument. A file can export an instance it applies itself: with `#define export (IntSet)` and `#define IntSet Set(IntOrd)`, importers of the file see `IntSet_insert` and `IntSet_t`, and the file doesn't import `IntSet`. The export is refused if the name is an instance some other file applied, or a name the file doesn't define.
 
-A functor can also assert a result signature, `#define template Set, (O: Ordered): SetS`. The hub checks the functor's own body against `SetS`, and checks every instance too. Its own file sees the parameter names declared, so the editor reads the body without placeholders.
+A functor can also assert a result signature, `#define module Set, (O: Ordered): SetS`. The hub checks the functor's own body against `SetS`, and checks every instance too. Its own file sees the parameter names declared, so the editor reads the body without placeholders.
 
 Several signatures can be asserted, as in `#define module foo: A, B`.
 
 ### Limits
 
 - `type` is reserved. It's the kind of a type parameter, so a signature can't be named `type`.
-- A module that asserts a signature can't include `mod.h`. The assertion line reads as a C macro call, so the header's gates fail to compile. Such a module declares what it uses. Templates and functors can include `mod.h`, and so can any module that doesn't assert a signature.
+- A module that asserts a signature can't include `mod.h`. The assertion line reads as a C macro call, so the header's gates fail to compile. Such a module declares what it uses. Parametric modules (templates and functors) can include `mod.h`, and so can any module that doesn't assert a signature.
 
 ## Names
 

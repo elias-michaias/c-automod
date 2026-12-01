@@ -1,6 +1,6 @@
-"""explicit_manual_refusals: a function with its own type argument is refused with dispatch when no
-parameter has the template's type to choose its instance by. Without dispatch it is not refused: its
-copies are called by name."""
+"""explicit_manual_refusals: a function with its own type argument is refused with dispatch when it has a
+parameter of the template's type that the call would choose its instance by, and it isn't refused when it
+has none: that is a generic member, with no owner to choose."""
 import harness
 
 TPL = ('#define template option, (T: type)\n#include "mod.h"\n#define T int\n'
@@ -22,4 +22,4 @@ def run(p):
     p.write('option.c', '#define template option, (T: type)\n#include "mod.h"\n#define T int\n'
             'struct option(T) { int has; T value; };\n'
             'option(U) option_map(U)(int n, U (*f)(int)) { option(U) o = {0, 0}; return o; }\n')
-    p.hub('option.c', 'app.c', ok=False, msg="no parameter of the template's type")
+    p.hub('option.c', 'app.c')
