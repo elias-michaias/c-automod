@@ -7881,7 +7881,10 @@ static long rn_declname(const Tok **p, size_t a, size_t b) {
       break;
     if (tp(p[i], '(')) {
       size_t e = rn_close(p, b, i);
-      if (e == i + 2 && p[i + 1]->kind == T_ID && !rn_kwd(p[i + 1])) {
+      /* a macro call's argument, as FT_DEFINE_SERVICE( Properties ), is not a declarator: the
+       * expansion declares the names */
+      if (e == i + 2 && p[i + 1]->kind == T_ID && !rn_kwd(p[i + 1]) &&
+          !(i > a && p[i - 1]->kind == T_ID && rn_pp && mfind(rn_pp, p[i - 1]->s, p[i - 1]->len))) {
         name = (long)(i + 1);
         i = e + 1;
         continue;
