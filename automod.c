@@ -8384,10 +8384,12 @@ static int rn_known_macro(const Tok *t) {
  * expanded there, since the preprocessor sees no definition of it in that file */
 static RnFile *rn_scope_f;
 
+static int rn_pkg_has(const Tok *t);
+
 /* a package macro that isn't in effect in f: a call to it is a call to the name, as the
  * preprocessor reads it */
 static int rn_out_of_scope(const RnFile *f, const Tok *t) {
-  return rn_find(&rn_pkg_macros, t) && !rn_find(&f->inE, t);
+  return rn_pkg_has(t) && !rn_find(&f->inE, t);
 }
 
 /* A file-scope macro call p[a..close]: its expansion, renamed, replaces it in the copy,
@@ -10170,6 +10172,7 @@ static void rn_package(const char *prefix, const char **names, const char **rels
       for (q = d; q < rn_defs.n; q++)
         rn_set_str(&fs[k].defs, rn_defs.v[q]);
     }
+  rn_sort(&rn_pkg_macros);
   rn_sort(&rn_ord);
   rn_typedef_guards();
   rn_sort(&rn_ord);
