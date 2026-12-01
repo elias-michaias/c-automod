@@ -35,12 +35,12 @@ The hub's time grows faster than linearly in the number of functor applications,
 
 | files | lines | `automod rename` | hub on the copies | hub with `vendor.PREFIX=DIR` | vendor cost |
 |---|---|---|---|---|---|
-| 50 | 791 | 6 ms | 7 ms | 12 ms | 4 ms |
-| 200 | 3,191 | 24 ms | 48 ms | 71 ms | 23 ms |
-| 500 | 7,991 | 63 ms | 247 ms | 300 ms | 53 ms |
-| 1000 | 15,991 | 131 ms | 949 ms | 1,077 ms | 129 ms |
+| 50 | 791 | 7 ms | 7 ms | 12 ms | 5 ms |
+| 200 | 3,191 | 27 ms | 48 ms | 73 ms | 25 ms |
+| 500 | 7,991 | 70 ms | 236 ms | 303 ms | 67 ms |
+| 1000 | 15,991 | 150 ms | 969 ms | 1,101 ms | 131 ms |
 
-The renamer is linear: about 0.13 ms per file. The vendor cost is the renamer plus writing the copies. The hub on the copies is the same work as a project that doesn't vendor, and it's where the time is at large sizes. Each file imports the template, so it sees all of its instances. Its build file names the template's stamp, not each instance, so for the same 1000 modules as a plain project `deps.mk` is 85 KB, where it was 24 MB before stamps. Most of the hub's remaining time is in working out what each file sees, since each one sees all 1000 instances.
+The renamer is linear: about 0.15 ms per file. The vendor cost is the renamer plus writing the copies. The hub on the copies is the same work as a project that doesn't vendor, and it's where the time is at large sizes. Each file imports the template, so it sees all of its instances. Its build file names the template's stamp, not each instance, so for the same 1000 modules as a plain project `deps.mk` is 85 KB, where it was 24 MB before stamps. Most of the hub's remaining time is in working out what each file sees, since each one sees all 1000 instances.
 
 Run `python3 bench/rename.py --files 50,200,500,1000` to reproduce. `bench/results/vendor.json` has the raw numbers.
 

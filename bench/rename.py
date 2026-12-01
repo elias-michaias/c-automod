@@ -85,7 +85,7 @@ def bench(n, funcs, repeat):
         plain.mkdir()
         (plain / 'automod.conf').write_text('out=mod.h\n')
         (plain / 'app.c').write_text((proj / 'app.c').read_text())
-        for f in sorted((proj / '.cmod' / 'vendor' / 'lib').glob('*.c')):
+        for f in sorted((proj / '.automod' / 'vendor' / 'lib').glob('*.c')):
             shutil.copy(f, plain / f.name)
         copies = sorted(p.name for p in plain.glob('*.c') if p.name != 'app.c')
         hub_plain = lambda: run([exe, 'hub', 'app.c'] + copies, plain)

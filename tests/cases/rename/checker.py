@@ -176,6 +176,11 @@ def check(d):
         if r.returncode != 0:
             return f"{d.name}: refused: {r.stderr.strip()}"
         ords, tags, expansions = load_map(ren / 'rename.map')
+        for line in lines[1:]:
+            if line.startswith('has:'):
+                name = line.split(':', 1)[1].strip()
+                if name not in ords and name not in tags:
+                    return f"{d.name}: rename.map has no name '{name}'"
         for f in files:
             before = (orig / f).read_text()
             after = (ren / f).read_text()

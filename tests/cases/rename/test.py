@@ -3,17 +3,136 @@ expect file, and every case that's meant to rename must pass the AST oracle (cla
 rename map applied, equals the renamed file's), the skeleton check (only identifiers changed), and
 the behavior check (the original and the renamed program print the same thing). The cases that are
 meant to be refused must be refused, with the message their expect file names."""
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import checker  # noqa: E402
 import harness  # noqa: E402
 
 PROJECT = None
 
 
+def directory_mode():
+    """A folder is renamed whole: its files keep their relative paths, a quoted include
+    still finds its copy, and the files compile and run against each other."""
+    work = Path(tempfile.mkdtemp(prefix='automod-rename-dir-'))
+    try:
+        src = work / 'src'
+        (src / 'sub').mkdir(parents=True)
+        (src / 'app.c').write_text('#include <stdio.h>\n#include "sub/b.h"\n'
+                                   'int main(void) { printf("%d\\n", ext_b()); return 0; }\n')
+        (src / 'sub' / 'b.h').write_text('int ext_b(void);\n')
+        (src / 'sub' / 'b.c').write_text('#include "b.h"\nint ext_b(void) { return 3; }\n')
+        r = checker.run([checker.exe, 'rename', '-o', str(work / 'out'), 'tp', 'src'], work)
+        if r.returncode:
+            raise harness.Check('directory rename: ' + r.stderr.strip())
+        out = work / 'out'
+        for rel in ('app.c', 'sub/b.c', 'sub/b.h', 'rename.map'):
+            if not (out / rel).exists():
+                raise harness.Check(f'directory rename: {rel} is missing')
+        if 'ord ext_b tp_ext_b' not in (out / 'rename.map').read_text():
+            raise harness.Check('directory rename: ext_b is not in the map')
+        if 'tp_ext_b()' not in (out / 'app.c').read_text():
+            raise harness.Check('directory rename: the call was not renamed')
+        r = checker.run([checker.CC, '-std=gnu11', '-w', '-I.', '-Isub', 'app.c', 'sub/b.c',
+                         '-o', checker.EXE], out)
+        if r.returncode:
+            raise harness.Check('directory rename: the copy does not build: ' + r.stderr.strip())
+        r = checker.run([str(out / checker.EXE)], out)
+        if r.returncode or r.stdout.strip() != '3':
+            raise harness.Check(f'directory rename: output {r.stdout.strip()!r}, expected 3')
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def keep_options():
+    """--keep NAME leaves a name as written everywhere, and --keep-file copies a file as
+    written. Here sys.h tests the macro WANT, which lib.h defines: without --keep=WANT the
+    package renames it and sys.h's test no longer sees it."""
+    work = Path(tempfile.mkdtemp(prefix='automod-rename-keep-'))
+    try:
+        src = work / 'src'
+        src.mkdir()
+        (src / 'lib.h').write_text('#define WANT 1\nint get_value(void);\nint other(void);\n')
+        (src / 'lib.c').write_text('#include "lib.h"\nint get_value(void) { return 7; }\n'
+                                   'int other(void) { return 1; }\n')
+        (src / 'sys.h').write_text('#ifdef WANT\n#define SYS_WANT 1\n#else\n#define SYS_WANT 0\n#endif\n')
+        (src / 'app.c').write_text('#include "lib.h"\n#include "sys.h"\n'
+                                   'int main(void) { return get_value() - 7 + other() - 1 + SYS_WANT - 1; }\n')
+        kept = ['--keep=WANT', '--keep=get_value', '--keep-file=sys.h']
+        r = checker.run([checker.exe, 'rename', *kept, '-o', str(work / 'out'), 'tp', 'src'], work)
+        if r.returncode:
+            raise harness.Check('keep options: ' + r.stderr.strip())
+        out = work / 'out'
+        for name in ('WANT', 'get_value'):
+            if f'ord {name} ' in (out / 'rename.map').read_text():
+                raise harness.Check(f'keep options: {name} was renamed')
+        if 'ord other tp_other' not in (out / 'rename.map').read_text():
+            raise harness.Check('keep options: other is not in the map')
+        if (out / 'sys.h').read_text() != (src / 'sys.h').read_text():
+            raise harness.Check('keep options: sys.h was not copied as written')
+        r = checker.run([checker.CC, '-std=gnu11', '-w', '-I.', 'app.c', 'lib.c', '-o', checker.EXE], out)
+        if r.returncode:
+            raise harness.Check('keep options: the copy does not build: ' + r.stderr.strip())
+        r = checker.run([str(out / checker.EXE)], out)
+        if r.returncode:
+            raise harness.Check(f'keep options: the copy returns {r.returncode}, expected 0')
+        plain = work / 'plain'
+        r = checker.run([checker.exe, 'rename', '-o', str(plain), 'tp', 'src'], work)
+        if r.returncode or 'ord WANT tp_WANT' not in (plain / 'rename.map').read_text():
+            raise harness.Check('keep options: without --keep, WANT should be renamed')
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def system_names():
+    """--cpp=cc keeps a name that a system header declares, when the package's code uses it
+    and the package declares it only in another unit. compat.h declares uid_t, which
+    <sys/types.h> declares too, and user.c uses the system's uid_t without compat.h. Without
+    the check, the rename gives user.c a name it doesn't declare."""
+    work = Path(tempfile.mkdtemp(prefix='automod-rename-sys-'))
+    try:
+        src = work / 'src'
+        src.mkdir()
+        (src / 'compat.h').write_text('typedef unsigned int uid_t;\nint impl_uid(uid_t u);\n')
+        (src / 'impl.c').write_text('#include "compat.h"\nint impl_uid(uid_t u) { return (int)u + 1; }\n')
+        (src / 'user.c').write_text('#include <stdio.h>\n#include <sys/types.h>\n'
+                                    'int impl_uid(unsigned int u);\n'
+                                    'int main(void) { uid_t u = 41; printf("%d\\n", impl_uid(u)); return 0; }\n')
+        plain = work / 'plain'
+        r = checker.run([checker.exe, 'rename', '-o', str(plain), 'tp', 'src'], work)
+        if r.returncode:
+            raise harness.Check('system names: ' + r.stderr.strip())
+        r = checker.run([checker.CC, '-std=gnu11', '-w', 'user.c', 'impl.c', '-o', checker.EXE], plain)
+        if r.returncode == 0:
+            raise harness.Check('system names: without --cpp=cc the copy should not build')
+        out = work / 'out'
+        r = checker.run([checker.exe, 'rename', '--cpp=cc', '--cpp-flags=-Isrc', '-o', str(out), 'tp', 'src'], work)
+        if r.returncode:
+            raise harness.Check('system names: ' + r.stderr.strip())
+        if 'uid_t' not in r.stderr:
+            raise harness.Check('system names: the note does not name uid_t')
+        if 'ord uid_t ' in (out / 'rename.map').read_text():
+            raise harness.Check('system names: uid_t was renamed')
+        r = checker.run([checker.CC, '-std=gnu11', '-w', 'user.c', 'impl.c', '-o', checker.EXE], out)
+        if r.returncode:
+            raise harness.Check('system names: the copy does not build: ' + r.stderr.strip())
+        r = checker.run([str(out / checker.EXE)], out)
+        if r.returncode or r.stdout.strip() != '42':
+            raise harness.Check(f'system names: output {r.stdout.strip()!r}, expected 42')
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def run(p):
+    directory_mode()
+    keep_options()
+    system_names()
     bad = checker.check_all()
     if bad:
         raise harness.Check(f'{len(bad)} rename case(s) failed: ' + '; '.join(bad))

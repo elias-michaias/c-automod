@@ -66,17 +66,23 @@ The package's own `automod.conf` isn't read. Your project's settings apply to it
 
 The renamer changes the names the package declares: functions, variables, types, enumerators, macros, module and signature names. It doesn't change a name the package only uses, such as a system function, and it doesn't change member names or labels. Declarations that don't define anything in the package, such as `int printf(...)`, are left alone.
 
-File-scope macro calls that declare names, such as `DEFINE_ADD(int)`, are replaced in the copy by their expansion, renamed. The copy keeps its line count, and the map lists each expansion.
+File-scope macro calls that declare names, such as `DEFINE_ADD(int)` or `CJSON_PUBLIC(int)`, are replaced in the copy by their expansion, renamed, when the package defines the macro once. The copy keeps its line count, and the map lists each expansion. A macro the package defines in more than one platform branch, such as `CJSON_PUBLIC`, is left as written, and the declaration after it is read, so `CJSON_PUBLIC(tp_cJSON *) tp_cJSON_Parse(...)` works on every platform. So is a call to a macro from a header outside the package. Inside an expansion, a macro defined under a platform branch is left for the C compiler, so each platform still gets its own body.
+
+The names of the C standard library, such as `printf`, `localtime`, `size_t`, and `stdout`, are never renamed, even where a platform branch of the package defines one for a system without it. sqlite does that for `localtime` on Windows CE.
+
+Code in a `#ifdef __cplusplus` region is read for its references only: a name there that the C code declares is renamed, but the region's own declarations aren't collected. A header with C++ sections, such as lodepng's, still compiles as C and as C++ after renaming. The renamer reads C, so a C++ source file such as lodepng's `lodepng.cpp` isn't renamed; pass it only C files.
+
+A tag the package only names, as in `struct timespec;` or `typedef struct stat stat_t`, is left as written. So is a header that stands in for a system header, such as a bundled `dirent.h` that a file also includes with `<>`. An X11-style `_XTYPEDEF_X` guard for one of the package's own types is renamed with it, so the system header defines its own type again.
 
 ## What's refused
 
 The renamer stops, and writes nothing, when it can't tell what a name refers to:
 
-- a macro call at file scope to a macro the package doesn't define, or a macro defined more than once;
-- a macro call followed by a block;
-- a `typedef struct X ...` where the package doesn't define or declare `X`. Write `struct X;` if the package owns it;
+- a call to a macro with two unconditional definitions, or a definition and an `#undef`: the renamer can't tell which one applies;
+- a call to a macro the package defines, followed by a block;
 - a quoted `#include` of a file in the package's folder that isn't passed in, which would leave its declarations unrenamed;
-- a prefix that would collide with a name the package already uses.
+- a prefix that would collide with a name the package already uses;
+- a declarator it can't read, such as a function pointer it can't name.
 
 The hub also refuses a file of your own that's in the copy folder and isn't a copy, so your files there are never replaced.
 
@@ -85,6 +91,21 @@ The hub also refuses a file of your own that's in the copy folder and isn't a co
 - **Clashes with your own names.** A function of yours named `my_vec_x` clashes with the package's `vec_x`, as two same-named functions would in any C project. The compiler reports it. The fix is on your side: rename your code with `automod rename`, using a prefix of your own, which gives it a different set of names.
 - **Packages that use `main`.** A module named `main` is refused, since `main` is a program's entry point. A library has no `main`.
 - **Names the renamer can't see.** A name the package gets from a header that isn't in the folder, or from a macro defined outside it, is left as it is.
-- **Real libraries.** The renamer and the hub are timed on generated packages of up to 1000 files, and it hasn't been run on a real library.
+- **Alternative platform backends in one folder.** A folder can hold several backends that are never compiled together. A backend can use a system name that another backend defines, and then renaming breaks it. Raylib is an example: its GLFW sources define `GLXContext`, and its RGFW backend uses the system's. If package renaming isn't working, rename with your system's preprocessor, adding the flags of each build configuration: `automod rename --cpp=cc --cpp-flags=STRING --cpp-flags=STRING ...`, where each `--cpp-flags` is one configuration. The vendor path doesn't take these options yet, so rename the package with them and vendor the result.
+- **Real libraries.** Which libraries the renamer has been run on, and how far each got, is in [Libraries it's been run on](#libraries-its-been-run-on). Alternative backends and some split releases still need a hand.
 
 The renamer itself, `automod rename`, is documented in [config.md](config.md#commands). The tests are `tests/cases/rename`, which checks the renamer against clang's AST, and `tests/cases/vendor`, which checks the hub and the copies, and `tests/lsp/test_vendor.py`, which checks the editor's view of them. The times are in [performance.md](performance.md#vendored-packages).
+
+## Libraries it's been run on
+
+The renamer's output compiles and runs for each of these, and matches the original library's output.
+
+- [nothings/stb](https://github.com/nothings/stb): stb_image, stb_image_write, stb_ds, stb_truetype, stb_rect_pack, stb_perlin, stb_vorbis
+- [DaveGamble/cJSON](https://github.com/DaveGamble/cJSON)
+- [richgel999/miniz](https://github.com/richgel999/miniz)
+- [floooh/sokol](https://github.com/floooh/sokol): sokol_time.h
+- [mackron/dr_libs](https://github.com/mackron/dr_libs): dr_wav, dr_mp3, dr_flac
+- [mackron/miniaudio](https://github.com/mackron/miniaudio)
+- [sqlite/sqlite](https://github.com/sqlite/sqlite): the amalgamation from sqlite.org
+- [lvandeve/lodepng](https://github.com/lvandeve/lodepng): rename `lodepng.c` and `lodepng.h` in one call, since the C++ section depends on the header's macros
+- [raysan5/raylib](https://github.com/raysan5/raylib): both desktop backends, GLFW and RGFW, rename with `--cpp=cc` and each configuration's flags, and compile, link, and run. The GLFW window was opened by hand, from a rename without these options.
