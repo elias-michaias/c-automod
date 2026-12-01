@@ -97,6 +97,10 @@ def system_names():
     the check, the rename gives user.c a name it doesn't declare."""
     work = Path(tempfile.mkdtemp(prefix='automod-rename-sys-'))
     try:
+        (work / 'probe.c').write_text('#include <sys/types.h>\nuid_t uid_probe;\n')
+        r = checker.run([checker.CC, '-std=gnu11', '-fsyntax-only', 'probe.c'], work)
+        if r.returncode:
+            raise harness.Skip('system names: this host\'s <sys/types.h> does not declare uid_t')
         src = work / 'src'
         src.mkdir()
         (src / 'compat.h').write_text('typedef unsigned int uid_t;\nint impl_uid(uid_t u);\n')
