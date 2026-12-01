@@ -81,8 +81,9 @@ def gen_templates(p, n):
     p.add('types.h', '#ifndef TYPES_H\n#define TYPES_H\n' +
           ''.join(f'typedef int ty{i};\n' for i in range(n)) + '#endif\n', hub=False)
     p.add('tpl.c', '\n'.join([
-        '#define template tpl, (t: type)',
+        '#define module tpl',
         '#include "mod.h" // IWYU pragma: keep',
+        '#define template tpl, (t: type)',
         '#include "types.h" // IWYU pragma: keep',
         'struct tpl(t) { t items[8]; int len; };',
         'int tpl_push(struct tpl(t) *v, t x) { if (v->len == 8) return 0; v->items[v->len++] = x; return 1; }',
@@ -163,8 +164,8 @@ def gen_dispatch(p, n):
     p.add('types.h', '#ifndef TYPES_H\n#define TYPES_H\n' +
           ''.join(f'typedef int ty{i};\n' for i in range(n)) + '#endif\n', hub=False)
     p.conf_extra = 'dispatch=builtin\n'
-    body = ['#define template vec, (t: type)', '#include "mod.h" // IWYU pragma: keep',
-            '#include "types.h" // IWYU pragma: keep',
+    body = ['#define module vec', '#include "mod.h" // IWYU pragma: keep',
+            '#define template vec, (t: type)', '#include "types.h" // IWYU pragma: keep',
             'struct vec(t) { t items[8]; int len; };']
     body += [f'int vec_op{j}(struct vec(t) *v, t x) {{ return (int)x + {j} + v->len; }}'
              for j in range(OPS)]
@@ -290,7 +291,7 @@ def lsp_edit(exe, root, path, edits):
     srv.barrier()
     secs = []
     for e in range(edits):
-        text = base + f'\nint tpl_edit{e}(const void *v) {{ (void)v; return {e}; }}\n'
+        text = base + f'\nint tpl_edit{e}(const struct tpl(t) *v) {{ (void)v; return {e}; }}\n'
         t = time.perf_counter()
         srv.notify('textDocument/didChange', {'textDocument': {'uri': lsp_uri(uri), 'version': e + 2},
                                               'contentChanges': [{'text': text}]})
