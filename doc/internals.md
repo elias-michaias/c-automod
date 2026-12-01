@@ -143,16 +143,6 @@ Go-to-definition doesn't read the header. The hub also writes a symbol table, `.
 
 `automod rename` is the same machinery pointed at a package. The lexer and the scanner find every name the package declares, and the renamer rewrites those identifiers with a prefix. The copies differ from the originals only in identifiers. The tests check that with clang's AST: the AST of each renamed file must equal the AST of the original with the same renames applied, and the text must differ only where an identifier does.
 
-## Limits
-
-These come from the design, and each one is listed in [language.md](language.md#limits) too.
-
-- It's not a C compiler. It doesn't parse expressions or types, and it doesn't handle K&R function definitions. A declaration the scanner can't classify is an error, not a guess.
-- A file can import at most 32 modules by name, because of the length of the macro chain.
-- A template's declared names must start with the template's name.
-- A module that asserts a signature can't include `mod.h`. The assertion reads as a macro call in a compiled file, and that breaks the gates.
-- Instances are checked when they're compiled, not when the template is written.
-
 ## Where to look
 
 Start at the banners in `automod.c`:
