@@ -109,3 +109,11 @@ The renamer's output compiles and runs for each of these, and matches the origin
 - [sqlite/sqlite](https://github.com/sqlite/sqlite): the amalgamation from sqlite.org
 - [lvandeve/lodepng](https://github.com/lvandeve/lodepng): rename `lodepng.c` and `lodepng.h` in one call, since the C++ section depends on the header's macros
 - [raysan5/raylib](https://github.com/raysan5/raylib): both desktop backends, GLFW and RGFW, rename with `--cpp=cc` and each configuration's flags, and compile, link, and run. The GLFW window was opened by hand, from a rename without these options.
+- [madler/zlib](https://github.com/madler/zlib): the whole library. `contrib/crc32vx/crc32_vx_hooks.h` is passed to the renamer by name, since a conditional quoted include is refused.
+- [troydhanson/uthash](https://github.com/troydhanson/uthash): `uthash.h`, `utlist.h` and `utarray.h`. `utstring.h` and `utstack.h` haven't been checked.
+- [lua/lua](https://github.com/lua/lua): all of `src/` except `onelua.c`, which is the alternative single-file build.
+- [libuv/libuv](https://github.com/libuv/libuv): the units CMake builds on Linux, from `src/` and `src/unix/`, renamed with `--cpp=cc`. `src/rtos` and `src/win` are left out.
+- [pnggroup/libpng](https://github.com/pnggroup/libpng): every unit. The public `png_` names keep their spelling, since libpng builds them with `png_ ## name`.
+- [PCRE2Project/pcre2](https://github.com/PCRE2Project/pcre2): the 8-bit library from its generated headers. The JIT and the programs with a `main` are left out.
+
+Two libraries are in progress and aren't in the list. [FreeType](https://gitlab.freedesktop.org/freetype/freetype) is refused: `src/sfnt/ttcmap.c` redefines `TTCMAPCITEM` before each `#include "ttcmapc.h"`, so the expansion depends on where the header is included, and the renamer's macro table has no positions. [SDL](https://github.com/libsdl-org/SDL) renames without refusal, but 4 of its 233 Linux units don't compile yet: `SDL_keymap.c`, where a struct tag is built by a macro whose argument goes through a second macro before the `##`; `SDL_stdlib.c`, where `copysign` is defined by the package's `libm` and its system prototype isn't visible to the file; `SDL_test_compare.c`, with an incomplete `SDL_Surface`; and `SDL_RLEaccel.c`, where a label used in a macro body is renamed.

@@ -155,6 +155,22 @@ The instance is selected by the first argument whose type is the template's, in 
 
 `#define module box, (T: type, U: type)` takes two arguments: `box(int, float)` is `box_int_float`. Names that would collide, such as `box(a_b, c)` and `box(a, b_c)`, are an error.
 
+### Higher-kinded parameters
+
+A parameter can be a template, so one module works with any type constructor. In `#define module user, (f: type)`, the body applies the parameter to a type: `f(int)` is the constructor's instance for `int`. `user(option)` then holds `option_int`, and `user(result)` holds `result_int`:
+
+```c
+/* user.c */
+#define module user, (f: type)
+#include "mod.h"
+
+struct user { int filled; f(int) value; };
+void user_fill(struct user *s, f(int) v) { s->filled = 1; s->value = v; }
+f(int) user_get(const struct user *s) { return s->value; }
+```
+
+The file that passes a constructor imports it, as `app.c` does with `(option, result, user)`. A declaration that starts with the application, such as `f(int) user_get(...)`, names the function `user_get`. The body only uses the constructor's type: its functions are named per instance (`option_int_some`), so the file that calls them is the one that knows the instance. `tests/cases/hkt` is a working example.
+
 ### Names inside a template
 
 Each name the template declares is renamed per instance, so `vec` becomes `vec_int`, and `vec_push` becomes `vec_int_push`. Every name the template declares therefore starts with the template's name, followed by `_` or nothing. [Names](#names) has the full rule.

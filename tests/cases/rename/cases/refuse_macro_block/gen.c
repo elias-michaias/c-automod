@@ -1,2 +1,2 @@
-#define HEAD(n) int n(void)
-HEAD(two) { return 2; }
+#define GUARD(n) if (n)
+GUARD(two) { return 2; }

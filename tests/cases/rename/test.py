@@ -129,10 +129,36 @@ def system_names():
         shutil.rmtree(work, ignore_errors=True)
 
 
+def unbuilt_definitions():
+    """A name the system declares keeps its name when the package defines it only in a file no
+    configuration builds: here shim.c stops preprocessing, so its strnlen is not the one app.c
+    gets from <string.h>."""
+    work = Path(tempfile.mkdtemp(prefix='automod-rename-unbuilt-'))
+    try:
+        src = work / 'src'
+        src.mkdir()
+        (src / 'shim.c').write_text('#error no shim on this host\n'
+                                    'unsigned long strnlen(const char *s, unsigned long n) { return n; }\n')
+        (src / 'app.c').write_text('#include <string.h>\n'
+                                   'int main(void) { return (int)strnlen("abcd", 10) - 4; }\n')
+        out = work / 'out'
+        r = checker.run([checker.exe, 'rename', '--cpp=cc', '--cpp-flags=-Isrc', '-o', str(out), 'tp', 'src'], work)
+        if r.returncode:
+            raise harness.Check('unbuilt definitions: ' + r.stderr.strip())
+        if 'ord strnlen ' in (out / 'rename.map').read_text():
+            raise harness.Check('unbuilt definitions: strnlen was renamed')
+        r = checker.run([checker.CC, '-std=gnu11', '-w', 'app.c', '-o', checker.EXE], out)
+        if r.returncode:
+            raise harness.Check('unbuilt definitions: the copy does not build: ' + r.stderr.strip())
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def run(p):
     directory_mode()
     keep_options()
     system_names()
+    unbuilt_definitions()
     bad = checker.check_all()
     if bad:
         raise harness.Check(f'{len(bad)} rename case(s) failed: ' + '; '.join(bad))

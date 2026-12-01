@@ -824,6 +824,27 @@ static char *decl_name(const Tok *t, size_t a, size_t b) {
   return last < 0 ? NULL : xstrndup(t[last].s, t[last].len);
 }
 
+static long name_index(char **v, size_t n, const char *s, size_t len);
+
+/* A template parameter applied to a type, as the f in `f(int) name(...)`, is a type, not the
+ * declaration's name: the name is the identifier after the application, and the first
+ * parenthesis after it is the function's. A higher-kinded parameter f is instantiated as
+ * f(int) in the body, so the declaration's name is the one after it. */
+static long hkt_paren(const Mod *m, const Tok *t, size_t a, size_t b, long p) {
+  size_t i;
+  int d = 0;
+  if (p != (long)a + 1 || a >= b || t[a].kind != T_ID ||
+      name_index(m->par, m->npar, t[a].s, t[a].len) < 0)
+    return p;
+  for (i = (size_t)p; i < b; i++) {
+    if (tp(&t[i], '('))
+      d++;
+    else if (tp(&t[i], ')') && --d == 0)
+      return first_paren(t, i + 1, b);
+  }
+  return p;
+}
+
 /* A static or inline declaration isn't in the header, but a template's names must
  * still be renamed per instance: the instances share one translation unit. It is
  * kept as a private item with no text, so it is only there for its name. */
@@ -855,7 +876,7 @@ static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
     keep_private(m, cs, t, a, b);
     return;
   }
-  p = first_paren(t, a, b);
+  p = hkt_paren(m, t, a, b, first_paren(t, a, b));
   if (p > (long)a && tis(&t[p - 1], "main"))
     return;
   emit_toks(&o, t, a, b, 0);
@@ -1619,6 +1640,17 @@ static Tok stringify(const TV *arg, const Tok *at) {
   return make_str(b.p ? b.p : "", b.n, at);
 }
 
+/* while the renamer expands the package's macro calls to find the names they paste, the
+ * identifiers the pastes produce and the identifiers they paste are logged here */
+static int rn_log_paste;
+static char **rn_paste_log;
+static size_t rn_paste_n, rn_paste_c;
+
+static void rn_log_name(const Tok *t) {
+  if (t->kind == T_ID)
+    PUSH(rn_paste_log, rn_paste_n, rn_paste_c, xstrndup(t->s, t->len));
+}
+
 static void paste_into(TV *out, Tok rhs) {
   Tok last = out->v[out->n - 1];
   Buf b = {0};
@@ -1628,11 +1660,17 @@ static void paste_into(TV *out, Tok rhs) {
   bput(&b, last.s, last.len);
   bput(&b, rhs.s, rhs.len);
   lx = lex(b.p, b.n, &cnt);
+  if (rn_log_paste) {
+    rn_log_name(&last);
+    rn_log_name(&rhs);
+  }
   for (k = 0; k < cnt; k++) {
     lx[k].off = last.off;
     lx[k].line = last.line;
     lx[k].flag = last.flag;
     lx[k].hs = hs_union(last.hs, rhs.hs);
+    if (rn_log_paste)
+      rn_log_name(&lx[k]);
     TVPUSH(out, lx[k]);
   }
 }
@@ -1645,7 +1683,8 @@ static void emit_one(TV *out, Tok t, int paste, const HSet *hs) {
 }
 
 static void expand_all(Pp *pp, const Tok *in, size_t n, TV *out);
-static int rn_stop_macro(const Tok *t, int nested);
+static int rn_stop_macro(const Tok *t);
+static const char *rn_call_name;
 static int rn_expanding_pkg;
 
 static void subst(Pp *pp, const Macro *m, TV *args, const Tok *at,
@@ -1718,7 +1757,7 @@ static void expand_all(Pp *pp, const Tok *in, size_t n, TV *out) {
   while (src_next(&s, &t)) {
     Macro *m;
     if (t.kind == T_ID && (m = mfind(pp, t.s, t.len)) != NULL &&
-        !hs_has(t.hs, m) && !(rn_expanding_pkg && rn_stop_macro(&t, t.hs != NULL))) {
+        !hs_has(t.hs, m) && !(rn_expanding_pkg && rn_stop_macro(&t))) {
       TV rep = {0};
       if (!m->is_func) {
         subst(pp, m, NULL, &t, hs_add(t.hs, m), &rep);
@@ -2520,6 +2559,21 @@ typedef struct {
 } Req;
 
 /* "vec(int)" as the key that tells two calls of one template apart */
+/* whether an instance's key, such as user(result), passes the template name as an argument: a
+ * higher-kinded parameter is applied in the instance, and the caller that passed the name
+ * imported it */
+static int key_names_arg(const char *key, const char *name) {
+  const char *p = strchr(key, '('), *s;
+  size_t n = strlen(name);
+  if (!p)
+    return 0;
+  for (s = p + 1; *s; s++)
+    if ((s == p + 1 || s[-1] == ',' || s[-1] == ' ') && !strncmp(s, name, n) &&
+        (s[n] == ',' || s[n] == ')'))
+      return 1;
+  return 0;
+}
+
 static char *call_key(const char *tmpl, char **arg, size_t narg) {
   Buf b = {0};
   size_t i;
@@ -3037,6 +3091,8 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
     free(vis);
     if (f->is_inst && !strcmp(f->tmpl, (*msp)[req[q].tmpl].modname))
       imported = 1; /* an instance calls its own template: that is its own macro */
+    if (f->is_inst && key_names_arg(f->ispec, (*msp)[req[q].tmpl].modname))
+      imported = 1;
     if (!imported) {
       snprintf(msg, sizeof msg, "calls %s but doesn't import it: add #define import (%s)",
                req[q].key, (*msp)[req[q].tmpl].modname);
@@ -7528,7 +7584,7 @@ static RnSet rn_kept, rn_keep_files;
 /* rename --cpp=cc: the build configurations (--cpp-flags), and the names the package defines
  * as a function or a variable, which are never kept since their symbols would override the
  * system's */
-static RnSet rn_cfgs, rn_defs;
+static RnSet rn_cfgs, rn_defs, rn_pkg_macros;
 static int rn_auto;
 static RnSet rn_fwd; /* tags that are only forward-declared: 'struct X;' */
 static RnSet rn_tmpl, rn_par; /* template names, and their parameters */
@@ -7559,13 +7615,20 @@ struct RnFile {
   const Tok **p; /* the tokens that aren't preprocessor lines */
   int *cpp, *pcpp; /* 1 in a branch only C++ builds see, parallel to t and p */
   RnSet decl, tdecl; /* the ordinary names and tags this file declares, for the system check */
+  RnSet defs;        /* the functions and variables this file defines */
   int included;      /* another file of the package #includes it, so it isn't a unit of its own */
   int shim;      /* a copy of a system header, such as a bundled dirent.h: its names are the
                   * system's, so they're left as written */
   int keep;      /* rename --keep-file: copied as written, its references included */
   int sigfile;   /* a file that declares a signature: its declarations are the package's */
   int top;       /* a file of the package, not an expansion: its macro calls are expanded */
+  RnSet mdefs;   /* the macros this file defines */
+  RnSet incs;    /* the base names of the files it #includes */
+  RnSet inE;     /* the package's macros in effect in this file: its own and those of the files it
+                  * reaches through #include, as the preprocessor sees them */
   RnExp *exps;
+  int tailfdef; /* the statement after the last declaration is a definition: a macro that expands
+                 * to a function header, followed by its body */
   size_t nexps, cexps;
 };
 static Pp *rn_pp;             /* the package's macros */
@@ -7615,6 +7678,10 @@ static int rn_kwd(const Tok *t) {
  * it, prefixing the package's branch would leave every use without a definition. Leaving
  * these names alone keeps both branches valid. */
 static int rn_std_name(const Tok *t) {
+  /* a name that starts with two underscores, or an underscore and a capital, is reserved for
+   * the implementation: the system's headers test some, such as _GNU_SOURCE, so it stays */
+  if (t->len >= 2 && t->s[0] == '_' && (t->s[1] == '_' || (t->s[1] >= 'A' && t->s[1] <= 'Z')))
+    return 1;
   static const char *v[] = {
       "bool",         "true",          "false",         "NULL",
       "size_t",       "ssize_t",       "ptrdiff_t",     "wchar_t",
@@ -7843,6 +7910,13 @@ static long rn_declname(const Tok **p, size_t a, size_t b) {
   return name;
 }
 
+/* an object-like macro, such as FreeType's FT_BEGIN_HEADER before a declaration: it isn't
+ * a declarator, so the declaration's name is the one the renamer reads */
+static int rn_objmacro(const Tok *t) {
+  Macro *m = rn_pp ? mfind(rn_pp, t->s, t->len) : NULL;
+  return m != NULL && !m->is_func;
+}
+
 /* whether p[a..b) has an identifier that would declare something, so a declarator the
  * renamer can't read is an error rather than a silent skip */
 static int rn_declid(const Tok **p, size_t a, size_t b) {
@@ -7856,7 +7930,8 @@ static int rn_declid(const Tok **p, size_t a, size_t b) {
       i = rn_close(p, b, i);
       continue;
     }
-    if (p[i]->kind == T_ID && !rn_kwd(p[i]) && !(i > a && rn_tagkw(p[i - 1])))
+    if (p[i]->kind == T_ID && !rn_kwd(p[i]) && !(i > a && rn_tagkw(p[i - 1])) &&
+        !rn_objmacro(p[i]))
       return 1;
   }
   return 0;
@@ -8228,6 +8303,8 @@ static void rn_pp_names(RnFile *f, const Tok *x, int cond) {
      * package's own types, since that name must follow the type. */
     if (cond && nm == 1 && n > 1 && sb[1].kind == T_ID && !rn_skipword(&sb[1]))
       PUSH(rn_cdef.v, rn_cdef.n, rn_cdef.c, xstrndup(sb[1].s, sb[1].len));
+    if (nm == 1 && n > 1 && sb[1].kind == T_ID)
+      rn_add(&rn_pkg_macros, &sb[1]);
     if (n > nm && sb[nm].kind == T_ID && !rn_skipword(&sb[nm]) &&
         (nm == 2 || (!cond && !rn_std_name(&sb[nm])))) {
       /* a module's name is also a C name, and a program's main is its entry point, so a
@@ -8303,6 +8380,16 @@ static int rn_known_macro(const Tok *t) {
   return rn_pp && t->kind == T_ID && mfind(rn_pp, t->s, t->len) != NULL;
 }
 
+/* the file whose macro calls are being expanded: a package macro that isn't in its scope is not
+ * expanded there, since the preprocessor sees no definition of it in that file */
+static RnFile *rn_scope_f;
+
+/* a package macro that isn't in effect in f: a call to it is a call to the name, as the
+ * preprocessor reads it */
+static int rn_out_of_scope(const RnFile *f, const Tok *t) {
+  return rn_find(&rn_pkg_macros, t) && !rn_find(&f->inE, t);
+}
+
 /* A file-scope macro call p[a..close]: its expansion, renamed, replaces it in the copy,
  * and the names it declares are collected. */
 /* A macro whose definition depends on the branch, or that is defined more than once, is
@@ -8311,16 +8398,18 @@ static int rn_known_macro(const Tok *t) {
  * can't track, so it is also left alone. This is only used for file-scope calls. */
 /* A macro defined more than once, or under a branch and also redefined, is left for the C
  * preprocessor: expanding it here would pick one platform's body. A conditionally defined
- * macro is expanded at the call the renamer sees, since its body may build names with ##
- * (miniaudio's MA_ATOMIC_SAFE_TYPE_IMPL), but not inside another expansion, where the
- * definition that applies depends on the platform. */
-static int rn_stop_macro(const Tok *t, int nested) {
+ * macro is expanded only as the call's own name, since its body may build names with ##
+ * (miniaudio's MA_ATOMIC_SAFE_TYPE_IMPL). Macros in the call's arguments and in another
+ * expansion stay as written, since the definition that applies depends on the platform. */
+static int rn_stop_macro(const Tok *t) {
   if (rn_find(&rn_ambig, t) || rn_find(&rn_cambig, t))
     return 1;
-  return nested && rn_find(&rn_conddef, t);
+  if (rn_scope_f && rn_out_of_scope(rn_scope_f, t))
+    return 1;
+  return rn_find(&rn_conddef, t) && t->s != rn_call_name;
 }
 
-static void rn_expand(RnFile *f, const Tok **p, size_t a, size_t close) {
+static void rn_expand(RnFile *f, const Tok **p, size_t a, size_t close, int fdef) {
   size_t n = close - a + 1, i, nl = 0, off, end;
   Tok *cs;
   TV out = {0};
@@ -8337,7 +8426,11 @@ static void rn_expand(RnFile *f, const Tok **p, size_t a, size_t close) {
   for (i = 0; i < n; i++)
     cs[i] = *p[a + i];
   rn_expanding_pkg = 1;
+  rn_scope_f = f;
+  rn_call_name = p[a]->s;
   expand_all(rn_pp, cs, n, &out);
+  rn_call_name = NULL;
+  rn_scope_f = NULL;
   rn_expanding_pkg = 0;
   emit_toks(&txt, out.v, 0, out.n, 0);
   free(cs);
@@ -8348,7 +8441,7 @@ static void rn_expand(RnFile *f, const Tok **p, size_t a, size_t close) {
     if (f->src[i] == '\n')
       nl++;
   ef->path = f->path;
-  ef->src = txt.p ? txt.p : "";
+  ef->src = txt.p ? txt.p : xstrdup("");
   ef->len = txt.n;
   ef->t = lex(ef->src, ef->len, &ef->nt);
   ef->p = xrealloc(NULL, (ef->nt ? ef->nt : 1) * sizeof *ef->p);
@@ -8356,6 +8449,7 @@ static void rn_expand(RnFile *f, const Tok **p, size_t a, size_t close) {
     if (ef->t[i].kind != T_PP)
       ef->p[ef->np++] = &ef->t[i];
   }
+  ef->tailfdef = fdef;
   rn_collect_tokens(ef);
   e.off = off;
   e.end = end;
@@ -8369,12 +8463,31 @@ static void rn_expand(RnFile *f, const Tok **p, size_t a, size_t close) {
   PUSH(f->exps, f->nexps, f->cexps, e);
 }
 
+/* A struct, union, or enum that a macro's body defines, as PCRE2's PCRE2_STRUCTURE_LIST does,
+ * is a struct of the package: its tag is renamed wherever it's used. */
+static void rn_pp_tags(const Tok *x) {
+  size_t n = 0, j;
+  Tok *sb = lex(x->s + 1, x->len - 1, &n);
+  if (n >= 2 && tis(&sb[0], "define")) {
+    for (j = 2; j + 2 < n; j++)
+      if ((tis(&sb[j], "struct") || tis(&sb[j], "union") || tis(&sb[j], "enum")) &&
+          sb[j + 1].kind == T_ID && !rn_kwd(&sb[j + 1]) && tp(&sb[j + 2], '{') &&
+          !rn_std_name(&sb[j + 1])) {
+        rn_add(&rn_tag, &sb[j + 1]);
+        rn_add(&rn_ord, &sb[j + 1]);
+      }
+  }
+  free(sb);
+}
+
 static void rn_collect(RnFile *f) {
   size_t i;
   int *cond = rn_cond_depth(f);
   for (i = 0; i < f->nt; i++) {
-    if (f->t[i].kind == T_PP)
+    if (f->t[i].kind == T_PP) {
       rn_pp_names(f, &f->t[i], cond[i]);
+      rn_pp_tags(&f->t[i]);
+    }
   }
   free(cond);
   rn_collect_tokens(f);
@@ -8425,7 +8538,8 @@ static void rn_collect_tokens(RnFile *f) {
       size_t close = rn_close(p, f->np, k + 1);
       if (close >= f->np)
         rn_fail(f->path, p[k]->line, "a macro call that isn't closed");
-      if (!rn_known_macro(p[k]) || rn_find(&rn_cambig, p[k]) || !f->top) {
+      if (!rn_known_macro(p[k]) || rn_out_of_scope(f, p[k]) || rn_find(&rn_cambig, p[k]) ||
+          !f->top) {
         /* a macro from a system header, or one defined once per platform branch: the
          * renamer can't tell what the call expands to, so it's left as written and the
          * rest of the declaration is read. A macro defined twice unconditionally is a
@@ -8434,10 +8548,36 @@ static void rn_collect_tokens(RnFile *f) {
         k = close;
         continue;
       }
-      if (close + 1 < f->np && tp(p[close + 1], '{'))
-        rn_fail(f->path, p[k]->line,
-                "a macro call followed by a block: write the function out");
-      rn_expand(f, p, k, close);
+      if (close + 1 < f->np && tp(p[close + 1], '{')) {
+        /* a macro that expands to a function header, such as libpng's PNG_FUNCTION, followed
+         * by its body: the header is the definition. Anything else is refused. */
+        RnFile *ef;
+        int head;
+        rn_expand(f, p, k, close, 1);
+        ef = f->exps[f->nexps - 1].ef;
+        head = ef->nt && !(tis(&ef->t[0], "if") || tis(&ef->t[0], "for") ||
+                           tis(&ef->t[0], "while") || tis(&ef->t[0], "switch") ||
+                           tis(&ef->t[0], "return") || tis(&ef->t[0], "do") ||
+                           tis(&ef->t[0], "else"));
+        {
+          size_t q;
+          int paren = 0, tagh;
+          for (q = 0; q < ef->nt; q++)
+            if (tp(&ef->t[q], '('))
+              paren = 1;
+          /* a macro that ends in a struct, union or enum header, such as FreeType's
+           * FT_DEFINE_SERVICE, takes the braces that follow as its body */
+          tagh = ef->nt >= 2 && ef->t[ef->nt - 1].kind == T_ID &&
+                 (tis(&ef->t[ef->nt - 2], "struct") || tis(&ef->t[ef->nt - 2], "union") ||
+                  tis(&ef->t[ef->nt - 2], "enum"));
+          head = head && (paren || tagh);
+        }
+        if (!head)
+          rn_fail(f->path, p[k]->line,
+                  "a macro call followed by a block that isn't a function or struct body: write it out");
+      } else {
+        rn_expand(f, p, k, close, 0);
+      }
       st = close + 1;
       k = close;
       continue;
@@ -8475,7 +8615,7 @@ static void rn_collect_tokens(RnFile *f) {
     }
   }
   if (st < f->np)
-    rn_stmt(f, p, st, f->np, 0);
+    rn_stmt(f, p, st, f->np, f->tailfdef);
   free(bs);
   free(ev);
 }
@@ -8491,6 +8631,8 @@ static char *rn_renamed(const Tok *x) {
 /* The package's macros, for expanding file-scope calls. Two unconditional definitions, or a
  * definition and an #undef, are a contradiction: rn_expand refuses their calls. A macro
  * defined once per branch is platform-specific: its calls are left as written. */
+static const char *rn_base(const char *path);
+
 static void rn_macros(RnFile *fs, size_t nf) {
   size_t k, i;
   rn_pp = calloc(1, sizeof *rn_pp);
@@ -8523,6 +8665,7 @@ static void rn_macros(RnFile *fs, size_t nf) {
         }
         free(nm);
         define_macro(rn_pp, &sb[1], n - 1);
+        rn_add(&fs[k].mdefs, &sb[1]);
       } else if (!cond[i] && n >= 2 && tis(&sb[0], "undef") && sb[1].kind == T_ID) {
         rn_add(&rn_ambig, &sb[1]);
         mundef(rn_pp, sb[1].s, sb[1].len);
@@ -8534,6 +8677,45 @@ static void rn_macros(RnFile *fs, size_t nf) {
   rn_sort(&rn_ambig);
   rn_sort(&rn_cambig);
   rn_sort(&rn_conddef);
+  rn_sort(&rn_pkg_macros);
+  for (k = 0; k < nf; k++)
+    rn_sort(&fs[k].mdefs);
+  {
+    /* the #include graph: adj[j * nf + g] when file j includes file g by its base name */
+    char *adj = calloc(nf ? nf * nf : 1, 1);
+    size_t j, g, e;
+    if (!adj)
+      die("out of memory", NULL);
+    for (j = 0; j < nf; j++)
+      for (g = 0; g < nf; g++)
+        if (g != j && rn_has(&fs[j].incs, rn_base(fs[g].path)))
+          adj[j * nf + g] = 1;
+    for (k = 0; k < nf; k++) {
+      char *seen = calloc(nf ? nf : 1, 1);
+      size_t *q = xrealloc(NULL, (nf ? nf : 1) * sizeof *q), qh = 0, qt = 0, qi;
+      RnSet in = {0};
+      if (!seen)
+        die("out of memory", NULL);
+      seen[k] = 1;
+      q[qt++] = k;
+      while (qh < qt) {
+        size_t cur = q[qh++];
+        for (g = 0; g < nf; g++)
+          if (adj[cur * nf + g] && !seen[g]) {
+            seen[g] = 1;
+            q[qt++] = g;
+          }
+      }
+      for (qi = 0; qi < qt; qi++)
+        for (e = 0; e < fs[q[qi]].mdefs.n; e++)
+          rn_set_str(&in, fs[q[qi]].mdefs.v[e]);
+      rn_sort(&in);
+      fs[k].inE = in;
+      free(seen);
+      free(q);
+    }
+    free(adj);
+  }
 }
 
 static int rn_in_exp(const RnFile *f, const Tok *x) {
@@ -8622,17 +8804,36 @@ static char *rn_inst_to(const Tok *x) {
 
 /* identifiers of a directive that name something: the body of a macro, an import list,
  * a condition. Member names and struct tags are read as in code. */
+static int rn_pkg_has(const Tok *t);
+
+/* a macro call in a struct's tag position, such as 'struct ADD_PREFIX(item)' in a template
+ * header, is a use of the macro: the name the call builds is the macro's business */
+static int rn_tag_macro_call(const Tok *x, const Tok *next) {
+  return next && tp(next, '(') && rn_pkg_has(x);
+}
+
 static void rn_generic(RnFile *f, const Tok *sb, size_t n, size_t from, RnSpans *sp) {
   size_t k;
   for (k = from; k < n; k++) {
     const Tok *x = &sb[k], *prev = k ? &sb[k - 1] : NULL;
+    const Tok *next = k + 1 < n ? &sb[k + 1] : NULL;
     const RnSet *set;
     char *to;
     if (x->kind != T_ID || rn_kwd(x) || rn_skipword(x))
       continue;
     if (prev && (rn_isop(prev, ".") || rn_isop(prev, "->")))
       continue;
-    set = prev && rn_tagkw(prev) ? &rn_tag : &rn_ord;
+    /* a label, and the target of a goto, are never renamed, as in the code */
+    if ((prev && tis(prev, "goto")) ||
+        (next && tp(next, ':') && prev && (tp(prev, ';') || tp(prev, '{') || tp(prev, '}'))))
+      continue;
+    /* a struct's name used as a member declared by a macro, such as uv's 'void* heap[3];',
+     * is a member, not the struct */
+    if (k + 1 < n && rn_find(&rn_tag, x) && prev &&
+        (tp(&sb[k + 1], '[') || tp(&sb[k + 1], ';') || tp(&sb[k + 1], ',')) &&
+        (tp(prev, '*') || (prev->kind == T_ID && !rn_tagkw(prev))))
+      continue;
+    set = prev && rn_tagkw(prev) && !rn_tag_macro_call(x, next) ? &rn_tag : &rn_ord;
     to = rn_find(set, x) ? rn_renamed(x) : rn_inst_to(x);
     if (to)
       rn_span(f, sp, x, to);
@@ -8741,7 +8942,7 @@ static void rn_occurrences(RnFile *f, RnSpans *sp) {
     }
     if (x->kind != T_ID || rn_kwd(x))
       continue;
-    tagctx = prev && rn_tagkw(prev);
+    tagctx = prev && rn_tagkw(prev) && !rn_tag_macro_call(x, next);
     set = tagctx ? &rn_tag : &rn_ord;
     to = rn_find(set, x) ? rn_renamed(x) : rn_inst_to(x);
     if (!to)
@@ -8752,7 +8953,13 @@ static void rn_occurrences(RnFile *f, RnSpans *sp) {
     }
     if (ns && st[ns - 1].body) {
       int rel = pd - st[ns - 1].pd;
-      if (rel == 0 && next && (tp(next, ';') || tp(next, ',') || tp(next, '[') || tp(next, ':'))) {
+      /* a macro that expands to members, used alone as a statement, such as lobject.h's
+       * 'TValuefields;', is a use of the macro, not a member named like it */
+      int macro_stmt = rel == 0 && next && tp(next, ';') && prev &&
+                       (tp(prev, ';') || tp(prev, '{') || tp(prev, '}')) &&
+                       mfind(rn_pp, x->s, x->len) != NULL;
+      if (rel == 0 && next && !macro_stmt &&
+          (tp(next, ';') || tp(next, ',') || tp(next, '[') || tp(next, ':'))) {
         free(to);
         continue;
       }
@@ -9136,6 +9343,8 @@ static void rn_scan_dir(const char *root, const char *dir, RnFiles *fs) {
   free_names(names, n);
 }
 
+static char *rn_norm(const char *s);
+
 static int rename_main(int argc, char **argv) {
   const char *outdir = NULL, *prefix = NULL;
   RnFiles in = {0};
@@ -9157,8 +9366,13 @@ static int rename_main(int argc, char **argv) {
       prefix = argv[i];
     else if (path_is_dir(argv[i]))
       rn_scan_dir(argv[i], argv[i], &in);
-    else
-      rn_files_add(&in, argv[i], rn_base(argv[i]));
+    else {
+      /* a file keeps its path, relative to where rename runs, so a quoted include of it still
+       * finds the copy; an absolute path or one that leaves the directory keeps its name */
+      const char *a = argv[i];
+      char *rel = (a[0] != '/' && strncmp(a, "..", 2)) ? rn_norm(a) : NULL;
+      rn_files_add(&in, a, rel ? rel : rn_base(a));
+    }
   }
   if (!outdir || !prefix || !in.n) {
     fprintf(stderr, "usage: automod rename [--cpp=cc [--cpp-flags=STR]...] [--keep=NAME] [--keep-file=PATH] -o outdir PREFIX files...|dir...\n");
@@ -9284,14 +9498,337 @@ static void rn_mark_included(RnFile *fs, size_t nf) {
       name = rn_inc_name(sb, n, &angled);
       if (name) {
         rn_set_str(&inc, rn_base(name));
+        rn_set_str(&fs[k].incs, rn_base(name));
         free(name);
       }
       free(sb);
     }
   rn_sort(&inc);
-  for (k = 0; k < nf; k++)
+  for (k = 0; k < nf; k++) {
+    rn_sort(&fs[k].incs);
     fs[k].included = rn_has(&inc, rn_base(fs[k].path));
+  }
   rn_set_free(&inc);
+}
+
+/* A macro the package also uses as a member name, such as zlib's '#define Freq fc.freq' with
+ * '.Freq' in the code, keeps its name: renaming it would stop the member accesses from
+ * expanding to the member. */
+static int rn_pkg_has(const Tok *t);
+static void rn_member_macros(RnFile *fs, size_t nf) {
+  RnSet mem = {0};
+  size_t k, i, j;
+  for (k = 0; k < nf; k++)
+    for (i = 1; i < fs[k].np; i++) {
+      const Tok *b = fs[k].p[i - 1];
+      int member = tp(b, '.') || (b->kind == T_P && b->len == 2 && !memcmp(b->s, "->", 2));
+      if (member && fs[k].p[i]->kind == T_ID)
+        rn_add(&mem, fs[k].p[i]);
+    }
+  /* the same for member accesses in macro bodies, which the expansion above never sees: PCRE2's
+   * tp_IS_NEWLINE in a header reads ->PSEND, a macro that a .c file defines */
+  for (k = 0; k < nf; k++)
+    for (i = 0; i < fs[k].nt; i++) {
+      const Tok *x = &fs[k].t[i];
+      size_t n = 0;
+      Tok *sb;
+      if (x->kind != T_PP)
+        continue;
+      sb = lex(x->s + 1, x->len - 1, &n);
+      for (j = 1; j < n; j++) {
+        const Tok *b = &sb[j - 1];
+        int member = tp(b, '.') || (b->kind == T_P && b->len == 2 && !memcmp(b->s, "->", 2));
+        if (member && sb[j].kind == T_ID)
+          rn_add(&mem, &sb[j]);
+      }
+      free(sb);
+    }
+  for (k = 0; k < nf; k++) {
+    size_t d = 0;
+    char *sbody = xrealloc(NULL, (fs[k].np + 1) * sizeof *sbody);
+    for (i = 0; i < fs[k].np; i++) {
+      const Tok *x = fs[k].p[i];
+      if (tp(x, '{')) {
+        const Tok *b = i >= 1 ? fs[k].p[i - 1] : NULL;
+        int sb = b && (tis(b, "struct") || tis(b, "union") ||
+                       (i >= 2 && b->kind == T_ID && (tis(fs[k].p[i - 2], "struct") || tis(fs[k].p[i - 2], "union"))));
+        sbody[d++] = (char)sb;
+      } else if (tp(x, '}')) {
+        if (d)
+          d--;
+      } else if (x->kind == T_ID && d && sbody[d - 1] && i >= 1 && i + 1 < fs[k].np &&
+                 fs[k].p[i - 1]->kind == T_ID && !rn_kwd(fs[k].p[i - 1]) &&
+                 (tp(fs[k].p[i + 1], ';') || tp(fs[k].p[i + 1], ',') || tp(fs[k].p[i + 1], '[')) &&
+                 rn_pkg_has(x)) {
+        char *nm = xstrndup(x->s, x->len);
+        rn_set_str(&rn_kept, nm);
+        free(nm);
+      }
+    }
+    free(sbody);
+  }
+  rn_sort(&mem);
+  for (j = 0; j < mem.n; j++) {
+    size_t q;
+    int macro = mfind(rn_pp, mem.v[j], strlen(mem.v[j])) != NULL;
+    /* a macro that #undef ends is no longer in rn_pp, so the names defined in the package count too */
+    for (q = 0; q < rn_pkg_macros.n && !macro; q++)
+      macro = !strcmp(rn_pkg_macros.v[q], mem.v[j]);
+    if (macro)
+      rn_set_str(&rn_kept, mem.v[j]);
+  }
+  rn_set_free(&mem);
+}
+
+/* whether the renamer expands a macro of this name at file scope, which renames its pastes */
+static int rn_file_expanded(RnFile *fs, size_t nf, const Tok *t) {
+  size_t k, e;
+  for (k = 0; k < nf; k++)
+    for (e = 0; e < fs[k].nexps; e++)
+      if (strlen(fs[k].exps[e].macro) == t->len && !memcmp(fs[k].exps[e].macro, t->s, t->len))
+        return 1;
+  return 0;
+}
+
+/* The fragment a ## paste starts with stands for the names the paste builds, which the renamer
+ * can't see when a macro has several bodies or its argument is one: every package name that
+ * starts with the fragment keeps its name. This is coarse, and it keeps names it needn't, but
+ * a kept name is just unprefixed, while a renamed one a paste builds breaks the build. */
+static void rn_paste_stems(RnFile *fs, size_t nf) {
+  size_t k, i, m, j;
+  for (k = 0; k < nf; k++) {
+    if (fs[k].shim)
+      continue;
+    for (i = 0; i < fs[k].nt; i++) {
+      const Tok *x = &fs[k].t[i];
+      size_t n = 0;
+      Tok *sb;
+      if (x->kind != T_PP)
+        continue;
+      sb = lex(x->s + 1, x->len - 1, &n);
+      if (n >= 2 && tis(&sb[0], "define") && sb[1].kind == T_ID && !rn_file_expanded(fs, nf, &sb[1])) {
+        for (j = 2; j + 1 < n; j++) {
+          const Tok *l;
+          if (!(sb[j].kind == T_P && sb[j].len == 2 && !memcmp(sb[j].s, "##", 2)))
+            continue;
+          l = &sb[j - 1];
+          if (j >= 3 && sb[j - 2].kind == T_P && sb[j - 2].len == 2 && !memcmp(sb[j - 2].s, "##", 2))
+            continue;
+          if (l->kind != T_ID || l->len < 3)
+            continue;
+          for (m = 0; m < rn_ord.n; m++)
+            if (!strncmp(rn_ord.v[m], l->s, l->len))
+              rn_set_str(&rn_kept, rn_ord.v[m]);
+          for (m = 0; m < rn_tag.n; m++)
+            if (!strncmp(rn_tag.v[m], l->s, l->len))
+              rn_set_str(&rn_kept, rn_tag.v[m]);
+        }
+      }
+      free(sb);
+    }
+  }
+}
+
+/* A function-like macro that pastes a parameter (vmcase(OP) building the label L_OP) turns the
+ * argument into part of a name: an identifier passed there keeps its name. */
+typedef struct {
+  char *name;
+  unsigned mask; /* bit i: parameter i is adjacent to ## */
+} RnPasteArg;
+static void rn_paste_args(RnFile *fs, size_t nf) {
+  RnPasteArg *pa = NULL;
+  size_t npa = 0, cpa = 0, k, i, m;
+  for (k = 0; k < nf; k++) {
+    if (fs[k].shim)
+      continue;
+    for (i = 0; i < fs[k].nt; i++) {
+      const Tok *x = &fs[k].t[i];
+      size_t n = 0, j, q;
+      Tok *sb;
+      RnSet params = {0};
+      unsigned mask = 0;
+      if (x->kind != T_PP)
+        continue;
+      sb = lex(x->s + 1, x->len - 1, &n);
+      if (n >= 4 && tis(&sb[0], "define") && sb[1].kind == T_ID && tp(&sb[2], '(') && sb[2].ws == 0 &&
+          !rn_file_expanded(fs, nf, &sb[1])) {
+        for (j = 3; j < n && !tp(&sb[j], ')'); j++)
+          if (sb[j].kind == T_ID)
+            rn_add(&params, &sb[j]);
+        rn_sort(&params);
+        for (j = 2; j + 1 < n; j++) {
+          size_t side;
+          if (!(sb[j].kind == T_P && sb[j].len == 2 && !memcmp(sb[j].s, "##", 2)))
+            continue;
+          for (side = 0; side < 2; side++) {
+            const Tok *w = side == 0 ? (j >= 3 ? &sb[j - 1] : NULL) : (j + 2 < n ? &sb[j + 1] : NULL);
+            size_t pi = 0;
+            if (!w || w->kind != T_ID || !rn_find(&params, w))
+              continue;
+            for (q = 3; q < n && !tp(&sb[q], ')'); q++)
+              if (sb[q].kind == T_ID) {
+                if (sb[q].len == w->len && !memcmp(sb[q].s, w->s, w->len) && pi < 32)
+                  mask |= 1u << pi;
+                pi++;
+              }
+          }
+        }
+        if (mask) {
+          RnPasteArg pa1;
+          pa1.name = xstrndup(sb[1].s, sb[1].len);
+          pa1.mask = mask;
+          PUSH(pa, npa, cpa, pa1);
+        }
+      }
+      rn_set_free(&params);
+      free(sb);
+    }
+  }
+  for (k = 0; k < nf; k++) {
+    if (fs[k].shim)
+      continue;
+    for (i = 0; i < fs[k].np; i++) {
+      const Tok **p = fs[k].p;
+      size_t close, a = 0, st;
+      if (p[i]->kind != T_ID || i + 1 >= fs[k].np || !tp(p[i + 1], '('))
+        continue;
+      for (m = 0; m < npa; m++)
+        if (strlen(pa[m].name) == p[i]->len && !memcmp(pa[m].name, p[i]->s, p[i]->len))
+          break;
+      if (m == npa)
+        continue;
+      close = rn_close(p, fs[k].np, i + 1);
+      if (close >= fs[k].np)
+        continue;
+      st = i + 2;
+      {
+        size_t j;
+        for (j = i + 2; j <= close; j++) {
+          int d = 0;
+          if (j < close && (tp(p[j], '(') || tp(p[j], '[') || tp(p[j], '{')))
+            d = 1;
+          if (j == close || (!d && tp(p[j], ','))) {
+            if (a < 32 && (pa[m].mask & (1u << a)) && j == st + 1 && p[st]->kind == T_ID)
+              rn_add(&rn_kept, p[st]);
+            a++;
+            st = j + 1;
+          }
+        }
+      }
+    }
+  }
+  for (m = 0; m < npa; m++)
+    free(pa[m].name);
+  free(pa);
+}
+
+/* Every macro call in the package's code is expanded, and each name that a ## paste produces,
+ * or that a paste takes as an operand, keeps its name as written: the renamer can't see the
+ * name a paste builds (crc_braid##n##_table), and an operand becomes part of one (vmcase(OP)
+ * builds the label L_OP). The expansions are the preprocessor's, so the names are the ones the
+ * compiler would build. */
+/* whether t names a macro the package defines, even one it #undef's again */
+static int rn_pkg_has(const Tok *t) {
+  size_t q;
+  if (rn_pp && mfind(rn_pp, t->s, t->len))
+    return 1;
+  for (q = 0; q < rn_pkg_macros.n; q++)
+    if (strlen(rn_pkg_macros.v[q]) == t->len && !memcmp(rn_pkg_macros.v[q], t->s, t->len))
+      return 1;
+  return 0;
+}
+
+/* whether t names a macro of the package, which the renamer renames with its definition */
+static int rn_pp_has(const Tok *t) {
+  return rn_pp && mfind(rn_pp, t->s, t->len) != NULL;
+}
+
+/* An identifier passed to a macro the renamer doesn't expand, since the macro is defined more
+ * than once or undefined (a template header #undef's its macros), keeps its name: the macro may
+ * paste it, and the renamer can't see the name the paste builds. */
+static void rn_unexp_args(RnFile *fs, size_t nf) {
+  size_t k, i;
+  for (k = 0; k < nf; k++) {
+    const Tok **p = fs[k].p;
+    if (fs[k].shim)
+      continue;
+    for (i = 0; i + 1 < fs[k].np; i++) {
+      size_t close, j, st, d = 0;
+      if (p[i]->kind != T_ID || !tp(p[i + 1], '(') ||
+          !(rn_find(&rn_ambig, p[i]) || rn_find(&rn_cambig, p[i])))
+        continue;
+      close = rn_close(p, fs[k].np, i + 1);
+      if (close >= fs[k].np)
+        continue;
+      st = i + 2;
+      for (j = i + 2; j <= close; j++) {
+        if (j < close && (tp(p[j], '(') || tp(p[j], '[') || tp(p[j], '{'))) {
+          d++;
+          continue;
+        }
+        if (j < close && (tp(p[j], ')') || tp(p[j], ']') || tp(p[j], '}'))) {
+          d--;
+          continue;
+        }
+        if (j == close || (d == 0 && tp(p[j], ','))) {
+          if (j == st + 1 && p[st]->kind == T_ID && !rn_pp_has(p[st]))
+            rn_add(&rn_kept, p[st]);
+          st = j + 1;
+        }
+      }
+    }
+  }
+}
+
+static void rn_paste_names(RnFile *fs, size_t nf) {
+  RnSet expanded = {0};
+  size_t k, i, j;
+  /* a macro the renamer expands at file scope renames its pastes with the rest */
+  for (k = 0; k < nf; k++)
+    for (i = 0; i < fs[k].nexps; i++)
+      rn_set_str(&expanded, fs[k].exps[i].macro);
+  rn_sort(&expanded);
+  rn_log_paste = 1;
+  for (k = 0; k < nf; k++) {
+    if (fs[k].shim)
+      continue;
+    for (i = 0; i < fs[k].np; i++) {
+      const Tok **p = fs[k].p;
+      Macro *m;
+      size_t close = i, n, q;
+      Tok *cs;
+      TV out = {0};
+      if (p[i]->kind != T_ID || !(m = mfind(rn_pp, p[i]->s, p[i]->len)) ||
+          rn_find(&expanded, p[i]))
+        continue;
+      if (m->is_func) {
+        if (i + 1 >= fs[k].np || !tp(p[i + 1], '('))
+          continue;
+        close = rn_close(p, fs[k].np, i + 1);
+        if (close >= fs[k].np)
+          continue;
+      }
+      n = close - i + 1;
+      cs = xrealloc(NULL, n * sizeof *cs);
+      for (q = 0; q < n; q++)
+        cs[q] = *p[i + q];
+      expand_all(rn_pp, cs, n, &out);
+      free(cs);
+      free(out.v);
+    }
+  }
+  rn_log_paste = 0;
+  rn_paste_stems(fs, nf);
+  rn_paste_args(fs, nf);
+  rn_unexp_args(fs, nf);
+  rn_set_free(&expanded);
+  for (j = 0; j < rn_paste_n; j++) {
+    rn_set_str(&rn_kept, rn_paste_log[j]);
+    free(rn_paste_log[j]);
+  }
+  free(rn_paste_log);
+  rn_paste_log = NULL;
+  rn_paste_n = rn_paste_c = 0;
 }
 
 /* The path with its '.' and '..' parts resolved, so a path the preprocessor prints and one
@@ -9362,34 +9899,44 @@ static void rn_ids_add(RnSet *s, const char *t, size_t n) {
  * function or variable, since that definition would override the system's symbol. The
  * RGFW backend of raylib is the case: GLXContext comes from <GL/glx.h>, and the GLFW
  * backend's typedef of it is in a different unit. */
+/* What one configuration's preprocessed unit declares (the system's and the package's), uses,
+ * and includes. */
+typedef struct {
+  RnSet sys, use, dset;
+  char *inpkg; /* 1 for each package file the unit includes */
+} RnUnit;
+
 static void rn_auto_keep(RnFile *fs, size_t nf) {
   char **norm = calloc(nf ? nf : 1, sizeof *norm);
   const char *cc = getenv("AUTOMOD_CC");
   const char *q = AUTOMOD_QUOTE;
-  size_t c, k, names = 0;
+  size_t c, k, names = 0, nu = 0, cu = 0, u, j;
+  RnUnit *units = NULL;
+  RnSet built = {0}, reported = {0};
   Buf report = {0};
   if (!norm)
     die("out of memory", NULL);
   for (k = 0; k < nf; k++)
     norm[k] = rn_norm(fs[k].path);
-  rn_sort(&rn_defs);
   if (!rn_cfgs.n)
     rn_set_str(&rn_cfgs, "");
+  /* pass one: every configuration's units. A name the package defines counts only when a unit
+   * that some configuration builds includes the file defining it. */
   for (c = 0; c < rn_cfgs.n; c++)
     for (k = 0; k < nf; k++) {
       Buf cmd = {0}, ob = {0};
-      char *inpkg = NULL;
-      RnSet sys = {0}, use = {0}, dset = {0};
+      RnUnit un;
       FILE *pf;
       char buf[4096], *cur = NULL, *text;
       Buf sysreg = {0};
-      size_t nr, i, j;
+      size_t nr, i;
       int sysr = 0;
       size_t len = strlen(fs[k].path);
       if (fs[k].shim || fs[k].included || len < 2 || strcmp(fs[k].path + len - 2, ".c"))
         continue;
-      inpkg = calloc(nf ? nf : 1, 1);
-      if (!inpkg)
+      memset(&un, 0, sizeof un);
+      un.inpkg = calloc(nf ? nf : 1, 1);
+      if (!un.inpkg)
         die("out of memory", NULL);
       bfmt(&cmd, "%s -E -dD -w -x c %s %s%s%s", cc ? cc : "cc", rn_cfgs.v[c], q, fs[k].path, q);
       pf = AUTOMOD_POPEN(cmd.p, "r");
@@ -9401,7 +9948,7 @@ static void rn_auto_keep(RnFile *fs, size_t nf) {
         /* a file that doesn't preprocess in this configuration isn't part of its build */
         fprintf(stderr, "automod: rename: %s isn't part of configuration %zu, skipped\n",
                 fs[k].path, c + 1);
-        free(inpkg);
+        free(un.inpkg);
         free(cmd.p);
         free(ob.p);
         continue;
@@ -9414,7 +9961,7 @@ static void rn_auto_keep(RnFile *fs, size_t nf) {
         if (text[i] == '#' && i + 2 < e && text[i + 1] == ' ' && isdigit((unsigned char)text[i + 2])) {
           /* a line marker: # line "file" flags, where flag 3 means a system header */
           if (sysreg.n) {
-            rn_sys_decls(sysreg.p, sysreg.n, &sys);
+            rn_sys_decls(sysreg.p, sysreg.n, &un.sys);
             sysreg.n = 0;
           }
           const char *a = memchr(text + i, '"', e - i);
@@ -9442,51 +9989,66 @@ static void rn_auto_keep(RnFile *fs, size_t nf) {
         } else if (cur) {
           for (j = 0; j < nf; j++)
             if (!strcmp(norm[j], cur))
-              inpkg[j] = 1;
+              un.inpkg[j] = 1;
         }
         i = e + 1;
       }
       if (sysreg.n)
-        rn_sys_decls(sysreg.p, sysreg.n, &sys);
+        rn_sys_decls(sysreg.p, sysreg.n, &un.sys);
       free(sysreg.p);
       free(cur);
       /* the package's own uses are read from its tokens: the preprocessed text has lost any
        * macro the system expands, such as GLX_ALPHA_SIZE, which the source still names */
       for (j = 0; j < nf; j++)
-        if (inpkg[j]) {
+        if (un.inpkg[j]) {
           size_t x;
-          for (x = 0; x < fs[j].nt; x++) {
-            if (fs[j].t[x].kind == T_ID)
-              rn_ids_add(&use, fs[j].t[x].s, fs[j].t[x].len);
-            else if (fs[j].t[x].kind == T_PP)
-              rn_ids_add(&use, fs[j].t[x].s, fs[j].t[x].len);
-          }
+          for (x = 0; x < fs[j].nt; x++)
+            if (fs[j].t[x].kind == T_ID || fs[j].t[x].kind == T_PP)
+              rn_ids_add(&un.use, fs[j].t[x].s, fs[j].t[x].len);
           for (x = 0; x < fs[j].decl.n; x++)
-            rn_set_str(&dset, fs[j].decl.v[x]);
+            rn_set_str(&un.dset, fs[j].decl.v[x]);
           for (x = 0; x < fs[j].tdecl.n; x++)
-            rn_set_str(&dset, fs[j].tdecl.v[x]);
+            rn_set_str(&un.dset, fs[j].tdecl.v[x]);
+          for (x = 0; x < fs[j].defs.n; x++)
+            rn_set_str(&built, fs[j].defs.v[x]);
         }
-      rn_sort(&sys);
-      rn_sort(&use);
-      rn_sort(&dset);
-      for (j = 0; j < sys.n; j++) {
-        const char *nm = sys.v[j];
-        if (!rn_has(&use, nm) || rn_has(&dset, nm) || rn_has(&rn_defs, nm))
-          continue;
-        if (!rn_has(&rn_ord, nm) && !rn_has(&rn_tag, nm))
-          continue;
-        rn_set_str(&rn_kept, nm);
-        if (names++)
-          bputc(&report, ' ');
-        bputs(&report, nm);
-      }
-      rn_set_free(&sys);
-      rn_set_free(&use);
-      rn_set_free(&dset);
-      free(inpkg);
+      PUSH(units, nu, cu, un);
       free(cmd.p);
       free(ob.p);
     }
+  /* pass two: a name the unit's system header declares, the unit's package code uses, and
+   * the package doesn't declare in the unit, nor define in a built file, is the system's */
+  rn_sort(&built);
+  for (u = 0; u < nu; u++) {
+    RnUnit *un = &units[u];
+    rn_sort(&un->sys);
+    rn_sort(&un->use);
+    rn_sort(&un->dset);
+    for (j = 0; j < un->sys.n; j++) {
+      const char *nm = un->sys.v[j];
+      if (!rn_has(&un->use, nm) || rn_has(&un->dset, nm) || rn_has(&built, nm))
+        continue;
+      if (!rn_has(&rn_ord, nm) && !rn_has(&rn_tag, nm))
+        continue;
+      rn_set_str(&rn_kept, nm);
+      rn_set_str(&reported, nm);
+    }
+  }
+  rn_sort(&reported);
+  for (j = 0; j < reported.n; j++) {
+    if (names++)
+      bputc(&report, ' ');
+    bputs(&report, reported.v[j]);
+  }
+  rn_set_free(&reported);
+  for (u = 0; u < nu; u++) {
+    rn_set_free(&units[u].sys);
+    rn_set_free(&units[u].use);
+    rn_set_free(&units[u].dset);
+    free(units[u].inpkg);
+  }
+  free(units);
+  rn_set_free(&built);
   if (names)
     fprintf(stderr, "automod: rename: keeping as the system's (a system header declares them): %s\n",
             report.p);
@@ -9587,8 +10149,7 @@ static void rn_package(const char *prefix, const char **names, const char **rels
   }
   rn_check_includes(fs, names, nfiles);
   rn_mark_shims(fs, nfiles);
-  if (rn_auto)
-    rn_mark_included(fs, nfiles);
+  rn_mark_included(fs, nfiles);
   for (k = 0; k < nfiles; k++)
     if (rn_has_unsorted(&rn_keep_files, rels[k]) || rn_has_unsorted(&rn_keep_files, rn_base(rels[k]))) {
       fs[k].shim = 1;
@@ -9600,12 +10161,14 @@ static void rn_package(const char *prefix, const char **names, const char **rels
   rn_macros(fs, nfiles);
   for (k = 0; k < nfiles; k++)
     if (!fs[k].shim) {
-      size_t o = rn_ord.n, t = rn_tag.n, q;
+      size_t o = rn_ord.n, t = rn_tag.n, d = rn_defs.n, q;
       rn_collect(&fs[k]);
       for (q = o; q < rn_ord.n; q++)
         rn_set_str(&fs[k].decl, rn_ord.v[q]);
       for (q = t; q < rn_tag.n; q++)
         rn_set_str(&fs[k].tdecl, rn_tag.v[q]);
+      for (q = d; q < rn_defs.n; q++)
+        rn_set_str(&fs[k].defs, rn_defs.v[q]);
     }
   rn_sort(&rn_ord);
   rn_typedef_guards();
@@ -9614,6 +10177,8 @@ static void rn_package(const char *prefix, const char **names, const char **rels
   rn_sort(&rn_tag);
   if (rn_auto)
     rn_auto_keep(fs, nfiles);
+  rn_member_macros(fs, nfiles);
+  rn_paste_names(fs, nfiles);
   {
     size_t q;
     for (q = 0; q < rn_kept.n; q++) {
