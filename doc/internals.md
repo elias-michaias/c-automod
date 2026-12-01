@@ -24,11 +24,11 @@ The trick is that it gets most of its work from C's own preprocessor, and from C
 
 ## Generics without a parser
 
-A template is a type constructor, declared as `#define template vec, (T: type)`. It isn't a module with parameters: it's the name of a family of types, and a plain module is the only unit that's imported as a namespace. automod doesn't parse its body. automod doesn't parse its body. A call such as `vec(int)` makes an instance, and the instance is the template's tokens, copied, with three rewrites:
+A template is a type constructor, declared as `#define template vec, (T: type)`. It isn't a module with parameters: it's the name of a family of types, and a plain module is the only unit that's imported as a namespace. automod doesn't parse its body. A call such as `vec(int)` makes an instance, and the instance is the template's tokens, copied, with three rewrites:
 
 - a parameter, such as `T`, becomes its argument, `int`;
-- a name the template declares is renamed with the instance's prefix, so `vec_push` becomes `vec_int_push`, and `struct vec` becomes `struct vec_int`;
-- the template's own `#define module` line, and its private defaults, are dropped.
+- a name the template declares is renamed with the instance's prefix, so `vec_push` becomes `vec_int_push`, and `struct vec(T)` becomes `struct vec_int`;
+- the template's own `#define template` line, and its private defaults, are dropped.
 
 Here is the instance the quickstart's `vec` makes for `int`, as the hub writes it into `mod.h` (trimmed):
 

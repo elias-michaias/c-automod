@@ -21,7 +21,7 @@ def run(p):
     check_definition('vec_int_push', s.definition('app.c', 'vec_int_push(&a, 1)', 'vec_int_push'),
                      'vec.c', 'int vec_push', texts)
 
-    vec_new = texts['vec.c'] + '\nint vec_extra(const struct vec *v) { return v->len + 100; }\n'
+    vec_new = texts['vec.c'] + '\nint vec_extra(const struct vec(T) *v) { return v->len + 100; }\n'
     call_line = next(l for l in app.split('\n') if 'vec_int_push(&a, 1)' in l)
     indent = call_line[:len(call_line) - len(call_line.lstrip())]
     app_new = app.replace(call_line, indent + 'vec_int_extra(&a);\n' + call_line)

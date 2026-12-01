@@ -4,7 +4,7 @@
 // -- private
 #define T int
 
-struct result { int ok; T value; };
+struct result(T) { int ok; T value; };
 
-struct result result_ok(T v) { struct result r = {1, v}; return r; }
-struct result result_err(void) { struct result r = {0, 0}; return r; }
+struct result(T) result_ok(T v) { struct result(T) r = {1, v}; return r; }
+struct result(T) result_err(void) { struct result(T) r = {0, 0}; return r; }

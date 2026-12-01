@@ -5,7 +5,7 @@
 
 // -- private
 #define T int
-struct vec { T items[16]; int len; };
+struct vec(T) { T items[16]; int len; };
 
 // -- private begin
 #define For vec(T)

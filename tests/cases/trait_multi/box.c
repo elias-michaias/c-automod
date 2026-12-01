@@ -1,13 +1,13 @@
 #define template box, (T: type, U: type)
+#define import (Conv)
 #include "mod.h" // IWYU pragma: keep
 #include "trait.h" // IWYU pragma: keep
-#define import (Conv)
 
 // -- private
 #define T int
 // -- private
 #define U float
-struct box { T v; };
+struct box(T, U) { T v; };
 
 // -- private begin
 #define TraitSignature(Self) ConvSig(Self, T, U)

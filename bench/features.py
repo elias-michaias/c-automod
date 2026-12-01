@@ -84,9 +84,9 @@ def gen_templates(p, n):
         '#define template tpl, (t: type)',
         '#include "mod.h" // IWYU pragma: keep',
         '#include "types.h" // IWYU pragma: keep',
-        'struct tpl { t items[8]; int len; };',
-        'int tpl_push(struct tpl *v, t x) { if (v->len == 8) return 0; v->items[v->len++] = x; return 1; }',
-        'int tpl_size(const struct tpl *v) { return v->len; }',
+        'struct tpl(t) { t items[8]; int len; };',
+        'int tpl_push(struct tpl(t) *v, t x) { if (v->len == 8) return 0; v->items[v->len++] = x; return 1; }',
+        'int tpl_size(const struct tpl(t) *v) { return v->len; }',
         '']))
     fan = max(1, n // 10)
     uses = [[] for _ in range(fan)]
@@ -165,8 +165,8 @@ def gen_dispatch(p, n):
     p.conf_extra = 'dispatch=builtin\n'
     body = ['#define template vec, (t: type)', '#include "mod.h" // IWYU pragma: keep',
             '#include "types.h" // IWYU pragma: keep',
-            'struct vec { t items[8]; int len; };']
-    body += [f'int vec_op{j}(struct vec *v, t x) {{ return (int)x + {j} + v->len; }}'
+            'struct vec(t) { t items[8]; int len; };']
+    body += [f'int vec_op{j}(struct vec(t) *v, t x) {{ return (int)x + {j} + v->len; }}'
              for j in range(OPS)]
     p.add('vec.c', '\n'.join(body + ['']))
     fan = max(1, n // 10)

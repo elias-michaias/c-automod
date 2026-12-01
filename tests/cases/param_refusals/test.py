@@ -18,6 +18,10 @@ REJECTED = [
 REFUSED_WITH = [
     (['old_module_params.c'], 'a module has no parameters: a parametric unit is a template'),
     (['template_no_params.c'], 'a template needs parameters'),
+    (['explicit_wrong_param.c'], "'vec_new' mixes the template's parameters with its own type arguments"),
+    (['explicit_wrong_name.c'], "a function with explicit type arguments must start with the template's name"),
+    (['tpl.c', 'bare_tag.c'], "'vec' is a template: write its own type as vec(params)"),
+    (['tpl.c', 'bare_type.c'], "'vec' is a template: write its own type as vec(params)"),
 ]
 
 

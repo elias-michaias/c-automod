@@ -1,7 +1,11 @@
 #define template user, (f: type)
+#define import (option)
 #include "mod.h"
+// -- private begin
+#define f option   /* for the editor only: every instance replaces f */
+// -- private end
 
-struct user { int filled; f(int) value; };
+struct user(f) { int filled; f(int) value; };
 
-void user_fill(struct user *s, f(int) v) { s->filled = 1; s->value = v; }
-f(int) user_get(const struct user *s) { return s->value; }
+void user_fill(struct user(f) *s, f(int) v) { s->filled = 1; s->value = v; }
+f(int) user_get(const struct user(f) *s) { return s->value; }

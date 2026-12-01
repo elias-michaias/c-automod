@@ -100,9 +100,9 @@ A template is a type constructor: `#define template vec, (T: type)` declares one
 // -- private
 #define T int   /* for the editor only: every instance replaces T */
 
-struct vec { T *items; int len, cap; };
+struct vec(T) { T *items; int len, cap; };
 
-int vec_push(struct vec *v, T x) {
+int vec_push(struct vec(T) *v, T x) {
     if (v->len == v->cap) {
         int cap = v->cap ? 2 * v->cap : 4;
         T *items = realloc(v->items, cap * sizeof *items);
@@ -116,7 +116,7 @@ int vec_push(struct vec *v, T x) {
 }
 ```
 
-The parameters follow a comma, `vec, (T: type)`, which is the form an editor's preprocessor reads without errors. A module has no parameters, so `#define module vec, (T: type)` is an error that points to `template`. A template is also not imported as a module's namespace: see [Using one](#using-one). The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
+The parameters follow a comma, `vec, (T: type)`, which is the form an editor's preprocessor reads without errors. A parameter's editor default is a private `#define T int` or a private `typedef int T;`, which names the parameter without a prefix and isn't copied into instances. When the template declares its own type as a struct, union, or enum, the header declares that type for the editor, named by its private defaults (`vec_int` for `#define T int`). A template with no such type, such as a trait, gets only the macro for its name, so `vec(T)` is a type in the template's file without a typedef written by hand. A module has no parameters, so `#define module vec, (T: type)` is an error that points to `template`. A template is also not imported as a module's namespace: see [Using one](#using-one). The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
 
 ### Using one
 
@@ -164,9 +164,9 @@ A parameter can be a template, so one module works with any type constructor. In
 #define template user, (f: type)
 #include "mod.h"
 
-struct user { int filled; f(int) value; };
-void user_fill(struct user *s, f(int) v) { s->filled = 1; s->value = v; }
-f(int) user_get(const struct user *s) { return s->value; }
+struct user(f) { int filled; f(int) value; };
+void user_fill(struct user(f) *s, f(int) v) { s->filled = 1; s->value = v; }
+f(int) user_get(const struct user(f) *s) { return s->value; }
 ```
 
 The file that passes a constructor imports it, as `app.c` does with `(option, result, user)`. A declaration that starts with the application, such as `f(int) user_get(...)`, names the function `user_get`. The body only uses the constructor's type: its functions are named per instance (`option_int_some`), so the file that calls them is the one that knows the instance. `tests/cases/hkt` is a working example.
@@ -180,6 +180,35 @@ Each name the template declares is renamed per instance, so `vec` becomes `vec_i
 A template can import other templates, and a call inside its body instantiates them. If `vec` imports `Into` and calls `Into(T)` in its body, then `vec(int)` also creates `Into_int`. Wherever an instance is visible, the modules its template imports are visible too, since the instance's code needs them. A file that imports only `(vec)` can still use `vec(int)`, even when `vec` imports `(Into)`.
 
 A template can refer to its own instance: inside `pair`, `pair(T)` is the same instance as the one being built.
+
+### Explicit type arguments
+
+A function whose type is the template's parameter is called with that type in its own parentheses. Declare it as `NAME(T)(params)`:
+
+```c
+#define template vec, (T: type)
+#include "mod.h"
+// -- private
+#define T int
+struct vec(T) { T items[8]; int len; };
+struct vec(T) vec_new(T)(void) { vec(T) v = {{0}, 0}; return v; }
+```
+
+The hub writes a macro for it, `#define vec_new(T) vec_##T##_new`, so the caller spells the type:
+
+```c
+vec(int) v = vec_new(int)();      /* vec_int_new() */
+```
+
+The explicit list must be the template's parameters, in order, and the name must start with the template's name. A name that doesn't is refused.
+
+A function can also take a type of its own, which the caller names. Declare it as `NAME(U)(params)`, with `U` not one of the template's parameters, and name the owner among the parameters:
+
+```c
+option(U) option_map(U)(const option(T) *src, U (*f)(T)) { ... }
+```
+
+Each call site names the type, as in `option_map(float)(&a, half)`. The hub makes one copy of the function per instance of the template and per type named, and each copy is a module of its own. The name is the same with or without dispatch. A plain operation works the same way without dispatch: `option_get(int)(&b)` is `option_int_get(&b)`. Without dispatch, the call also names the owner's type arguments first: `option_map(int, float)(&a, half)` is the copy for an `option(int)`, made as `option_int_map_float`. The call names the copy, so it generates it. With `dispatch=builtin` or `c11`, `option_map(float)` takes one argument: it dispatches to the copy for the owner in the first parameter of the template's type, so the owner is chosen from the value.
 
 ### Private parts of a template
 

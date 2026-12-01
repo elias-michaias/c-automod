@@ -83,9 +83,9 @@ The order doesn't matter, either way. The hub takes the files in any order, and 
 // -- private
 #define T int   /* for the editor only: every instance replaces T */
 
-struct vec { T *items; int len, cap; };
+struct vec(T) { T *items; int len, cap; };
 
-int vec_push(struct vec *v, T x) {
+int vec_push(struct vec(T) *v, T x) {
     if (v->len == v->cap) {
         int cap = v->cap ? 2 * v->cap : 4;
         T *items = realloc(v->items, cap * sizeof *items);

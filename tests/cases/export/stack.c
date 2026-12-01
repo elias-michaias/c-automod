@@ -4,16 +4,16 @@
 // -- private
 #define T int
 
-struct stack {
+struct stack(T) {
   T items[8];
   int len;
 };
 
-int stack_push(struct stack *s, T x) {
+int stack_push(struct stack(T) *s, T x) {
   if (s->len == 8)
     return 0;
   s->items[s->len++] = x;
   return 1;
 }
 
-int stack_size(const struct stack *s) { return s->len; }
+int stack_size(const struct stack(T) *s) { return s->len; }

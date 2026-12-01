@@ -28,6 +28,14 @@ A bad value for a key is an error, and the run stops. An unknown key is reported
 | `vendor.PREFIX` | a folder | none | A package at the folder, used through copies renamed with PREFIX. One line per package. See [Vendored packages](vendor.md). |
 | `vendor.PREFIX.names` | `all` or `modules` | `all` | How the copies of the package at `vendor.PREFIX` are renamed. `all` prefixes every name the package declares; `modules` prefixes only its modules and their names, and keeps its internal symbols. See [Vendored packages](vendor.md#internal-names-namesmodules). |
 
+Every setting is a macro in the header, so code can test it with `#if`. Each key is defined whether or not `automod.conf` sets it, with its default. An enumerated key has one macro per value: `AUTOMOD_CONFIG_DISPATCH_BUILTIN` is `1` when `dispatch=builtin` and `0` otherwise, and the same for `AUTOMOD_CONFIG_DISPATCH_OFF` and `AUTOMOD_CONFIG_DISPATCH_C11`. A string or number key is its value: `AUTOMOD_CONFIG_OUT`, `AUTOMOD_CONFIG_GEN`, `AUTOMOD_CONFIG_CC`, `AUTOMOD_CONFIG_CFLAGS`, `AUTOMOD_CONFIG_UNITY_GROUP`, and `AUTOMOD_CONFIG_UNITY_EXCLUDE` (the list, comma-separated). Each `build=` value is a macro too, `AUTOMOD_CONFIG_BUILD_MAKE` and the rest. A vendored package is `AUTOMOD_CONFIG_VENDOR_PREFIX` with its folder, and `AUTOMOD_CONFIG_VENDOR_PREFIX_NAMES_ALL` and `_NAMES_MODULES`, where PREFIX is the prefix in upper case.
+
+```c
+#if AUTOMOD_CONFIG_DISPATCH_BUILTIN
+#define vec_push_any vec_push
+#endif
+```
+
 `out` is the one setting that differs between the hub and the editor: the editor server writes the same file, so set it to where your editor expects the header.
 
 ## Generated files

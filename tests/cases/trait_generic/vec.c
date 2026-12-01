@@ -1,11 +1,11 @@
 #define template vec, (T: type)
+#define import (Into)
 #include "mod.h" // IWYU pragma: keep
 #include "trait.h" // IWYU pragma: keep
-#define import (Into)
 
 // -- private
 #define T int
-struct vec { T items[16]; int len; };
+struct vec(T) { T items[16]; int len; };
 
 // -- private begin
 #define TraitSignature(Self) IntoSignature(Self, T)

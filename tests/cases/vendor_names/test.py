@@ -40,7 +40,7 @@ def run(p):
     p.note('vendor_names: modules renamed, internal names kept ok')
 
     p.write('vendor/bad/box.c', '#define template box, (T: type)\n#include "mod.h"\n// -- private\n'
-            '#define T int\nstruct box { T v; };\nint helper(T x) { return x; }\n')
+            '#define T int\nstruct box(T) { T v; };\nint helper(T x) { return x; }\n')
     p.write('automod.conf', 'out=mod.h\nvendor.lib=vendor/bad\nvendor.lib.names=modules\n')
     p.hub('app.c', 'run.c', ok=False, msg="'helper' is internal to the vendored template")
     p.note('vendor_names: an internal name in a template is refused ok')
