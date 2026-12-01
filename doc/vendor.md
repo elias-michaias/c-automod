@@ -1,6 +1,75 @@
 # Vendored packages
 
-A project can use another automod package from source. Its files are copied into the project with every name it declares prefixed, so the package's `vec` and your `vec` never meet. The prefix is yours to choose, not the package's.
+A project can use another automod package from source. Its files are copied into the project with names changed, so the package and your code can live in one program without colliding. The prefix is yours to choose, not the package's.
+
+There are two ways to change the names, and you pick one per package with `vendor.PREFIX.names`:
+
+- **Module prefixing**, `names=modules`. The package's modules get your prefix, and its internal names stay as they are. It's enough when the collisions are between modules.
+- **Source renaming**, `names=all`, the default. The renamer changes every name the package declares that it can safely change, including types, macros, tags, and internal helpers. It's what lets you use packages whose internal names would collide with yours, such as most single-file C libraries.
+
+The rest of this page explains both, then what the renamer does, then the details.
+
+## Two approaches
+
+### 1. Module prefixing (`names=modules`)
+
+In automod, a package is a set of modules, and each module's names start with the module's name: `vec` declares `vec_push`, `vec_total`, and so on. Module prefixing gives the package's modules your prefix, so `vec` becomes `lib_vec` and `vec_push` becomes `lib_vec_push`. Everything the package declares that isn't part of a module keeps its spelling:
+
+```
+out=mod.h
+vendor.lib=./vendor/foo
+vendor.lib.names=modules
+```
+
+This often works. If the package's public API is its modules, and your project's names don't start with the package's module names, nothing collides, and the copies keep the package's internal names, which can be easier to read and to match against its documentation. It doesn't rename anything outside the modules, so it works for a package without changing its helpers.
+
+It stops working when the collisions are not between modules. A package's internal helper, such as a function named `twice` in a file that isn't a module, or a typedef, macro, or tag named like one of yours, keeps its spelling, so it can clash with your code. The compiler reports those clashes, and the fix is to rename your own code or to use the next approach.
+
+### 2. Source renaming (`names=all`)
+
+The default renames every name the package declares, and that is what makes packages with collisions usable. A package with a function named `hash_init`, a typedef named `buffer_t`, and a macro named `MAX_ITEMS` can be vendored next to your own `hash_init` without changing either: the copy's names are prefixed, so they don't meet yours.
+
+```
+out=mod.h
+vendor.lib=./vendor/foo
+```
+
+The renamer works on the package's source. It changes every declared name it can safely change, in every file of the package at once, so a declaration, its definition, and all uses stay consistent. Names the package only uses, such as `printf`, aren't changed. Where it can't be sure what a name refers to, it stops and writes nothing, rather than guessing.
+
+### Choosing
+
+| Situation | Use |
+|---|---|
+| The package is made of automod modules, and the clashes are between modules | `names=modules` |
+| The package is a C library with its own internal names, macros, and types | `names=all` (the default) |
+| You want the package's internal names kept, to match its documentation | `names=modules` |
+| You don't know what collides yet | `names=all`, since it renames the most |
+
+## What the renamer does
+
+The renamer is a source-code renamer. It reads the package's `.c` and `.h` files, works out which names they declare, and writes copies with those names changed. The copies are then compiled with your project as ordinary source. Nothing is changed at link time, and nothing depends on the compiler or linker.
+
+It doesn't use `asm` labels, GCC or Clang symbol attributes, `objcopy`, or any other way of giving a symbol a second name in the object file. The renamed copies have new names in the source, so their object files have new names too. That matters because not everything that collides is a symbol. A typedef, a macro, or a struct tag never reaches the object file, so no link-time tool can rename it. The source renamer handles them.
+
+What it renames, when it's sure:
+
+- functions, variables, and their definitions and prototypes;
+- types: typedefs, struct, union, and enum tags, and enumerators;
+- macros the package defines, and the calls to them the renamer expands;
+- module and signature names.
+
+What it leaves alone:
+
+- names the package only uses, such as `printf`, `size_t`, `stdout`, and `localtime`, including where a platform branch of the package defines one for a system that lacks it;
+- member names and labels;
+- a name a system header declares, when the package only uses it and doesn't define it in any file the configuration builds, so the system's version is the one in use;
+- declarations that define nothing in the package.
+
+It works across the whole package. Each name is renamed everywhere it's declared and used, in every file, so the package's headers and sources stay consistent. The copies keep their line numbers, and a diff against the package shows only identifiers, so an error in a copy points at the same line of the package.
+
+It also handles the macros that hide declarations. A file-scope macro call that declares names, such as `DEFINE_ADD(int)`, is replaced in the copy by its expansion, renamed. A macro the package defines in several platform branches, such as `CJSON_PUBLIC`, isn't expanded, since its body depends on the platform, so the declaration after it is read as it is written.
+
+The renamer refuses, and writes nothing, when it can't tell what a name refers to. The list is in [What's refused](#whats-refused). A refusal is the renamer declining to guess, and it tells you the file and line.
 
 ## Using a package
 
@@ -56,35 +125,23 @@ In the header, the package is one marker, and each module of the package has one
 
 ## What the copies are
 
-Each copy is the package's file with its names changed, and nothing else. A diff against the package shows only identifiers. The copy keeps the package's line numbers, so an error in the copy points at the same line of the package. Each copy ends with a line that says it's a copy and shouldn't be edited. `.automod/vendor/PREFIX/rename.map` lists every name that changed, and the macro calls that were expanded. `.automod/vendor/PREFIX/from` names the package's folder, so the editor's go-to-definition goes to the package's file, on the line that defines the name.
+Each copy is the package's file with its names changed, and nothing else. The copy keeps the package's line numbers, so an error in the copy points at the same line of the package. Each copy ends with a line that says it's a copy and shouldn't be edited. `.automod/vendor/PREFIX/rename.map` lists every name that changed, and the macro calls that were expanded. `.automod/vendor/PREFIX/from` names the package's folder, so the editor's go-to-definition goes to the package's file, on the line that defines the name.
 
 The hub writes the copies on every run. An edit to the package reaches your build on the next `automod hub`, and the language server picks it up when it regenerates the project.
 
 The package's own `automod.conf` isn't read. Your project's settings apply to its copies, such as `dispatch`, `templates`, and `typedefs`. A package folder with its own `automod.conf` is still a separate project in the editor, and its `mod.h` is its own. Your project uses only the copies.
 
-## Names the package declares
+## Details of the source renaming
 
-The renamer changes the names the package declares: functions, variables, types, enumerators, macros, module and signature names. It doesn't change a name the package only uses, such as a system function, and it doesn't change member names or labels. Declarations that don't define anything in the package, such as `int printf(...)`, are left alone.
-
-File-scope macro calls that declare names, such as `DEFINE_ADD(int)` or `CJSON_PUBLIC(int)`, are replaced in the copy by their expansion, renamed, when the package defines the macro once. The copy keeps its line count, and the map lists each expansion. A macro the package defines in more than one platform branch, such as `CJSON_PUBLIC`, is left as written, and the declaration after it is read, so `CJSON_PUBLIC(tp_cJSON *) tp_cJSON_Parse(...)` works on every platform. So is a call to a macro from a header outside the package. Inside an expansion, a macro defined under a platform branch is left for the C compiler, so each platform still gets its own body.
-
-The names of the C standard library, such as `printf`, `localtime`, `size_t`, and `stdout`, are never renamed, even where a platform branch of the package defines one for a system without it. sqlite does that for `localtime` on Windows CE.
+File-scope macro calls are expanded only when the package defines the macro once. A macro the package defines in more than one platform branch is left as written, so `CJSON_PUBLIC(tp_cJSON *) tp_cJSON_Parse(...)` works on every platform. A call to a macro from a header outside the package is left alone too. Inside an expansion, a macro defined under a platform branch is left for the C compiler, so each platform still gets its own body.
 
 Code in a `#ifdef __cplusplus` region is read for its references only: a name there that the C code declares is renamed, but the region's own declarations aren't collected. A header with C++ sections, such as lodepng's, still compiles as C and as C++ after renaming. The renamer reads C, so a C++ source file such as lodepng's `lodepng.cpp` isn't renamed; pass it only C files.
 
 A tag the package only names, as in `struct timespec;` or `typedef struct stat stat_t`, is left as written. So is a header that stands in for a system header, such as a bundled `dirent.h` that a file also includes with `<>`. An X11-style `_XTYPEDEF_X` guard for one of the package's own types is renamed with it, so the system header defines its own type again.
 
-## Internal names
+## Internal names (`names=modules`)
 
-By default every name a package declares gets the prefix. A package whose modules are its API, with other functions that only its own code calls, can keep those names as they are:
-
-```
-out=mod.h
-vendor.lib=./vendor/foo
-vendor.lib.names=modules
-```
-
-With `vendor.PREFIX.names=modules`:
+With `vendor.PREFIX.names=modules`, the package's copies rename its modules and nothing else of its own, as described in [Module prefixing](#1-module-prefixing-namesmodules):
 
 - A module's name is prefixed, and so is each name the module declares that starts with the module's name followed by `_`, such as `vec` and `vec_push`. Those names are the module's API, renamed as in the default mode: `lib_vec` and `lib_vec_push`.
 - Every other name the package declares keeps its spelling: a plain function such as `twice`, a helper with another prefix, a typedef, a macro, or a tag. Your project calls `twice` directly.
@@ -93,14 +150,14 @@ With `vendor.PREFIX.names=modules`:
 
 A plain module may declare internal names. A template can't: each instance would declare them again, so an internal name in a template must be private (`// -- private`), or the hub refuses it with the name and the module.
 
-Internal names aren't prefixed, so they can clash with your own names, such as two functions called `twice`. The compiler reports the clash. Rename your own names, or use `all` for the package. The default is `all`, and `automod rename` always renames every name it's given.
+Internal names aren't prefixed, so they can clash with your own names, such as two functions called `twice`. The compiler reports the clash. Rename your own names, or use `all` for the package.
 
 ## What's refused
 
 The renamer stops, and writes nothing, when it can't tell what a name refers to:
 
 - a call to a macro with two unconditional definitions, or a definition and an `#undef`: the renamer can't tell which one applies;
-- a call to a macro the package defines, followed by a block;
+- a call to a macro the package defines, followed by a block that isn't a function or struct body;
 - a quoted `#include` of a file in the package's folder that isn't passed in, which would leave its declarations unrenamed;
 - a prefix that would collide with a name the package already uses;
 - a declarator it can't read, such as a function pointer it can't name.
@@ -109,7 +166,7 @@ The hub also refuses a file of your own that's in the copy folder and isn't a co
 
 ## What's not covered yet
 
-- **Clashes with your own names.** A function of yours named `my_vec_x` clashes with the package's `vec_x`, as two same-named functions would in any C project. With `names=modules`, an internal name of the package can clash with yours too (see [Internal names](#internal-names)). The compiler reports it. The fix is on your side: rename your code with `automod rename`, using a prefix of your own, which gives it a different set of names.
+- **Clashes with your own names.** A function of yours named `my_vec_x` clashes with the package's `vec_x`, as two same-named functions would in any C project. With `names=modules`, an internal name of the package can clash with yours too (see [Internal names](#internal-names-namesmodules)). The compiler reports it. The fix is on your side: rename your code with `automod rename`, using a prefix of your own, which gives it a different set of names.
 - **Packages that use `main`.** A module named `main` is refused, since `main` is a program's entry point. A library has no `main`.
 - **Names the renamer can't see.** A name the package gets from a header that isn't in the folder, or from a macro defined outside it, is left as it is.
 - **Alternative platform backends in one folder.** A folder can hold several backends that are never compiled together. A backend can use a system name that another backend defines, and then renaming breaks it. Raylib is an example: its GLFW sources define `GLXContext`, and its RGFW backend uses the system's. If package renaming isn't working, rename with your system's preprocessor, adding the flags of each build configuration: `automod rename --cpp=cc --cpp-flags=STRING --cpp-flags=STRING ...`, where each `--cpp-flags` is one configuration. The vendor path doesn't take these options yet, so rename the package with them and vendor the result.

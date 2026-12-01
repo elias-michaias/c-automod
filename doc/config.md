@@ -26,7 +26,7 @@ A bad value for a key is an error, and the run stops. An unknown key is reported
 | `cc` | a compiler | `cc` | The compiler in the generated ninja and just rules. |
 | `cflags` | flags | `-std=gnu11` | The flags in the generated ninja and just rules. |
 | `vendor.PREFIX` | a folder | none | A package at the folder, used through copies renamed with PREFIX. One line per package. See [Vendored packages](vendor.md). |
-| `vendor.PREFIX.names` | `all` or `modules` | `all` | How the copies of the package at `vendor.PREFIX` are renamed. `all` prefixes every name the package declares; `modules` prefixes only its modules and their names, and keeps its internal symbols. See [Vendored packages](vendor.md#internal-names). |
+| `vendor.PREFIX.names` | `all` or `modules` | `all` | How the copies of the package at `vendor.PREFIX` are renamed. `all` prefixes every name the package declares; `modules` prefixes only its modules and their names, and keeps its internal symbols. See [Vendored packages](vendor.md#internal-names-namesmodules). |
 
 `out` is the one setting that differs between the hub and the editor: the editor server writes the same file, so set it to where your editor expects the header.
 
