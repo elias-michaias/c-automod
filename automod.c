@@ -935,6 +935,8 @@ static void fail_path(const char *path, int line, const char *msg) {
   automod_bail();
 }
 
+static int vendor_modules_mode(const char *prefix);
+
 static void fail_at(const Mod *m, int line, const char *msg) {
   fail_path(m->path, line, msg);
 }
@@ -2958,10 +2960,23 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         if (!names[k])
           continue;
         if (!prefixed(names[k], ms[i].modname)) {
-          snprintf(msg, sizeof msg,
-                   "'%s' must start with '%s': a template's names are renamed per instance",
-                   names[k], ms[i].modname);
-          fail_at(&ms[i], t.it[j].oline, msg);
+          if (ms[i].pkg && vendor_modules_mode(ms[i].pkg)) {
+            /* a vendored package kept this name as written: an internal symbol, which a plain
+             * module may declare. A template's instances would each declare it, so it must be
+             * private there. */
+            if (ms[i].npar) {
+              snprintf(msg, sizeof msg,
+                       "'%s' is internal to the vendored template %s: make it private "
+                       "(// -- private), since each instance would declare it",
+                       names[k], ms[i].modname);
+              fail_at(&ms[i], t.it[j].oline, msg);
+            }
+          } else {
+            snprintf(msg, sizeof msg,
+                     "'%s' must start with '%s': a template's names are renamed per instance",
+                     names[k], ms[i].modname);
+            fail_at(&ms[i], t.it[j].oline, msg);
+          }
         }
         if (name_index(ms[i].decl, ms[i].ndecl, names[k], strlen(names[k])) < 0)
           PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(names[k]));
@@ -7053,8 +7068,55 @@ static Proj *lsp_proj_of(Lsp *L, const char *path) {
 static int rn_prefix_ok(const char *s);
 static char *conf_trim(const char *s, size_t n);
 
+/* vendor.PREFIX.names: the package's copies keep their internal names (modules), or rename all
+ * of them (all, the default) */
+typedef struct {
+  char *prefix;
+  int modules;
+} VNames;
+static VNames *g_vnames;
+static size_t g_nvnames, g_cvnames;
+
+static void vendor_names_set(const char *prefix, size_t pl, const char *val) {
+  char *pre = xstrndup(prefix, pl);
+  VNames v;
+  size_t k;
+  if (!rn_prefix_ok(pre)) {
+    fprintf(stderr, "automod: automod.conf: vendor.%s.names needs a vendor prefix\n", pre);
+    automod_bail();
+  }
+  if (!strcmp(val, "modules"))
+    v.modules = 1;
+  else if (!strcmp(val, "all"))
+    v.modules = 0;
+  else {
+    fprintf(stderr, "automod: automod.conf: vendor.%s.names is modules or all, not %s\n", pre, val);
+    automod_bail();
+  }
+  for (k = 0; k < g_nvnames; k++)
+    if (!strcmp(g_vnames[k].prefix, pre)) {
+      fprintf(stderr, "automod: automod.conf: vendor.%s.names is given twice\n", pre);
+      automod_bail();
+    }
+  v.prefix = pre;
+  PUSH(g_vnames, g_nvnames, g_cvnames, v);
+}
+
+static int vendor_modules_mode(const char *prefix) {
+  size_t k;
+  for (k = 0; k < g_nvnames; k++)
+    if (!strcmp(g_vnames[k].prefix, prefix))
+      return g_vnames[k].modules;
+  return 0;
+}
+
 static void vendor_clear(void) {
   size_t k;
+  for (k = 0; k < g_nvnames; k++)
+    free(g_vnames[k].prefix);
+  free(g_vnames);
+  g_vnames = NULL;
+  g_nvnames = g_cvnames = 0;
   for (k = 0; k < g_nvendor; k++) {
     free(g_vendor[k].dir);
     free(g_vendor[k].prefix);
@@ -7362,6 +7424,9 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
         set_unity_exclude(val);
       } else if (!strcmp(key, "build")) {
         set_build(val);
+      } else if (!strncmp(key, "vendor.", 7) && strlen(key) > 13 &&
+                 !strcmp(key + strlen(key) - 6, ".names")) {
+        vendor_names_set(key + 7, strlen(key) - 13, val);
       } else if (!strncmp(key, "vendor.", 7)) {
         vendor_add(key + 7, val, dir);
       } else if (!strcmp(key, "vendor")) {
@@ -7585,6 +7650,8 @@ static RnSet rn_kept, rn_keep_files;
  * as a function or a variable, which are never kept since their symbols would override the
  * system's */
 static RnSet rn_cfgs, rn_defs, rn_pkg_macros;
+static RnSet rn_modnames;   /* the package's module names, from #define module */
+static int rn_modules_only; /* vendor.PREFIX.names=modules: rename only the modules' names */
 static int rn_auto;
 static RnSet rn_fwd; /* tags that are only forward-declared: 'struct X;' */
 static RnSet rn_tmpl, rn_par; /* template names, and their parameters */
@@ -8308,6 +8375,8 @@ static void rn_pp_names(RnFile *f, const Tok *x, int cond) {
       PUSH(rn_cdef.v, rn_cdef.n, rn_cdef.c, xstrndup(sb[1].s, sb[1].len));
     if (nm == 1 && n > 1 && sb[1].kind == T_ID)
       rn_add(&rn_pkg_macros, &sb[1]);
+    if (nm == 2 && tis(&sb[1], "module") && n > 2 && sb[2].kind == T_ID)
+      rn_add(&rn_modnames, &sb[2]);
     if (n > nm && sb[nm].kind == T_ID && !rn_skipword(&sb[nm]) &&
         (nm == 2 || (!cond && !rn_std_name(&sb[nm])))) {
       /* a module's name is also a C name, and a program's main is its entry point, so a
@@ -10063,9 +10132,33 @@ static void rn_auto_keep(RnFile *fs, size_t nf) {
   free(norm);
 }
 
+/* names.modules: a module's name, and a name a module declares with its own name as the prefix
+ * (vec, vec_push), are renamed. Every other name the package declares is an internal symbol and
+ * is kept as written, so the package's own names stay as they are. */
+static int rn_module_owned(const char *nm) {
+  size_t m;
+  for (m = 0; m < rn_modnames.n; m++) {
+    size_t ml = strlen(rn_modnames.v[m]);
+    if (!strncmp(nm, rn_modnames.v[m], ml) && (nm[ml] == '\0' || nm[ml] == '_'))
+      return 1;
+  }
+  return 0;
+}
+
+static void rn_modules_filter(void) {
+  size_t q;
+  for (q = 0; q < rn_ord.n; q++)
+    if (!rn_module_owned(rn_ord.v[q]))
+      rn_set_str(&rn_kept, rn_ord.v[q]);
+  for (q = 0; q < rn_tag.n; q++)
+    if (!rn_module_owned(rn_tag.v[q]))
+      rn_set_str(&rn_kept, rn_tag.v[q]);
+}
+
 /* the renamer's state for one package: the next package starts clean */
 static void rn_reset(void) {
   size_t i;
+  rn_set_free(&rn_modnames);
   rn_set_free(&rn_ord);
   rn_set_free(&rn_tag);
   rn_set_free(&rn_fwd);
@@ -10185,6 +10278,8 @@ static void rn_package(const char *prefix, const char **names, const char **rels
     rn_auto_keep(fs, nfiles);
   rn_member_macros(fs, nfiles);
   rn_paste_names(fs, nfiles);
+  if (rn_modules_only)
+    rn_modules_filter();
   {
     size_t q;
     for (q = 0; q < rn_kept.n; q++) {
@@ -10368,6 +10463,12 @@ static void vendor_refresh(const char *confdir, VCopies *vc) {
   char **prefixes = NULL;
   size_t nprefix = 0, cprefix = 0;
   bfmt(&root, "%s/.automod/vendor", confdir);
+  for (v = 0; v < g_nvnames; v++)
+    if (!vendor_has(g_vnames[v].prefix)) {
+      fprintf(stderr, "automod: automod.conf: vendor.%s.names needs vendor.%s=DIR\n",
+              g_vnames[v].prefix, g_vnames[v].prefix);
+      automod_bail();
+    }
   for (v = 0; v < g_nvendor; v++) {
     Vendor *V = &g_vendor[v];
     char *dir = join(confdir, V->dir);
@@ -10412,7 +10513,9 @@ static void vendor_refresh(const char *confdir, VCopies *vc) {
       }
       free(target);
     }
+    rn_modules_only = vendor_modules_mode(V->prefix);
     rn_package(V->prefix, upstream, rels, nsrc, outdir_s, marker_s);
+    rn_modules_only = 0;
     {
       /* the package's folder, so the editor can send a definition back to the package */
       Buf fp = {0}, fb = {0};

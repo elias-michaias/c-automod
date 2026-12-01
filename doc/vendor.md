@@ -74,6 +74,27 @@ Code in a `#ifdef __cplusplus` region is read for its references only: a name th
 
 A tag the package only names, as in `struct timespec;` or `typedef struct stat stat_t`, is left as written. So is a header that stands in for a system header, such as a bundled `dirent.h` that a file also includes with `<>`. An X11-style `_XTYPEDEF_X` guard for one of the package's own types is renamed with it, so the system header defines its own type again.
 
+## Internal names
+
+By default every name a package declares gets the prefix. A package whose modules are its API, with other functions that only its own code calls, can keep those names as they are:
+
+```
+out=mod.h
+vendor.lib=./vendor/foo
+vendor.lib.names=modules
+```
+
+With `vendor.PREFIX.names=modules`:
+
+- A module's name is prefixed, and so is each name the module declares that starts with the module's name followed by `_`, such as `vec` and `vec_push`. Those names are the module's API, renamed as in the default mode: `lib_vec` and `lib_vec_push`.
+- Every other name the package declares keeps its spelling: a plain function such as `twice`, a helper with another prefix, a typedef, a macro, or a tag. Your project calls `twice` directly.
+- A template's parameters, such as `T` in `vec, (T: type)`, aren't symbols, so they keep their spelling.
+- The rename map lists only the names that changed, so the internal names appear in no map.
+
+A plain module may declare internal names. A template can't: each instance would declare them again, so an internal name in a template must be private (`// -- private`), or the hub refuses it with the name and the module.
+
+Internal names aren't prefixed, so they can clash with your own names, such as two functions called `twice`. The compiler reports the clash. Rename your own names, or use `all` for the package. The default is `all`, and `automod rename` always renames every name it's given.
+
 ## What's refused
 
 The renamer stops, and writes nothing, when it can't tell what a name refers to:
@@ -88,7 +109,7 @@ The hub also refuses a file of your own that's in the copy folder and isn't a co
 
 ## What's not covered yet
 
-- **Clashes with your own names.** A function of yours named `my_vec_x` clashes with the package's `vec_x`, as two same-named functions would in any C project. The compiler reports it. The fix is on your side: rename your code with `automod rename`, using a prefix of your own, which gives it a different set of names.
+- **Clashes with your own names.** A function of yours named `my_vec_x` clashes with the package's `vec_x`, as two same-named functions would in any C project. With `names=modules`, an internal name of the package can clash with yours too (see [Internal names](#internal-names)). The compiler reports it. The fix is on your side: rename your code with `automod rename`, using a prefix of your own, which gives it a different set of names.
 - **Packages that use `main`.** A module named `main` is refused, since `main` is a program's entry point. A library has no `main`.
 - **Names the renamer can't see.** A name the package gets from a header that isn't in the folder, or from a macro defined outside it, is left as it is.
 - **Alternative platform backends in one folder.** A folder can hold several backends that are never compiled together. A backend can use a system name that another backend defines, and then renaming breaks it. Raylib is an example: its GLFW sources define `GLXContext`, and its RGFW backend uses the system's. If package renaming isn't working, rename with your system's preprocessor, adding the flags of each build configuration: `automod rename --cpp=cc --cpp-flags=STRING --cpp-flags=STRING ...`, where each `--cpp-flags` is one configuration. The vendor path doesn't take these options yet, so rename the package with them and vendor the result.
