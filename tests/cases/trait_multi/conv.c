@@ -1,5 +1,6 @@
-#define template Conv, (From: type, To: type)
+#define module Conv
 #include "mod.h" // IWYU pragma: keep
+#define template Conv, (From: type, To: type)
 #include "trait.h" // IWYU pragma: keep
 
 // -- private

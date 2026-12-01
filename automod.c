@@ -2930,6 +2930,18 @@ static int classify_text(const char *s, size_t n, const char *tmpl, char **par, 
     }
     i = b - 1;
   }
+  /* a bare use of a template parameter, as in (T)x, depends on it too */
+  for (i = 0; i < n; i++) {
+    size_t b;
+    if (!cls_ident(s[i]) || (i > 0 && cls_ident(s[i - 1])))
+      continue;
+    b = i;
+    while (b < n && cls_ident(s[b]))
+      b++;
+    if (name_index(par, npar, s + i, b - i) >= 0)
+      bits |= 1;
+    i = b - 1;
+  }
   for (i = 0; i < n; i++) {
     size_t b;
     if (!cls_ident(s[i]) || (i > 0 && cls_ident(s[i - 1])))
@@ -3410,13 +3422,18 @@ static void expand_names(Mod *ms, size_t n, char ***lp, size_t *np, size_t *cp) 
   char **ni = NULL;
   size_t nni = 0, cni = 0, x, j;
   for (x = 0; x < *np; x++) {
-    long ti = find_module(ms, n, (*lp)[x]);
-    if (ti >= 0 && ms[ti].npar) {
+    size_t t;
+    int tmpl = 0;
+    /* a module and its template can share a name, so any entry with parameters makes it a template */
+    for (t = 0; t < n; t++)
+      if (ms[t].modname && ms[t].npar && !strcmp(ms[t].modname, (*lp)[x]))
+        tmpl = 1;
+    /* the name stays: it is the module that holds the template, and its unit is gated by the name */
+    PUSH(ni, nni, cni, xstrdup((*lp)[x]));
+    if (tmpl)
       for (j = 0; j < n; j++)
         if (ms[j].is_inst && !strcmp(ms[j].tmpl, (*lp)[x]))
           PUSH(ni, nni, cni, xstrdup(ms[j].modname));
-    } else
-      PUSH(ni, nni, cni, xstrdup((*lp)[x]));
   }
   *lp = ni;
   *np = nni;
@@ -3732,6 +3749,26 @@ static char *default_type_name(const Mod *tm) {
   return b.p;
 }
 
+/* whether s[0..n) is one of the directive words automod reads (module, template, ...) */
+static int name_is_keyword(const char *s, size_t n) {
+  static const char *const kw[] = {"module", "template", "import", "export", "fileid", "signature", "type"};
+  size_t i;
+  for (i = 0; i < sizeof kw / sizeof kw[0]; i++)
+    if (strlen(kw[i]) == n && !memcmp(s, kw[i], n))
+      return 1;
+  return 0;
+}
+
+/* whether the identifier name occurs as a whole word in s[0..n) */
+static int text_mentions(const char *s, size_t n, const char *name) {
+  size_t nl = strlen(name), i;
+  for (i = 0; i + nl <= n; i++)
+    if (!memcmp(s + i, name, nl) && (i == 0 || !(isalnum((unsigned char)s[i - 1]) || s[i - 1] == '_')) &&
+        (i + nl == n || !(isalnum((unsigned char)s[i + nl]) || s[i + nl] == '_')))
+      return 1;
+  return 0;
+}
+
 /* blanks the bytes of buf from a to b, keeping its newlines, so line numbers stay put */
 static void blank_span(char *buf, size_t a, size_t b) {
   size_t x;
@@ -3855,23 +3892,138 @@ static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, c
        * declaration private */
       blank_marker(ttext, sp[k].soff);
     }
-    for (k = 0; k < t.nit; k++) {
-      const Item *it = &t.it[k];
-      size_t a, b, dk;
-      int isdef = 0;
-      if (it->kind != I_BODY || it->eoff <= it->soff)
-        continue;
-      a = it->soff;
-      b = it->eoff;
-      for (dk = 0; dk < ns; dk++)
-        if (a >= sp[dk].soff && a < sp[dk].eoff)
-          isdef = 1;
-      if (isdef)
-        continue;
-      if (classify_text(copy + a, b - a, (*msp)[i].modname, tm.par, tm.npar) == 0)
-        blank_decl(ttext, a, b);
-      else
-        blank_decl(mtext, a, b);
+    {
+      /* the group of each declaration: 0 is the module's, anything else the template's. A module declaration
+       * that mentions a name the template declares is the template's too (a typedef of the template's
+       * type, used by a function). Repeated until nothing moves. */
+      size_t nit = t.nit;
+      int *grp = xrealloc(NULL, (nit ? nit : 1) * sizeof *grp);
+      int changed = 1;
+      /* the #defines whose bodies depend on the template (#define For vec(T)): a declaration that uses
+       * one of them depends on the template too */
+      char **dn = NULL;
+      size_t ndn = 0, cdn = 0;
+      {
+        size_t x = 0;
+        while (x < srclen) {
+          size_t e = x, q = x;
+          while (e < srclen && copy[e] != '\n')
+            e++;
+          while (q < e && (copy[q] == ' ' || copy[q] == '\t'))
+            q++;
+          if (e - q > 7 && !memcmp(copy + q, "#define", 7)) {
+            size_t r = q + 7, ns2;
+            while (r < e && (copy[r] == ' ' || copy[r] == '\t'))
+              r++;
+            ns2 = r;
+            while (r < e && (isalnum((unsigned char)copy[r]) || copy[r] == '_'))
+              r++;
+            if (r > ns2 && !name_is_keyword(copy + ns2, r - ns2) &&
+                classify_text(copy + r, e - r, (*msp)[i].modname, tm.par, tm.npar) != 0)
+              PUSH(dn, ndn, cdn, xstrndup(copy + ns2, r - ns2));
+          }
+          x = e + 1;
+        }
+      }
+      for (k = 0; k < nit; k++) {
+        const Item *it = &t.it[k];
+        size_t dk;
+        int isdef = 0;
+        grp[k] = -1;
+        if (it->kind != I_BODY || it->eoff <= it->soff)
+          continue;
+        for (dk = 0; dk < ns; dk++)
+          if (it->soff >= sp[dk].soff && it->soff < sp[dk].eoff)
+            isdef = 1;
+        if (isdef)
+          continue;
+        grp[k] = classify_text(copy + it->soff, it->eoff - it->soff, (*msp)[i].modname, tm.par, tm.npar) != 0;
+      }
+      /* a template with a macro that depends on it (a trait's #define For vec(T)) may reach it through
+       * macros the file can't be read for, so its declarations are all the template's */
+      if (ndn)
+        for (k = 0; k < nit; k++)
+          if (grp[k] == 0)
+            grp[k] = 1;
+      while (changed) {
+        changed = 0;
+        for (k = 0; k < nit; k++) {
+          const Item *it = &t.it[k];
+          size_t j, di;
+          if (grp[k] != 0)
+            continue;
+          for (di = 0; di < ndn; di++)
+            if (text_mentions(copy + it->soff, it->eoff - it->soff, dn[di])) {
+              grp[k] = 1;
+              changed = 1;
+            }
+          if (grp[k] == 1)
+            continue;
+          for (j = 0; j < nit; j++) {
+            const char *names[3];
+            size_t q;
+            if (grp[j] != 1)
+              continue;
+            names[0] = t.it[j].name;
+            names[1] = t.it[j].def1;
+            names[2] = t.it[j].def2;
+            for (q = 0; q < 3; q++)
+              if (names[q] && text_mentions(copy + it->soff, it->eoff - it->soff, names[q])) {
+                grp[k] = 1;
+                changed = 1;
+              }
+            if (grp[k] == 1)
+              break;
+          }
+        }
+      }
+      for (k = 0; k < nit; k++) {
+        const Item *it = &t.it[k];
+        if (grp[k] < 0)
+          continue;
+        if (grp[k] == 1)
+          blank_decl(mtext, it->soff, it->eoff);
+        else
+          blank_decl(ttext, it->soff, it->eoff);
+      }
+      free(grp);
+      for (k = 0; k < ndn; k++)
+        free(dn[k]);
+      free(dn);
+    }
+    /* a #define that applies the template to its own parameters, such as #define For vec(T), is the
+     * template's: the module's unit doesn't carry it */
+    {
+      size_t x = 0;
+      size_t ml = strlen((*msp)[i].modname);
+      while (x < srclen) {
+        size_t e = x;
+        const char *ln;
+        size_t q;
+        while (e < srclen && copy[e] != '\n')
+          e++;
+        ln = copy + x;
+        q = 0;
+        while (q < e - x && (ln[q] == ' ' || ln[q] == '\t'))
+          q++;
+        if (e - x - q > 7 && !memcmp(ln + q, "#define", 7)) {
+          size_t r = q + 7;
+          while (r < e - x && (ln[r] == ' ' || ln[r] == '\t'))
+            r++;
+          while (r < e - x && (isalnum((unsigned char)ln[r]) || ln[r] == '_'))
+            r++;
+          if (r + ml + 1 <= e - x) {
+            size_t w;
+            for (w = r; w + ml + 1 <= e - x; w++)
+              if (!memcmp(ln + w, (*msp)[i].modname, ml) && ln[w + ml] == '(' &&
+                  (w == 0 || !(isalnum((unsigned char)ln[w - 1]) || ln[w - 1] == '_'))) {
+                blank_span(mtext, x, e);
+                break;
+              }
+          }
+        }
+        x = e + 1;
+      }
     }
     free(sp);
     blank_span(mtext, (*msp)[i].mem_off, (*msp)[i].mem_off + (*msp)[i].mem_len);
@@ -3929,6 +4081,7 @@ static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, c
       nm_mod.unit = up.p;
     }
     nm_tpl = load_text(path, ttext, srclen_t, root);
+    nm_tpl.aline = (*msp)[i].mem_line;
     if ((*msp)[i].pkg) {
       nm_mod.pkg = xstrdup((*msp)[i].pkg);
       nm_tpl.pkg = xstrdup((*msp)[i].pkg);
@@ -6045,6 +6198,23 @@ static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t fi
   if (depth >= 8)
     return;
   for (x = first; x < n; x++) {
+    if (!ms[x].is_inst || !ms[x].modname || strcmp(ms[x].modname, name))
+      continue;
+    for (k = first; k < n; k++) {
+      size_t i;
+      if (ms[k].is_inst || !ms[k].modname)
+        continue;
+      for (i = 0; i < ms[k].nexp; i++)
+        if (!strcmp(ms[k].exp[i], ms[x].tmpl)) {
+          Buf sub = {0};
+          gate_of(&sub, ms, uses, n, first, ms[k].modname, depth + 1);
+          bfmt(g, " || (%s)", sub.p);
+          free(sub.p);
+          break;
+        }
+    }
+  }
+  for (x = first; x < n; x++) {
     size_t i;
     if (!ms[x].is_inst || !ms[x].modname || !strcmp(ms[x].modname, name))
       continue;
@@ -6431,6 +6601,15 @@ typedef struct {
   char *tuse, *puse;       /* 1 for a group a dependency names by its stamp */
 } Grp;
 
+/* the first entry of ms named as entry x is: a module and its template share a name, and count as one */
+static size_t first_of_name(const Mod *ms, size_t n, size_t x) {
+  size_t y;
+  for (y = 0; y < x && y < n; y++)
+    if (ms[y].modname && !strcmp(ms[y].modname, ms[x].modname))
+      return y;
+  return x;
+}
+
 static void group_build(Grp *G, const Mod *ms, size_t n, const size_t *byt, size_t nbyt) {
   size_t x, j;
   memset(G, 0, sizeof *G);
@@ -6470,7 +6649,7 @@ static void group_build(Grp *G, const Mod *ms, size_t n, const size_t *byt, size
       G->np++;
     }
     G->pg[x] = (long)p;
-    if (x == 0 || !ms[x - 1].modname || strcmp(ms[x - 1].modname, ms[x].modname))
+    if (first_of_name(ms, n, x) == x)
       G->psz[p]++;
   }
 }
@@ -6624,10 +6803,14 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
   if (!tc || !pc || !tdone || !pdone)
     die("out of memory", NULL);
   for (k = 0; k < nnm; k++) {
-    size_t x = nm[k];
+    size_t x = nm[k], q;
+    int dup = 0;
     if (G->tg[x] >= 0)
       tc[G->tg[x]]++;
-    if (G->pg[x] >= 0)
+    for (q = 0; q < k && G->pg[x] >= 0 && !dup; q++)
+      if (G->pg[nm[q]] >= 0 && !strcmp(mod_name(&ms[nm[q]]), mod_name(&ms[x])))
+        dup = 1;
+    if (G->pg[x] >= 0 && !dup)
       pc[G->pg[x]]++;
   }
   for (k = 0; k < nnm; k++) {

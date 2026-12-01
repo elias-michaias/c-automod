@@ -21,14 +21,14 @@ def run(p):
 
     p.write('automod.conf', 'out=mod.h\ntemplates=source\nunity=on\nunity_group=1\n')
     p.hub('vec.c', 'app.c', 'main.c')
-    p.check(p.path('.automod/unity/group2.c').exists(), 'unity_group=1 makes a file per module')
-    p.check(not p.path('.automod/unity/group3.c').exists(), 'and no more')
-    p.check(has_line(p.read('.automod/deps.mk'), 'AUTOMOD_UNITY = .automod/unity/group0.o .automod/unity/group1.o .automod/unity/group2.o'),
-            '.automod/deps.mk names all three groups')
+    p.check(p.path('.automod/unity/group3.c').exists(), 'unity_group=1 makes a file per unit (vec has a module unit and a template)')
+    p.check(not p.path('.automod/unity/group4.c').exists(), 'and no more')
+    p.check(has_line(p.read('.automod/deps.mk'), 'AUTOMOD_UNITY = .automod/unity/group0.o .automod/unity/group1.o .automod/unity/group2.o .automod/unity/group3.o'),
+            '.automod/deps.mk names all four groups')
     p.path('demo').unlink(missing_ok=True)
-    for g in ['group0', 'group1', 'group2']:
+    for g in ['group0', 'group1', 'group2', 'group3']:
         p.cc('-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.', '-c', f'.automod/unity/{g}.c', '-o', f'.automod/unity/{g}.o')
-    p.link('demo', ['.automod/unity/group0.o', '.automod/unity/group1.o', '.automod/unity/group2.o'])
+    p.link('demo', ['.automod/unity/group0.o', '.automod/unity/group1.o', '.automod/unity/group2.o', '.automod/unity/group3.o'])
     p.check(p.output('demo') == '4', 'one module per group should print 4')
     p.note('unity: one module per group ok')
 

@@ -1,5 +1,6 @@
-#define template box, (T: type): Sized
+#define module box
 #include "mod.h"
+#define template box, (T: type): Sized
 #define T int
 struct box(T) { T items[4]; int len; };
 typedef struct box(T) box_t;

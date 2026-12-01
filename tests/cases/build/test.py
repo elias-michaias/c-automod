@@ -10,6 +10,8 @@ import harness
 PROJECT = 'tests/cases/source'
 SOURCE = ['vec.c', 'app.c', 'main.c']
 UNITY = 'templates=source\nunity=on\nunity_group=1\n'
+# one group per unit: app, main, the instance vec_int, and vec's module unit (its template is a unit of its own)
+GROUPS = ['.automod/unity/group%d.o' % i for i in range(4)]
 
 
 def compiles(out):
@@ -30,12 +32,12 @@ def run(p):
     p.check(p.path('.automod/automod.json').exists(), 'json: automod.json')
     p.check('AUTOMOD_UNITY = ' in p.read('.automod/deps.mk'), 'make: the unity groups')
     objects = json.loads(p.read('.automod/automod.json'))['objects']
-    p.check(len(objects) == 3, f'json should list 3 objects, lists {len(objects)}')
+    p.check(len(objects) == len(GROUPS), f'json should list {len(GROUPS)} objects, lists {len(objects)}')
     p.note('build: files written ok')
 
     if tool('ninja'):
         p.run(['ninja', '-f', '.automod/automod.ninja', 'automod_objects'])
-        p.link('demo', ['.automod/unity/group0.o', '.automod/unity/group1.o', '.automod/unity/group2.o'])
+        p.link('demo', GROUPS)
         p.check(p.output('demo') == '4', 'ninja: the program should print 4')
         p.note('build: ninja ok')
     else:
@@ -68,10 +70,10 @@ def run(p):
         p.check(p.path('.automod/automod.just').exists(), 'just: automod.just')
         p.check('automod-objects:' in p.read('.automod/automod.just'), 'just: an objects rule')
         p.write('justfile', "import '.automod/automod.just'\n\ndemo: automod-unity\n"
-                "    cc -o demo .automod/unity/group0.o .automod/unity/group1.o .automod/unity/group2.o\n")
+                "    cc -o demo " + " ".join(GROUPS) + "\n")
         first = p.run(['just', 'demo'])
         p.check(p.output('demo') == '4', 'just: the program should print 4')
-        p.check(compiles(first.stdout + first.stderr) == 3, 'just: the first build compiles three groups')
+        p.check(compiles(first.stdout + first.stderr) == len(GROUPS), f'just: the first build compiles {len(GROUPS)} groups')
         second = p.run(['just', 'demo'])
         p.check(compiles(second.stdout + second.stderr) == 0, 'just: nothing changed, so nothing compiles')
         time.sleep(1)

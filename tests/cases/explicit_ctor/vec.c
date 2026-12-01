@@ -1,5 +1,6 @@
-#define template vec, (T : type)
+#define module vec
 #include "mod.h"
+#define template vec, (T : type)
 
 // -- private
 typedef int T;

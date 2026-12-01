@@ -1,6 +1,7 @@
-#define template box, (T: type, U: type)
+#define module box
 #define import (Conv)
 #include "mod.h" // IWYU pragma: keep
+#define template box, (T: type, U: type)
 #include "trait.h" // IWYU pragma: keep
 
 // -- private

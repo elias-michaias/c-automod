@@ -1,5 +1,6 @@
-#define template result, (T: type)
+#define module result
 #include "mod.h"
+#define template result, (T: type)
 
 // -- private
 #define T int

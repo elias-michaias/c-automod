@@ -1,5 +1,6 @@
-#define template Into, (T: type)
+#define module Into
 #include "mod.h" // IWYU pragma: keep
+#define template Into, (T: type)
 #include "trait.h" // IWYU pragma: keep
 
 // -- private

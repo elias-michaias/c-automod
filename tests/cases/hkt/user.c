@@ -1,6 +1,7 @@
-#define template user, (f: type)
+#define module user
 #define import (option)
 #include "mod.h"
+#define template user, (f: type)
 // -- private begin
 #define f option   /* for the editor only: every instance replaces f */
 // -- private end

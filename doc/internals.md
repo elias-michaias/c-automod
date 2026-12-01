@@ -30,6 +30,8 @@ A template is a type constructor, declared inside a module as `#define template 
 - a name the template declares is renamed with the instance's prefix, so `vec_push` becomes `vec_int_push`, and `struct vec(T)` becomes `struct vec_int`;
 - the template's own `#define template` line, and its private defaults, are dropped. A module's other declarations go to the module's own unit, which the build compiles.
 
+A declaration goes to the template when it uses the template's parameter, or a name that a template declaration uses. A `#define` whose body uses the parameter, such as `#define For vec(T)`, is one of those names: when a file has one, all its declarations go to the template, since automod can't see what a macro expands to.
+
 Here is the instance the quickstart's `vec` makes for `int`, as the hub writes it into `mod.h` (trimmed):
 
 ```c
