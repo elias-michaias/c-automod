@@ -4117,7 +4117,10 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
   size_t i, q, nreq = 0, creq = 0, copy_start = 0, copy_end = 0;
   Req *req = NULL;
   g_nfs = 0;
-  g_xmacro.n = 0;
+  /* the buffer is freed, not just emptied: the header reads it as a string, and on Windows the
+   * server builds in its own process, so an emptied buffer would still show the last build's text */
+  free(g_xmacro.p);
+  memset(&g_xmacro, 0, sizeof g_xmacro);
   g_nxsym = 0;
   g_ntdef = 0;
   g_nmdef = 0;
@@ -8477,9 +8480,10 @@ static void lsp_publish(Lsp *L, Proj *p, const char *rec, size_t n) {
   free(hits);
 }
 
-#if defined(_WIN32)
-/* No fork here: this memory is not freed until the server exits. */
-static void lsp_regenerate(Lsp *L, Proj *p) {
+/* Regeneration in the server's own process: this memory is not freed until the server exits, so
+ * a build's globals carry into the next one. Windows has no fork, so it always runs here;
+ * AUTOMOD_LSP_INPROC=1 runs it here on POSIX too, so the tests can check this path anywhere. */
+static void lsp_regenerate_inproc(Lsp *L, Proj *p) {
   volatile int ok = 0;
   g_diag_buf.n = 0;
   if (setjmp(g_fail_jb) == 0) {
@@ -8493,8 +8497,12 @@ static void lsp_regenerate(Lsp *L, Proj *p) {
   lsp_publish(L, p, g_diag_buf.p ? g_diag_buf.p : "", g_diag_buf.n);
   g_diag_buf.n = 0;
 }
-#else
+#if defined(_WIN32)
 static void lsp_regenerate(Lsp *L, Proj *p) {
+  lsp_regenerate_inproc(L, p);
+}
+#else
+static void lsp_regenerate_forked(Lsp *L, Proj *p) {
   pid_t pid;
   int status = 0, fds[2];
   Buf rec = {0};
@@ -8526,6 +8534,12 @@ static void lsp_regenerate(Lsp *L, Proj *p) {
     fprintf(stderr, "automod: header generation failed\n");
   lsp_publish(L, p, rec.p ? rec.p : "", rec.n);
   free(rec.p);
+}
+static void lsp_regenerate(Lsp *L, Proj *p) {
+  if (getenv("AUTOMOD_LSP_INPROC"))
+    lsp_regenerate_inproc(L, p);
+  else
+    lsp_regenerate_forked(L, p);
 }
 #endif
 
