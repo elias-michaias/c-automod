@@ -7479,6 +7479,24 @@ typedef struct {
   size_t k;
 } DVar;
 
+typedef struct {
+  size_t first, beg, end; /* a type's first candidate, and its candidates' range in the sorted index */
+} DGrp;
+static DVar *dv_base;
+
+static int dvar_idx_cmp(const void *a, const void *b) {
+  size_t x = *(const size_t *)a, y = *(const size_t *)b;
+  int c = strcmp(dv_base[x].ty, dv_base[y].ty);
+  if (c)
+    return c;
+  return x < y ? -1 : x > y;
+}
+
+static int dgrp_cmp(const void *a, const void *b) {
+  const DGrp *x = a, *y = b;
+  return x->first < y->first ? -1 : x->first > y->first;
+}
+
 /* The dispatch expression for op from the dispatch position level on, over the candidates kset. The
  * candidates with the same type at this position share a branch, which cascades through the next position
  * with only them, so the search narrows by argument order. c11 writes a _Generic, builtin a chain of
@@ -7494,7 +7512,7 @@ static Buf dispatch_expr(const Op *op, const DInst *di, const size_t *kset, size
   Buf e = {0};
   DVar *vs = NULL;
   DEnt *ents = NULL;
-  size_t j, x, q, r, nv = 0, cv = 0, nent = 0, ce = 0;
+  size_t j, x, q, nv = 0, cv = 0, nent = 0, ce = 0;
   for (j = 0; j < nk; j++)
     for (x = 0; x < (size_t)(di[kset[j]].ptr[level] ? 2 : 1); x++) {
       DVar v;
@@ -7502,33 +7520,50 @@ static Buf dispatch_expr(const Op *op, const DInst *di, const size_t *kset, size
       v.k = kset[j];
       PUSH(vs, nv, cv, v);
     }
-  for (q = 0; q < nv; q++) {
-    size_t *sub = NULL, ns = 0, cs = 0;
-    DEnt en;
-    int seen = 0;
-    for (r = 0; r < q && !seen; r++)
-      seen = !strcmp(vs[r].ty, vs[q].ty);
-    if (seen)
-      continue;
-    for (r = q; r < nv; r++) {
-      size_t z;
-      int dup = 0;
-      if (strcmp(vs[r].ty, vs[q].ty))
-        continue;
-      for (z = 0; z < ns && !dup; z++)
-        dup = sub[z] == vs[r].k;
-      if (!dup)
-        PUSH(sub, ns, cs, vs[r].k);
+  {
+    /* the candidates' types, grouped: each type's candidates in order, once each, and the groups in the order their
+     * types first appear, so the branches come out as a scan of the list would give them */
+    size_t *idx = xrealloc(NULL, (nv ? nv : 1) * sizeof *idx), ng = 0, gc = 0, g, a;
+    DGrp *grp = NULL;
+    for (a = 0; a < nv; a++)
+      idx[a] = a;
+    dv_base = vs;
+    qsort(idx, nv, sizeof *idx, dvar_idx_cmp);
+    for (a = 0; a < nv;) {
+      size_t b = a;
+      DGrp gr;
+      while (b < nv && !strcmp(vs[idx[b]].ty, vs[idx[a]].ty))
+        b++;
+      gr.first = idx[a];
+      gr.beg = a;
+      gr.end = b;
+      PUSH(grp, ng, gc, gr);
+      a = b;
     }
-    en.ty = xstrdup(vs[q].ty);
-    if (level + 1 == op->ndpos) {
-      en.body = xstrdup(di[sub[0]].fn);
-    } else {
-      Buf inner = dispatch_expr(op, di, sub, ns, level + 1, c11);
-      en.body = inner.p;
+    qsort(grp, ng, sizeof *grp, dgrp_cmp);
+    for (g = 0; g < ng; g++) {
+      size_t *sub = NULL, ns = 0, cs = 0, t2;
+      DEnt en;
+      for (t2 = grp[g].beg; t2 < grp[g].end; t2++) {
+        size_t z2, k2 = vs[idx[t2]].k;
+        int dup = 0;
+        for (z2 = 0; z2 < ns && !dup; z2++)
+          dup = sub[z2] == k2;
+        if (!dup)
+          PUSH(sub, ns, cs, k2);
+      }
+      en.ty = xstrdup(vs[grp[g].first].ty);
+      if (level + 1 == op->ndpos) {
+        en.body = xstrdup(di[sub[0]].fn);
+      } else {
+        Buf inner = dispatch_expr(op, di, sub, ns, level + 1, c11);
+        en.body = inner.p;
+      }
+      PUSH(ents, nent, ce, en);
+      free(sub);
     }
-    PUSH(ents, nent, ce, en);
-    free(sub);
+    free(idx);
+    free(grp);
   }
   if (c11) {
     bfmt(&e, "_Generic((a%d), ", op->dpos[level] + 1);
@@ -7714,6 +7749,9 @@ static void dtab_add(const Op *op, const DInst *di, size_t k) {
 static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, size_t first) {
   GateCtx *gcx = gate_ctx_new(ms, uses, n, first);
   size_t i, j, k;
+  char **gtx = calloc(n ? n : 1, sizeof *gtx);
+  if (!gtx)
+    die("out of memory", NULL);
   /* the types pass's header has the configuration's macros, but no dispatch symbols: the types are read from calls */
   if (g_dispatch == DISP_OFF)
     return;
@@ -7821,14 +7859,17 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
         size_t c2;
         for (c2 = 0; c2 < nk; c2++) {
           size_t kk = kset[c2];
-          Buf gate = {0};
           char *fn = di[kk].fn;
-          gate_of(&gate, gcx, ms[kk].modname, 0);
-          type_excl(&gate, ms, n, kk);
-          bfmt(h, "#if %s\n", gate.p);
+          /* a candidate's gate is the same for each op it is a candidate of */
+          if (!gtx[kk]) {
+            Buf gate = {0};
+            gate_of(&gate, gcx, ms[kk].modname, 0);
+            type_excl(&gate, ms, n, kk);
+            gtx[kk] = gate.p;
+          }
+          bfmt(h, "#if %s\n", gtx[kk]);
           dispatch_proto(&ms[kk], fn, h, g_templates == TPL_INLINE);
           bfmt(h, "#define CMOD_D_%s %s\n#else\n#define CMOD_D_%s automod_no_instance\n#endif\n", fn, fn, fn);
-          free(gate.p);
           di[kk].fn = join3p("CMOD_D_", fn);
           free(fn);
         }
@@ -7878,6 +7919,9 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
       free(args.p);
     }
   }
+  for (i = 0; i < n; i++)
+    free(gtx[i]);
+  free(gtx);
   gate_ctx_free(gcx);
 }
 
