@@ -1094,6 +1094,9 @@ static void check_head(const Mod *m, const Tok *t, size_t a, size_t b, long p, X
    * has no parameter list to check */
   if (!m->npar || p < 0)
     return;
+  /* a typedef names a template with its parameters, as typedef const T *CPtr(T); does: it has no function head */
+  if (tis(&t[a], "typedef"))
+    return;
   if ((tis(&t[a], "struct") || tis(&t[a], "union") || tis(&t[a], "enum")) && b > a + 3 &&
       tp(&t[a + 2], '(') && tp(&t[b - 1], ')')) {
     size_t j, d = 0;
@@ -1481,6 +1484,15 @@ static void check_typedef(const Mod *m, const Tok *t, size_t a, size_t semi,
     fail_at(m, t[a].line, "typedef not allowed (--typedefs=forbid)");
   if (g_typedefs != TD_EXPAND)
     return;
+  /* a template's own type, struct foo(T) {...}, has its typedef generated for each instance, so the typedef
+   * written for it, typedef struct foo(T) {...} foo(T);, repeats the generated one: it's accepted */
+  if (semi - a >= 3 && (tis(&t[a + 1], "struct") || tis(&t[a + 1], "union") || tis(&t[a + 1], "enum")) &&
+      t[a + 2].kind == T_ID && tp(&t[a + 3], '('))
+    return;
+  /* an instance's copy of the template's typedef, typedef struct foo_int {...} foo_int;, is the same typedef */
+  if (is_agg && m->is_inst && semi - a >= 3 && t[semi - 1].kind == T_ID && t[a + 2].kind == T_ID &&
+      t[semi - 1].len == t[a + 2].len && !memcmp(t[semi - 1].s, t[a + 2].s, t[a + 2].len))
+    return;
   if (is_agg)
     fail_at(m, t[a].line,
             "typedef of a struct/union/enum body: write `struct X {...};` and use X, "
@@ -1537,6 +1549,24 @@ static int tag_params_brace(const Tok *t, size_t k, size_t end) {
 
 static int is_default_name(const char *src, size_t n, char **par, size_t npar, const char *name,
                            size_t len);
+
+/* whether the statement from a is a typedef of a parameterized struct, union, or enum whose body opens at j, as
+ * typedef struct foo(T) {...} foo(T);: its ')' is the tag's, so the body is an aggregate, not a function's */
+static int typedef_tag_head(const Tok *t, size_t a, size_t j) {
+  size_t p = j, d = 0;
+  if (a == (size_t)-1 || !tis(&t[a], "typedef") || j < a + 4)
+    return 0;
+  for (p = j - 1;; p--) {
+    if (tp(&t[p], ')'))
+      d++;
+    else if (tp(&t[p], '(') && --d == 0)
+      break;
+    if (p == a)
+      return 0;
+  }
+  return p >= a + 3 && t[p - 1].kind == T_ID && t[p - 2].kind == T_ID &&
+         (tis(&t[p - 2], "struct") || tis(&t[p - 2], "union") || tis(&t[p - 2], "enum"));
+}
 
 static void finish_decl(Mod *m, const CS *cs, const Tok *t, size_t a,
                         size_t semi, int taint, int has_agg) {
@@ -2019,7 +2049,7 @@ static void parse(Mod *m) {
         if (j > start)
           pv = &t[j - 1];
         bkind = (seen_eq || (pv && tp(pv, '='))) ? B_INIT
-                : (pv && tp(pv, ')'))            ? B_FUNC
+                : (pv && tp(pv, ')') && !typedef_tag_head(t, start, j)) ? B_FUNC
                                                  : B_AGG;
         if (bkind == B_AGG)
           has_agg = 1;
@@ -4234,6 +4264,114 @@ static void prune_units(const char *dir, const Mod *ms, size_t n) {
  * module, which keeps the declarations that don't depend on the template's parameters, and the
  * template, which keeps those that do (classify_text). Each unit is a file of its own, with the
  * other's text blanked out, so the rest of the hub sees ordinary units. */
+/* The parameters of a head NAME(P, Q) whose '(' is t[open]: their indices, and whether every one is a plain name.
+ * close is the ')'. */
+static int head_list(const Tok *t, size_t n, size_t open, size_t *close, size_t *first, size_t *nid) {
+  size_t k = open + 1;
+  *nid = 0;
+  for (; k < n && !tp(&t[k], ')'); k++) {
+    if (tp(&t[k], ','))
+      continue;
+    if (t[k].kind != T_ID || name_is_keyword(t[k].s, t[k].len))
+      return 0;
+    if (*nid == 0)
+      *first = k;
+    (*nid)++;
+  }
+  if (k >= n || *nid == 0)
+    return 0;
+  *close = k;
+  return 1;
+}
+
+/* The template a module declares without #define template: a parameterized head, as `struct option(T) {...}`,
+ * `union u(T, U) {...}`, or `typedef const T *CPtr(T);`, whose name is the module's own. Its parameters are the
+ * template's, and the template is the module's member at the head's line, as #define template vec, (T: type) would
+ * make it. A head of another name is refused: only the module's own name is a template yet. */
+static void detect_template(Mod *m) {
+  const Tok *t = m->tok;
+  size_t n = m->ntok, i;
+  if (!t || !m->modname || m->npar || m->has_mem || m->signame)
+    return;
+  for (i = 0; i < n; i++) {
+    size_t close = 0, first = 0, nid = 0, pos = 0, j;
+    const char *name = NULL;
+    size_t nlen = 0;
+    int body = 0;
+    if (tis(&t[i], "struct") || tis(&t[i], "union") || tis(&t[i], "enum")) {
+      if (i + 2 < n && t[i + 1].kind == T_ID && tp(&t[i + 2], '(') && head_list(t, n, i + 2, &close, &first, &nid) &&
+          close + 1 < n && tp(&t[close + 1], '{')) {
+        name = t[i + 1].s;
+        nlen = t[i + 1].len;
+        pos = i + 1;
+        body = 1;
+      }
+    } else if (tis(&t[i], "typedef")) {
+      size_t semi = i, depth = 0, p, q;
+      for (semi = i; semi < n; semi++) {
+        if (tp(&t[semi], '{'))
+          depth++;
+        else if (tp(&t[semi], '}'))
+          depth--;
+        else if (tp(&t[semi], ';') && depth == 0)
+          break;
+      }
+      if (semi >= n || semi < i + 4 || !tp(&t[semi - 1], ')'))
+        continue;
+      for (p = semi - 1; p > i && !tp(&t[p], '('); p--)
+        ;
+      if (!tp(&t[p], '(') || p < i + 2 || t[p - 1].kind != T_ID)
+        continue;
+      if (!head_list(t, n, p, &close, &first, &nid) || close != semi - 1)
+        continue;
+      for (q = first; q < close; q++) {
+        size_t w;
+        int used = 0;
+        if (t[q].kind != T_ID)
+          continue;
+        for (w = i + 1; w + 1 < p && !used; w++)
+          used = t[w].kind == T_ID && t[w].len == t[q].len && !memcmp(t[w].s, t[q].s, t[q].len);
+        if (!used)
+          goto next;
+      }
+      name = t[p - 1].s;
+      nlen = t[p - 1].len;
+      pos = p - 1;
+    } else
+      continue;
+    if (!name)
+      continue;
+    if (nlen != strlen(m->modname) || memcmp(name, m->modname, nlen)) {
+      if (body)
+        fail_at(m, t[i].line, "a template is named as its module: only the module's own name declares one "
+                              "yet, so this head's name must be the module's");
+      continue;
+    }
+    /* the list's names, in order, as the template's parameters: each one a type, so #define template NAME, (P: type) */
+    {
+      Buf b = {0};
+      size_t q;
+      bfmt(&b, "#define template %s, (", m->modname);
+      for (j = first, q = 0; q < nid; j++) {
+        if (t[j].kind != T_ID)
+          continue;
+        if (q)
+          bputs(&b, ", ");
+        bfmt(&b, "%.*s: type", (int)t[j].len, t[j].s);
+        q++;
+      }
+      bputs(&b, ")");
+      m->has_mem = 1;
+      m->mem_line = t[pos].line;
+      m->mem_off = 0;
+      m->mem_len = 0;
+      m->mem_text = b.p;
+      return;
+    }
+  next:;
+  }
+}
+
 static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, const char *out) {
   size_t i, n0 = *np;
   for (i = 0; i < n0; i++) {
@@ -18063,6 +18201,7 @@ static int lsp_build(Lsp *L, Proj *p) {
       continue;
     }
     m = load_text(fpath, text, len, p->root);
+    detect_template(&m);
     if (i >= p->nfiles)
       m.pkg = xstrdup(vc.pkg[i - p->nfiles]);
     if (i < p->nfiles && m.modname && vendor_clash(m.modname)) { /* the copies are the prefix's */
@@ -22277,6 +22416,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "automod: skipping %s: generated by automod\n", argv[i]);
         continue;
       }
+      detect_template(&m);
       PUSH(ms, n, c, m);
     }
   }
