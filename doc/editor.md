@@ -42,7 +42,7 @@ A project whose build fails writes no header, so its files show `mod.h` not foun
 - template instances (`vec_int_push` goes to the template's `vec_push`),
 - functor instances (`IntSet_insert` goes to the functor's `Set_insert`, and an alias such as `#define IntSet Set(IntOrd)` goes to its own line),
 - names of a module that satisfies a signature (`IntOrd_compare` goes to the module that defines it),
-- a template's operation, called with its types (`vec_push(int)` goes to the template's `vec_push`),
+- a template's operation, called with its types (`vec_push(int)` goes to the template's `vec_push`), and its dispatch symbol (`vec_push_` goes there too),
 - the macros a template generates: the template's name (`vec(int)` goes to `#define template vec` in the module's file), a constructor's macro (`vec_new(int)` goes to `vec_new(T)(void)`), and a function's own curried macro (`option_map(int, float)` goes to `option(U) option_map(T, U)(...)`), and
 - `fileid` modules.
 

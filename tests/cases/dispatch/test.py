@@ -1,6 +1,7 @@
-"""The explicit calls of a template work under every dispatch mode, and the setting doesn't change
-them. Every call names its types: vec_push(int)(...), and an own type argument goes after the owner's,
-vec_scale(double, float)(...). The program prints 43 in each mode."""
+"""The dispatch symbols: NAME_ picks the instance from the types of the arguments that are the template's,
+in argument order, and each dispatch=c11 and dispatch=builtin program prints 43. With dispatch=off no
+symbol is written, so the program must not compile. Calls that name their types, such as
+vec_scale(double, float)(...), work in every mode."""
 import harness
 
 PROJECT = None
@@ -12,6 +13,10 @@ def run(p):
         q = harness.Project(harness.case('dispatch'), 'dispatch-' + mode)
         q.write('automod.conf', f'out=mod.h\ndispatch={mode}\n')
         q.hub('vec.c', 'app.c', 'run.c')
+        if mode == 'off':
+            q.cc(std, '-I.', '-c', 'app.c', '-o', 'app.o', ok=False)
+            p.note('dispatch=off: no dispatch symbols, as configured')
+            continue
         for f in ['app.c', 'run.c']:
             q.cc(std, '-Wpedantic', '-Wall', '-Wextra', '-Werror', '-I.', '-c', f, '-o', f[:-2] + '.o')
         q.link('demo', ['app.o', 'run.o'])

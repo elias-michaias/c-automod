@@ -6,7 +6,7 @@ Settings go in an `automod.conf` in the project's folder, one `key=value` per li
 
 ```
 out=mod.h
-dispatch=off          # the mode of the dispatch symbols, see the table
+dispatch=builtin      # NAME_ picks the instance by the argument's type
 ```
 
 A bad value for a key is an error, and the run stops. An unknown key is reported and ignored. Command-line options override the file: `-o` replaces `out`, and `--typedefs` replaces `typedefs`.
@@ -15,7 +15,7 @@ A bad value for a key is an error, and the run stops. An unknown key is reported
 |---|---|---|---|
 | `out` | a path | `mod.h` | Where the header is written, relative to the config's folder. The editor server writes it too. |
 | `typedefs` | `expand`, `c11`, `forbid` | `expand` | How typedefs reach the header. See [typedef modes](language.md#typedef-modes). |
-| `dispatch` | `off`, `c11`, `builtin` | `off` | The mode of the dispatch symbols for template operations. None are written yet, so the setting changes no output: every template call names its types. See [Calls name their types](language.md#calls-name-their-types). |
+| `dispatch` | `off`, `c11`, `builtin` | `off` | The dispatch symbols, `NAME_` for a template's functions: `c11` selects with `_Generic`, `builtin` with `__builtin_choose_expr`, and `off` writes none. See [Dispatch symbols](language.md#dispatch-symbols). |
 | `templates` | `inline`, `source` | `inline` | Where instance code goes. See [Layout](#layout). |
 | `gen` | a folder name | `gen` | The folder for instance sources when `templates=source`, inside `.automod/`. |
 | `fragments` | `off`, `on` | `off` | Where each module's code goes. See [Layout](#layout). |

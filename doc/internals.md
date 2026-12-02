@@ -63,7 +63,7 @@ So automod copies the code, and the preprocessor names it. Neither one knows the
 
 `vec_push` is an associated function of `vec`, and it's an ordinary declared name, renamed for each instance: `vec_int_push`, `vec_double_push`. Its head names its type, `vec_push(T)`, so the hub writes a macro that picks the instance from the name the call gives: `#define vec_push(T) vec_##T##_push`.
 
-C has no type inference, so a call can't pick an instance from the types of its arguments. Each call names its type, `vec_push(int)(&nums, 3)`, and the compiler never has to choose. automod doesn't write any forwarding macro that picks an instance from an argument's type.
+C has no type inference, so a call can't pick an instance from the types of its arguments by itself. A call names its type, `vec_push(int)(&nums, 3)`. With `dispatch=c11` or `builtin`, automod also writes the dispatch symbol `vec_push_`: a macro that compares the type of each argument of the template's type with the instances', in argument order, and calls the one that matches, with `_Generic` or `__builtin_choose_expr`. A type no instance has ends in `automod_no_instance`, which the program doesn't link.
 
 ## Functors: composition by substitution
 

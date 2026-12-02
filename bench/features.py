@@ -16,7 +16,7 @@ Scenarios:
   templates   one template, N instances, used from about N/10 files
   functors    one functor, applied N times, each argument a module with Ordered
   signatures  N modules that each assert one signature with 5 functions
-  dispatch    one template with 5 operations and N instances, each called explicitly
+  dispatch    one template with 5 operations and N instances, dispatch=builtin
 
   python3 bench/features.py
   python3 bench/features.py --sizes 10,50,200 --scenarios templates,functors --lsp
@@ -166,6 +166,7 @@ def gen_dispatch(p, n):
     body = ['#define module vec', '#include "mod.h" // IWYU pragma: keep',
             '#define template vec, (t: type)', '#include "types.h" // IWYU pragma: keep',
             'struct vec(t) { t items[8]; int len; };']
+    p.conf_extra = 'dispatch=builtin\n'
     body += [f'int vec_op{j}(t)(struct vec(t) *v, t x) {{ return (int)x + {j} + v->len; }}'
              for j in range(OPS)]
     p.add('vec.c', '\n'.join(body + ['']))
@@ -175,7 +176,7 @@ def gen_dispatch(p, n):
         for j in range(OPS):
             uses[i % fan].append(
                 f'int use{i % fan}_{i}_{j}(void) {{ vec(ty{i}) a = {{{{0}}, 0}}; '
-                f'return vec_op{j}(ty{i})(&a, 1); }}')
+                f'return vec_op{j}_(&a, 1); }}')
     for f in range(fan):
         body = [f'#define module use{f}', '#define import (vec)', '#include "mod.h"',
                 '#include "types.h"'] + uses[f] + ['']

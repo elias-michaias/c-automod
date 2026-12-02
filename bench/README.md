@@ -26,7 +26,7 @@ Every scenario takes a size N, the main count, and writes a project into a tempo
 | `templates` | one template `tpl, (t: type)`, with N instances used from about N/10 files | instances |
 | `functors` | one functor `Set(O: Ordered): SetS`, applied N times, each argument a module with `Ordered` | applications |
 | `signatures` | N modules that each assert one signature with 5 functions | modules |
-| `dispatch` | one template with 5 operations and N instances, each called explicitly | instances |
+| `dispatch` | one template with 5 operations and N instances, `dispatch=builtin` | instances |
 
 Each scenario measures:
 

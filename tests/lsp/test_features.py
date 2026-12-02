@@ -55,14 +55,16 @@ def run(p):
                      s.definition('app.c', 'IntOrd_t a', 'IntOrd_t'), 'intord.c', 'typedef int IntOrd_t;')
     s.close()
 
-    # an explicit call names the template's function, in every dispatch mode
+    # a dispatch symbol answers with the template's function, and so does an explicit call
     disp = scratch(harness.case('dispatch'), ['vec.c', 'types.h', 'app.c', 'run.c'],
                    'out=mod.h\ndispatch=builtin\n')
     s = Server(disp.dir)
-    check_definition('explicit call (vec_push, int)',
-                     s.definition('app.c', 'n += vec_push(int)(&a, 1)', 'vec_push'), 'vec.c', 'int vec_push(')
-    check_definition('explicit call (vec_push, double)',
-                     s.definition('app.c', 'n += vec_push(double)(&b, 1.5)', 'vec_push'), 'vec.c', 'int vec_push(')
+    check_definition('dispatch symbol (vec_push_, int)',
+                     s.definition('app.c', 'n += vec_push_(&a, 1)', 'vec_push_'), 'vec.c', 'int vec_push(')
+    check_definition('dispatch symbol (vec_push_, double)',
+                     s.definition('app.c', 'n += vec_push_(&b, 1.5)', 'vec_push_'), 'vec.c', 'int vec_push(')
+    check_definition('explicit call (vec_scale)',
+                     s.definition('app.c', 'vec_scale(int, float)(2', 'vec_scale'), 'vec.c', 'int vec_scale(')
     s.close()
 
     # fileid: a struct defined in one file answers from that file
