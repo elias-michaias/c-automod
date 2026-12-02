@@ -330,7 +330,7 @@ typedef struct {
   int kind, flag, ws;
   const char *s;
   size_t len, off;
-  int line;
+  int line, col; /* col: the byte column of the token's start on its line, from 0 */
   const struct HSet *hs; /* preprocessor: macros this token may not expand again */
   const char *doc; /* doc comment immediately before this token, if any */
   size_t doclen;
@@ -396,7 +396,7 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
   Tok *v = NULL;
   size_t nv = 0, cv = 0, i = 0, j;
   int ws = 0, bol = 1, flag = F_NONE, region = F_NONE;
-  size_t lpos = 0;
+  size_t lpos = 0, lstart = 0;
   int line = 1, has_doc = 0;
   const char *dstart = NULL, *dend = NULL;
   while (i < n) {
@@ -499,9 +499,12 @@ static Tok *lex(const char *s, size_t n, size_t *cnt) {
         j++;
     }
     for (; lpos < i; lpos++)
-      if (s[lpos] == '\n')
+      if (s[lpos] == '\n') {
         line++;
+        lstart = lpos + 1;
+      }
     t.line = line;
+    t.col = (int)(i - lstart);
     t.hs = NULL;
     t.doc = has_doc ? dstart : NULL;
     t.doclen = has_doc ? (size_t)(dend - dstart) : 0;
@@ -2147,14 +2150,20 @@ struct Macro {
   size_t nbody;
   Macro *next;
 };
-#define MTAB 1024
-typedef struct {
-  Macro *tab[MTAB];
-} Pp;
 typedef struct {
   Tok *v;
   size_t n, c;
 } TV;
+#define MTAB 1024
+typedef struct {
+  Macro *tab[MTAB];
+  /* the analyzer's input (analysis mode): includes emit their declarations into aout, with line markers, and a
+   * quoted include that isn't beside the file is looked up in incdir; cur is the file being emitted, dline the
+   * line of the directive that includes it */
+  int analysis, dline;
+  TV *aout;
+  const char *incdir, *cur;
+} Pp;
 #define TVPUSH(tv, x) PUSH((tv)->v, (tv)->n, (tv)->c, (x))
 typedef struct {
   int parent, on, taken;
@@ -2614,11 +2623,79 @@ static Tok numtok(const char *v, const Tok *at) {
   t.hs = NULL;
   return t;
 }
+/* analysis mode: the header's gates call CMOD_EQ(a, b), equality of two modules, and CMOD_HAS(m, list), membership of m
+ * in an import list. Their definitions decide these the same way, but expanding them expands the list again for every
+ * module a gate tests: the cost is quadratic in the list. So they are decided here. A call whose arguments aren't
+ * single names is left to the expansion. Returns the call's last token (its ')'), or 0 when it isn't decided here. */
+static size_t gate_call(Pp *pp, const Tok *dt, size_t dn, size_t at, int *val) {
+  int eq = name_is(&dt[at], "CMOD_EQ");
+  size_t a1 = at + 2, close = a1, depth = 0, comma = 0, k;
+  TV e1 = {0}, e2 = {0};
+  size_t ret = 0;
+  for (k = at + 1; k < dn; k++) {
+    if (isp(&dt[k], "("))
+      depth++;
+    else if (isp(&dt[k], ")")) {
+      if (--depth == 0) {
+        close = k;
+        break;
+      }
+    } else if (isp(&dt[k], ",") && depth == 1) {
+      if (comma)
+        return 0;
+      comma = k;
+    }
+  }
+  if (depth != 0 || close >= dn || !comma)
+    return 0;
+  expand_all(pp, dt + a1, comma - a1, &e1);
+  expand_all(pp, dt + comma + 1, close - comma - 1, &e2);
+  if (e1.n == 1 && e1.v[0].kind == T_ID) {
+    const Tok *m = &e1.v[0];
+    Buf dn_ = {0};
+    bfmt(&dn_, "CMOD_EQ__%.*s_%.*s", (int)m->len, m->s, (int)m->len, m->s);
+    if (eq && e2.n == 1 && e2.v[0].kind == T_ID) {
+      *val = e2.v[0].len == m->len && !memcmp(e2.v[0].s, m->s, m->len) && mfind(pp, dn_.p, strlen(dn_.p)) != NULL;
+      ret = close;
+    } else if (!eq && e2.n >= 2 && isp(&e2.v[0], "(") && isp(&e2.v[e2.n - 1], ")")) {
+      size_t q, ok = 1, hit = 0;
+      for (q = 1; q + 1 < e2.n && ok; q++) {
+        const Tok *x = &e2.v[q];
+        if (q % 2 == 1) {
+          if (x->kind != T_ID)
+            ok = 0;
+          else if (x->len == m->len && !memcmp(x->s, m->s, m->len) && mfind(pp, dn_.p, strlen(dn_.p)) != NULL)
+            hit = 1;
+        } else if (!isp(x, ","))
+          ok = 0;
+      }
+      if (ok && (e2.n - 2) % 2 == 1) {
+        *val = (int)hit;
+        ret = close;
+      }
+    }
+    free(dn_.p);
+  }
+  free(e1.v);
+  free(e2.v);
+  return ret;
+}
+
 static int eval_cond(Pp *pp, const Tok *dt, size_t dn) {
   TV in = {0}, ex = {0};
   Ev e;
   size_t i;
   for (i = 0; i < dn; i++) {
+    if (pp->analysis && dt[i].kind == T_ID && (name_is(&dt[i], "CMOD_EQ") || name_is(&dt[i], "CMOD_HAS")) &&
+        i + 1 < dn && isp(&dt[i + 1], "(")) {
+      int val = 0;
+      size_t end = gate_call(pp, dt, dn, i, &val);
+      if (end) {
+        TVPUSH(&in, numtok(val ? "1" : "0", &dt[i]));
+        i = end;
+        continue;
+      }
+    }
     if (dt[i].kind == T_ID && name_is(&dt[i], "defined")) {
       size_t j = i + 1;
       int paren = 0, val;
@@ -2647,8 +2724,10 @@ static void define_macro(Pp *pp, const Tok *dt, size_t dn) {
   size_t bi = 1, i;
   if (dn == 0 || dt[0].kind != T_ID)
     return;
-  if (name_is(&dt[0], g_mname) || name_is(&dt[0], g_iname) ||
-      name_is(&dt[0], "fileid") || name_is(&dt[0], "export"))
+  /* the keywords are not macros for the module's own preprocessing, but the analyzer's input is C: its macros are
+   * the header's, and mod.h defines import and module for its gates */
+  if (!pp->analysis && (name_is(&dt[0], g_mname) || name_is(&dt[0], g_iname) ||
+                        name_is(&dt[0], "fileid") || name_is(&dt[0], "export")))
     return;
   m = calloc(1, sizeof *m);
   if (!m)
@@ -2690,6 +2769,16 @@ static void define_text(Pp *pp, const char *name, const char *val) {
 static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
                       int depth, int emit, TV *out);
 
+/* a token that is a marker, "# N \"file\"", for the analyzer's input: it's written as it is */
+static void push_marker(TV *o, const char *text) {
+  Tok t;
+  memset(&t, 0, sizeof t);
+  t.kind = T_PP;
+  t.s = xstrdup(text);
+  t.len = strlen(text);
+  TVPUSH(o, t);
+}
+
 static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
                        int depth) {
   char *name, *path, *slash;
@@ -2701,14 +2790,34 @@ static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
     return;
   name = xstrndup(dt[0].s + 1, dt[0].len - 2);
   slash = strrchr(name, '/');
-  if (!strcmp(slash ? slash + 1 : name, g_hub))
+  if (!pp->analysis && !strcmp(slash ? slash + 1 : name, g_hub))
     return;
   path = join(dir, name);
   src = slurp(path, &len);
+  if (!src && pp->analysis && pp->incdir) {
+    free(path);
+    path = join(pp->incdir, name);
+    src = slurp(path, &len);
+  }
   if (!src)
     return;
   toks = lex(src, len, &cnt);
-  {
+  if (pp->analysis) {
+    char *sub = dirof(path);
+    const char *saved = pp->cur;
+    Buf mk = {0};
+    bfmt(&mk, "# 1 \"%s\"\n", path);
+    push_marker(pp->aout, mk.p);
+    free(mk.p);
+    pp->cur = path;
+    pp_stream(pp, toks, cnt, sub, depth + 1, 1, pp->aout);
+    pp->cur = saved;
+    memset(&mk, 0, sizeof mk);
+    bfmt(&mk, "# %d \"%s\"\n", pp->dline + 1, saved);
+    push_marker(pp->aout, mk.p);
+    free(mk.p);
+    free(sub);
+  } else {
     char *sub = dirof(path);
     pp_stream(pp, toks, cnt, sub, depth + 1, 0, &junk);
     free(sub);
@@ -2725,12 +2834,17 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
   Cond *cs = NULL;
   size_t ncs = 0, ccs = 0, i;
   TV chunk = {0};
+  long adj = 0; /* analysis mode: a #line directive maps the lines after it, by this much */
   for (i = 0; i < n; i++) {
     const Tok *t = &raw[i];
     int on = ncs ? cs[ncs - 1].on : 1;
     if (t->kind != T_PP) {
-      if (on && emit)
-        TVPUSH(&chunk, *t);
+      if (on && emit) {
+        Tok tt = *t;
+        if (pp->analysis)
+          tt.line += (int)adj;
+        TVPUSH(&chunk, tt);
+      }
       continue;
     }
     if (emit && chunk.n) {
@@ -2788,7 +2902,22 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
         if (dn && dt[0].kind == T_ID)
           mundef(pp, dt[0].s, dt[0].len);
       } else if (on && wis(w, wl, "include")) {
+        pp->dline = t->line + (int)adj;
         pp_include(pp, dt, dn, dir, depth);
+      } else if (on && emit && pp->analysis && wis(w, wl, "line")) {
+        Buf lb = {0};
+        int nl = 0;
+        bfmt(&lb, "#%.*s\n", (int)(e - p), p);
+        push_marker(pp->aout, lb.p);
+        free(lb.p);
+        if (sscanf(p, " %d", &nl) == 1)
+          adj = (long)nl - t->line - 1;
+        {
+          /* the file the lines after it are in, for the markers that return to this file */
+          const char *qq = memchr(p, '"', (size_t)(e - p)), *qe = qq ? memchr(qq + 1, '"', (size_t)(e - qq - 1)) : NULL;
+          if (qq && qe)
+            pp->cur = xstrndup(qq + 1, (size_t)(qe - qq - 1));
+        }
       }
       free(dt);
     }
@@ -17516,6 +17645,230 @@ static void cache_prune(const char *dir) {
   free(cd.p);
 }
 
+/* The analyzer's input from analysis-mode tokens: C text, with a marker wherever the file or the line changes. A token
+ * a macro produced is written on the current line: its line is its definition's, not the use's. */
+static void analysis_text(const TV *v, Buf *o) {
+  int cur = 0, bol = 1, sp = 1;
+  size_t oc = 0, i;
+  Buf qb = {0}; /* the quoted name of the file the last marker named */
+  bput(&qb, "\"\"", 2);
+  for (i = 0; i < v->n; i++) {
+    const Tok *t = &v->v[i];
+    if (t->kind == T_PP) {
+      int nl = 0;
+      if (!bol)
+        bputc(o, '\n');
+      bput(o, t->s, t->len);
+      if (sscanf(t->s + 1, " %d", &nl) == 1)
+        cur = nl;
+      if (strchr(t->s, '"')) {
+        const char *a = strchr(t->s, '"'), *b = strchr(a + 1, '"');
+        if (b) {
+          qb.n = 0;
+          bput(&qb, a, (size_t)(b - a + 1));
+        }
+      }
+      bol = 1;
+      sp = 1;
+      oc = 0;
+      continue;
+    }
+    if (!t->hs) {
+      /* a far jump of lines is a marker, not blank lines: the input stays small */
+      if (t->line < cur || t->line > cur + 8 || (t->line == cur && oc > (size_t)t->col)) {
+        if (!bol)
+          bputc(o, '\n');
+        bfmt(o, "# %d %.*s\n", t->line, (int)qb.n, qb.p);
+        cur = t->line;
+        bol = 1;
+        sp = 1;
+        oc = 0;
+      }
+      while (cur < t->line) {
+        bputc(o, '\n');
+        cur++;
+        bol = 1;
+        sp = 1;
+        oc = 0;
+      }
+      while (oc < (size_t)t->col) {
+        bputc(o, ' ');
+        oc++;
+        sp = 1;
+      }
+    } else if (!sp) {
+      /* an expanded token is separated from what came before it: its column is the invocation's, not the source's */
+      bputc(o, ' ');
+      oc++;
+      sp = 1;
+    }
+    bput(o, t->s, t->len);
+    oc += t->len;
+    bol = 0;
+    sp = 0;
+    if (t->hs) {
+      bputc(o, ' ');
+      oc++;
+      sp = 1;
+    }
+  }
+  if (!bol)
+    bputc(o, '\n');
+  free(qb.p);
+}
+
+/* A unit's analyzer input without the system preprocessor: its project headers are expanded with their declarations,
+ * and a system include is left out. cpath is the unit's file, which the markers name, as cc names it. */
+static void analysis_input(const char *text, size_t len, const char *cpath, const char *dir, const char *cdir, Buf *o) {
+  Pp *pp = calloc(1, sizeof *pp);
+  TV out = {0};
+  size_t cnt = 0;
+  Tok *toks;
+  Buf mk = {0};
+  if (!pp)
+    die("out of memory", NULL);
+  define_text(pp, "__STDC__", "1");
+  define_text(pp, "__STDC_VERSION__", "199901L");
+  pp->analysis = 1;
+  pp->aout = &out;
+  pp->incdir = cdir;
+  pp->cur = cpath;
+  bfmt(&mk, "# 1 \"%s\"\n", cpath);
+  push_marker(&out, mk.p);
+  free(mk.p);
+  toks = lex(text, len, &cnt);
+  pp_stream(pp, toks, cnt, dir, 0, 1, &out);
+  analysis_text(&out, o);
+  free(toks);
+  free(out.v);
+  free_pp(pp);
+}
+
+/* the lines of a buffer, each a NUL-terminated string in the buffer's own text (the buffer is freed by its owner) */
+static char **rows_split(char *text, size_t n, size_t *nout) {
+  size_t cnt = 0, i;
+  char **rows;
+  for (i = 0; i < n; i++)
+    if (text[i] == '\n')
+      cnt++;
+  rows = xrealloc(NULL, (cnt + 1) * sizeof *rows);
+  *nout = 0;
+  for (i = 0; i < n;) {
+    size_t e = i;
+    while (e < n && text[e] != '\n')
+      e++;
+    text[e] = 0;
+    rows[(*nout)++] = text + i;
+    i = e + 1;
+  }
+  return rows;
+}
+
+/* Rows as the hub reads them: a row's column is left out, and the rows are sorted, so two analyses that find the same
+ * declarations and calls compare equal. */
+static int rows_cmp_key(const void *a, const void *b) {
+  return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* the rows of a buffer, without their columns (the third field), into o, one row a line */
+static void rows_drop_col(const char *s, size_t n, Buf *o) {
+  size_t i = 0;
+  while (i < n) {
+    size_t e = i, tab[3], k = 0;
+    while (e < n && s[e] != '\n') {
+      if (s[e] == '\t' && k < 3)
+        tab[k++] = e;
+      e++;
+    }
+    if (k == 3) {
+      bput(o, s + i, tab[1] - i);
+      bput(o, s + tab[2], e - tab[2]);
+    } else
+      bput(o, s + i, e - i);
+    bputc(o, '\n');
+    i = e + 1;
+  }
+}
+
+static int rows_same(const char *a, size_t na, const char *b, size_t nb) {
+  char **ra, **rb;
+  size_t ca = 0, cb = 0, i;
+  int same = 1;
+  Buf ba = {0}, bb = {0};
+  rows_drop_col(a, na, &ba);
+  rows_drop_col(b, nb, &bb);
+  ra = rows_split(ba.p, ba.n, &ca);
+  rb = rows_split(bb.p, bb.n, &cb);
+  if (ca != cb)
+    same = 0;
+  else {
+    qsort(ra, ca, sizeof *ra, rows_cmp_key);
+    qsort(rb, cb, sizeof *rb, rows_cmp_key);
+    for (i = 0; same && i < ca; i++)
+      same = !strcmp(ra[i], rb[i]);
+  }
+  free(ra);
+  free(rb);
+  free(ba.p);
+  free(bb.p);
+  return same;
+}
+
+/* The analyzer's rows for a unit from its analysis-mode input, not the system preprocessor's. The local input has no
+ * system declarations, so the unit is typed from it only when the analyzer leaves nothing unresolved and skips no
+ * body; otherwise the caller uses the system preprocessor's. AUTOMOD_CHECK_LOCAL=1 types the unit both ways, reports
+ * a unit whose rows differ, and leaves the choice to the caller. Returns 1 when the local rows stand. */
+static int types_local(const char *cpath, const Buf *text, const char *dir, const char *cdir, const char *ip,
+                       const char *rp) {
+  Buf o = {0};
+  int ok = 0;
+  static int check = -1;
+  if (check < 0)
+    check = getenv("AUTOMOD_CHECK_LOCAL") != NULL;
+  if (*g_cppflags)
+    return 0;
+  analysis_input(text->p, text->n, cpath, dir, cdir, &o);
+  write_str(ip, &o);
+  free(o.p);
+  if (run_unit_decls(ip, rp) == 0) {
+    const char *name = NULL;
+    int line = 0;
+    ok = !ta_unresolved(&name, &line) && !ta_body_gaps;
+    if (!ok && getenv("AUTOMOD_STATS")) {
+      if (name)
+        fprintf(stderr, "automod: local types of %s: %s is unresolved (line %d)\n", cpath, name, line);
+      else
+        fprintf(stderr, "automod: local types of %s: %d bodies skipped\n", cpath, ta_body_gaps);
+    }
+  } else if (getenv("AUTOMOD_STATS"))
+    fprintf(stderr, "automod: local types of %s: the analyzer failed\n", cpath);
+  if (!ok) {
+    free(g_unit_err);
+    g_unit_err = NULL;
+  }
+  if (check) {
+    Buf cip = {0};
+    char *local_rows = NULL, *sys_rows = NULL, *crp = join(dir, "check.rows");
+    size_t nl = 0, ns = 0;
+    bfmt(&cip, "%s/check.i", dir);
+    local_rows = slurp(rp, &nl);
+    if (ok && local_rows) {
+      if (preprocess_for_types(cpath, cip.p, dir, cdir) == 0 && run_unit_decls(cip.p, crp) == 0) {
+        sys_rows = slurp(crp, &ns);
+        if (!sys_rows || !rows_same(local_rows, nl, sys_rows, ns))
+          fprintf(stderr, "automod: the local analysis of %s differs from the system preprocessor's\n", cpath);
+      } else
+        fprintf(stderr, "automod: the local analysis of %s is typed, the system preprocessor's is not\n", cpath);
+    }
+    free(sys_rows);
+    free(local_rows);
+    free(cip.p);
+    free(crp);
+    return 0;
+  }
+  return ok;
+}
+
 /* The declarations of a unit, into rp: from the cache when its key is there, else from the analyzer, and then cached.
  * Returns nonzero if the analyzer failed (the error is g_unit_err). unres, un, and ul are its first unresolved call,
  * if any; un is the caller's to free. The unit's skipped bodies are counted in g_gaps. */
@@ -17555,11 +17908,13 @@ static int unit_decls(const char *dir, const char *stem, const Buf *text, const 
   bfmt(&cp, "%s/%s.c", dir, stem);
   bfmt(&ip, "%s/%s.i", dir, stem);
   write_str(cp.p, text);
-  if (preprocess_for_types(cp.p, ip.p, dir, cdir) != 0)
-    die("the system preprocessor failed on a unit", base);
-  if (run_unit_decls(ip.p, rp) != 0) {
-    rc = 1;
-  } else {
+  if (!types_local(cp.p, text, dir, cdir, ip.p, rp)) {
+    if (preprocess_for_types(cp.p, ip.p, dir, cdir) != 0)
+      die("the system preprocessor failed on a unit", base);
+    if (run_unit_decls(ip.p, rp) != 0)
+      rc = 1;
+  }
+  if (rc == 0) {
     const char *name = NULL;
     int line = 0;
     size_t n = 0;
