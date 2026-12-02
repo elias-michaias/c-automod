@@ -24,8 +24,8 @@ def write_package(root, n, funcs):
         '#define module box\n#include "mod.h"\n#define template box, (T: type)\n'
         '// -- private\n#define T int\n'
         'struct box(T) { T items[4]; int len; };\n'
-        'int box_push(struct box(T) *b, T x) { if (b->len == 4) return 0; b->items[b->len++] = x; return 1; }\n'
-        'int box_total(const struct box(T) *b) { int t = 0, i; for (i = 0; i < b->len; i++) t += b->items[i]; return t; }\n')
+        'int box_push(T)(struct box(T) *b, T x) { if (b->len == 4) return 0; b->items[b->len++] = x; return 1; }\n'
+        'int box_total(T)(const struct box(T) *b) { int t = 0, i; for (i = 0; i < b->len; i++) t += b->items[i]; return t; }\n')
     names.append('box.c')
     for i in range(1, n):
         prev = f'pk{i - 1}' if i > 1 else 'box'

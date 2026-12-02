@@ -11,11 +11,11 @@ struct vec(T) {
   int len;
 };
 
-int vec_push(struct vec(T) *v, T x) {
+int vec_push(T)(struct vec(T) *v, T x) {
   if (v->len == 16)
     return 0;
   v->items[v->len++] = x;
   return 1;
 }
 
-int vec_size(const struct vec(T) *v) { return v->len; }
+int vec_size(T)(const struct vec(T) *v) { return v->len; }

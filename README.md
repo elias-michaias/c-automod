@@ -72,7 +72,7 @@ The order doesn't matter, either way. The hub takes the files in any order, and 
 
 ### Generic modules
 
-`vec` is a module, and it holds a template, `vec(T)`: one definition that becomes a vector of any type. `vec(int)` and `vec(double)` are two instances with their own code, and with `dispatch=builtin`, `vec_push` picks the instance from the type of its first argument. The `// -- private` line gives the editor a placeholder type, which every instance replaces.
+`vec` is a module, and it holds a template, `vec(T)`: one definition that becomes a vector of any type. `vec(int)` and `vec(double)` are two instances with their own code, and each call names its type: `vec_push(int)` is the instance for `int`. The `// -- private` line gives the editor a placeholder type, which every instance replaces.
 
 ```c
 /* vec.c */
@@ -86,7 +86,7 @@ typedef int T;   /* for the editor only: every instance replaces T */
 
 struct vec(T) { T *items; int len, cap; };
 
-int vec_push(vec(T) *v, T x) {
+int vec_push(T)(vec(T) *v, T x) {
     if (v->len == v->cap) {
         int cap = v->cap ? 2 * v->cap : 4;
         T *items = realloc(v->items, cap * sizeof *items);
@@ -198,9 +198,9 @@ int count_distinct(void) {
 int main(void) {
     vec(int) nums = {0};
     vec(double) reals = {0};
-    vec_push(&nums, 3);       /* picks vec_int_push */
-    vec_push(&nums, 4);
-    vec_push(&reals, 2.5);    /* picks vec_double_push */
+    vec_push(int)(&nums, 3);    /* vec_int_push */
+    vec_push(int)(&nums, 4);
+    vec_push(double)(&reals, 2.5); /* vec_double_push */
 
     printf("%d %d %d\n", is_even(10), is_odd(7), odd_steps(7));
     printf("%d ints, %d doubles, first %d\n", nums.len, reals.len, nums.items[0]);
@@ -214,7 +214,7 @@ int main(void) {
 
 **Headers that write themselves.** A file names its module and its imports, then includes `mod.h`. Functions can call each other across the files of a module in any order, with no declarations. Importers get what the module exports, and nothing else. [Modules](doc/language.md#modules)
 
-**Generics for C.** Define a template once, and call it for any type: `vec(int)`, `vec(cstr)`, and `box(int, float)` each become their own typed instance. With dispatch on, `vec_push(&v, x)` statically selects the instance from the type of `v` at compile-time. [Templates](doc/language.md#templates)
+**Generics for C.** Define a template once, and call it for any type: `vec(int)`, `vec(cstr)`, and `box(int, float)` each become their own typed instance. Each call names its type, `vec_push(int)(&v, x)`, and the compiler checks it. [Templates](doc/language.md#templates)
 
 **Interfaces you can check.** A signature says what a module must define. The module asserts it on its own line, `#define module IntOrd: Ordered`, and automod reports a missing or mismatched function on that line. [Signatures](doc/language.md#signatures-and-functors)
 
@@ -251,7 +251,7 @@ The examples are projects under `tests/cases`, and the test suite builds and run
 | [`tests/cases/quickstart`](tests/cases/quickstart/) | The quick start above |
 | [`tests/cases/c99`](tests/cases/c99/) | A plain project in strict C99, with `-Wpedantic` |
 | [`tests/cases/c11`](tests/cases/c11/) | The same project in `c11` typedef mode |
-| [`tests/cases/param`](tests/cases/param/) | Templates, with dispatch |
+| [`tests/cases/param`](tests/cases/param/) | Templates, with explicit type arguments |
 | [`tests/cases/export`](tests/cases/export/) | Re-exports and a template used through a re-export, with a README of editor experiments |
 | [`tests/cases/functor`](tests/cases/functor/) | A functor, `Set`, over the `Ordered` signature, applied to `IntOrd` and named `IntSet` |
 | [`tests/cases/vendor/project`](tests/cases/vendor/project/) | A vendored package, `pkg`, used through its prefix `lib` |

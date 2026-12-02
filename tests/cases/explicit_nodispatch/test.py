@@ -1,9 +1,8 @@
-"""explicit_nodispatch: a manual function needs no dispatch, and its name is the same with or without it.
-Without dispatch the call names the owner's type arguments first: option_map(int, float) is the copy of
-option_map for an option(int) with the type float, made as option_int_map_float, and the macro
-option_map(A1, B1) expands to it. With dispatch, option_map(float) takes one argument. A plain
+"""explicit_nodispatch: a manual function is called the same way in every dispatch mode. The call names the
+owner's type arguments first: option_map(int, float) is the copy of option_map for an option(int) with the
+type float, made as option_int_map_float, and the macro option_map(A1, B1) expands to it. A plain
 operation works the same way: option_get(int)(&b) is option_int_get(&b). The program prints 17, as
-explicit_manual does with dispatch."""
+explicit_manual does."""
 import harness
 
 FLAGS = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.']

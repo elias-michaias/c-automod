@@ -15,4 +15,4 @@ struct vec(T) vec_new(T)(void) {
   return v;
 }
 
-int vec_len(const struct vec(T) * v) { return v->len; }
+int vec_len(T)(const struct vec(T) * v) { return v->len; }

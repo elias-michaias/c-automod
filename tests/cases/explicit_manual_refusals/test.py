@@ -1,25 +1,31 @@
-"""explicit_manual_refusals: a function with its own type argument is refused with dispatch when it has a
-parameter of the template's type that the call would choose its instance by, and it isn't refused when it
-has none: that is a generic member, with no owner to choose."""
+"""explicit_manual_refusals: a function with its own type argument names every type its head uses, the
+owner's first: option_map(T, U) for a head that uses the owner T and the function's own U. A head that
+uses T without naming it is refused. A head that uses no template type is a generic member, with no owner
+to name, and is accepted as written."""
 import harness
 
-TPL = ('#define template option, (T: type)\n#include "mod.h"\n#define T int\n'
-       'struct option(T) { int has; T value; };\n'
-       'int option_size(option(T) *x, int (*f)(int)) { return x->has; }\n'
-       'int option_twice(int y, int (*f)(int)) { return y; }\n'
-       'int option_count(void) { return 0; }\n')
+OPTION_H = ('#define template option, (T: type)\n#include "mod.h"\n#define T int\n'
+            'struct option(T) { int has; T value; };\n')
+APP = ('#define module app\n#define import (option)\n#include "mod.h"\n'
+       'int app_run(void) { option(int) a = {1, 1}; return option_map(int, int)(&a, 0).has; }\n')
 
 
 def run(p):
-    p.write('option.c', '#define template option, (T: type)\n#include "mod.h"\n#define T int\n'
-            'struct option(T) { int has; T value; };\n'
-            'option(U) option_map(U)(const option(T) *src, U (*f)(T)) { option(U) o = {0, 0}; return o; }\n')
-    p.write('app.c', '#define module app\n#define import (option)\n#include "mod.h"\n'
-            'int app_run(void) { option(int) a = {1, 1}; return option_map(int)(&a, 0).has; }\n')
     p.write('automod.conf', 'out=mod.h\n')
+    p.write('app.c', APP)
+    p.write('option.c', OPTION_H +
+            'option(U) option_map(T, U)(const option(T) *src, U (*f)(T)) { option(U) o = {0, 0}; return o; }\n')
     p.hub('option.c', 'app.c')
-    p.write('automod.conf', 'out=mod.h\ndispatch=builtin\n')
-    p.write('option.c', '#define template option, (T: type)\n#include "mod.h"\n#define T int\n'
-            'struct option(T) { int has; T value; };\n'
-            'option(U) option_map(U)(int n, U (*f)(int)) { option(U) o = {0, 0}; return o; }\n')
+    p.write('option.c', OPTION_H +
+            'option(U) option_map(U)(const option(T) *src, U (*f)(T)) { option(U) o = {0, 0}; return o; }\n')
+    p.hub('option.c', 'app.c', ok=False,
+          msg="'option_map' uses T in its head, but its type list doesn't name it")
+    p.write('option.c', OPTION_H +
+            'option(U) option_map(U, T)(const option(T) *src, U (*f)(T)) { option(U) o = {0, 0}; return o; }\n')
+    p.hub('option.c', 'app.c', ok=False,
+          msg="'option_map' names the template's parameters in its type list, all of them in order, before its own")
+    p.write('option.c', OPTION_H +
+            'option(U) option_make(U)(int n, U (*f)(int)) { option(U) o = {0, 0}; return o; }\n')
+    p.write('app.c', '#define module app\n#define import (option)\n#include "mod.h"\n'
+            'int app_run(void) { return 0; }\n')
     p.hub('option.c', 'app.c')

@@ -16,7 +16,7 @@ Scenarios:
   templates   one template, N instances, used from about N/10 files
   functors    one functor, applied N times, each argument a module with Ordered
   signatures  N modules that each assert one signature with 5 functions
-  dispatch    one template with 5 operations and N instances, dispatch=builtin
+  dispatch    one template with 5 operations and N instances, each called explicitly
 
   python3 bench/features.py
   python3 bench/features.py --sizes 10,50,200 --scenarios templates,functors --lsp
@@ -86,8 +86,8 @@ def gen_templates(p, n):
         '#define template tpl, (t: type)',
         '#include "types.h" // IWYU pragma: keep',
         'struct tpl(t) { t items[8]; int len; };',
-        'int tpl_push(struct tpl(t) *v, t x) { if (v->len == 8) return 0; v->items[v->len++] = x; return 1; }',
-        'int tpl_size(const struct tpl(t) *v) { return v->len; }',
+        'int tpl_push(t)(struct tpl(t) *v, t x) { if (v->len == 8) return 0; v->items[v->len++] = x; return 1; }',
+        'int tpl_size(t)(const struct tpl(t) *v) { return v->len; }',
         '']))
     fan = max(1, n // 10)
     uses = [[] for _ in range(fan)]
@@ -163,11 +163,10 @@ def gen_signatures(p, n):
 def gen_dispatch(p, n):
     p.add('types.h', '#ifndef TYPES_H\n#define TYPES_H\n' +
           ''.join(f'typedef int ty{i};\n' for i in range(n)) + '#endif\n', hub=False)
-    p.conf_extra = 'dispatch=builtin\n'
     body = ['#define module vec', '#include "mod.h" // IWYU pragma: keep',
             '#define template vec, (t: type)', '#include "types.h" // IWYU pragma: keep',
             'struct vec(t) { t items[8]; int len; };']
-    body += [f'int vec_op{j}(struct vec(t) *v, t x) {{ return (int)x + {j} + v->len; }}'
+    body += [f'int vec_op{j}(t)(struct vec(t) *v, t x) {{ return (int)x + {j} + v->len; }}'
              for j in range(OPS)]
     p.add('vec.c', '\n'.join(body + ['']))
     fan = max(1, n // 10)
@@ -176,7 +175,7 @@ def gen_dispatch(p, n):
         for j in range(OPS):
             uses[i % fan].append(
                 f'int use{i % fan}_{i}_{j}(void) {{ vec(ty{i}) a = {{{{0}}, 0}}; '
-                f'return vec_op{j}(&a, 1); }}')
+                f'return vec_op{j}(ty{i})(&a, 1); }}')
     for f in range(fan):
         body = [f'#define module use{f}', '#define import (vec)', '#include "mod.h"',
                 '#include "types.h"'] + uses[f] + ['']
@@ -291,7 +290,7 @@ def lsp_edit(exe, root, path, edits):
     srv.barrier()
     secs = []
     for e in range(edits):
-        text = base + f'\nint tpl_edit{e}(const struct tpl(t) *v) {{ (void)v; return {e}; }}\n'
+        text = base + f'\nint tpl_edit{e}(t)(const struct tpl(t) *v) {{ (void)v; return {e}; }}\n'
         t = time.perf_counter()
         srv.notify('textDocument/didChange', {'textDocument': {'uri': lsp_uri(uri), 'version': e + 2},
                                               'contentChanges': [{'text': text}]})

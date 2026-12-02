@@ -10,11 +10,11 @@ struct stack(T) {
   int len;
 };
 
-int stack_push(struct stack(T) *s, T x) {
+int stack_push(T)(struct stack(T) *s, T x) {
   if (s->len == 8)
     return 0;
   s->items[s->len++] = x;
   return 1;
 }
 
-int stack_size(const struct stack(T) *s) { return s->len; }
+int stack_size(T)(const struct stack(T) *s) { return s->len; }

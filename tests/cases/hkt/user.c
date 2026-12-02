@@ -8,5 +8,5 @@
 
 struct user(f) { int filled; f(int) value; };
 
-void user_fill(struct user(f) *s, f(int) v) { s->filled = 1; s->value = v; }
-f(int) user_get(const struct user(f) *s) { return s->value; }
+void user_fill(f)(struct user(f) *s, f(int) v) { s->filled = 1; s->value = v; }
+f(int) user_get(f)(const struct user(f) *s) { return s->value; }

@@ -55,14 +55,14 @@ def run(p):
                      s.definition('app.c', 'IntOrd_t a', 'IntOrd_t'), 'intord.c', 'typedef int IntOrd_t;')
     s.close()
 
-    # dispatch: a forwarding name answers with the template's operation
+    # an explicit call names the template's function, in every dispatch mode
     disp = scratch(harness.case('dispatch'), ['vec.c', 'types.h', 'app.c', 'run.c'],
                    'out=mod.h\ndispatch=builtin\n')
     s = Server(disp.dir)
-    check_definition('dispatch forwarding (vec_push, int)',
-                     s.definition('app.c', 'n += vec_push(&a, 1)', 'vec_push'), 'vec.c', 'int vec_push(')
-    check_definition('dispatch forwarding (vec_push, double)',
-                     s.definition('app.c', 'n += vec_push(&b, 1.5)', 'vec_push'), 'vec.c', 'int vec_push(')
+    check_definition('explicit call (vec_push, int)',
+                     s.definition('app.c', 'n += vec_push(int)(&a, 1)', 'vec_push'), 'vec.c', 'int vec_push(')
+    check_definition('explicit call (vec_push, double)',
+                     s.definition('app.c', 'n += vec_push(double)(&b, 1.5)', 'vec_push'), 'vec.c', 'int vec_push(')
     s.close()
 
     # fileid: a struct defined in one file answers from that file

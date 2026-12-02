@@ -595,11 +595,6 @@ typedef struct {
   int complex; /* function-pointer or array typedef: cannot be expanded */
 } Alias;
 typedef struct {
-  char *name;
-  int arity, line; /* where the template declares it */
-  int dpos; /* the parameter whose type is the template: it selects the instance; -1 if none */
-} Op;
-typedef struct {
   char *path, *rel, *noext, *src;
   size_t srclen;
   Item *it;
@@ -643,8 +638,6 @@ typedef struct {
   char *tmpl; /* for an instance: the template it comes from */
   char *tmacro; /* for an instance: the template's own macro, "#define vec(T) ..." */
   int aline; /* a template: the line of its module declaration, #define module vec, (T: type) */
-  Op *ops; /* the template's operations: functions named vec_*, and their arity */
-  size_t nops, cops;
   char **fargs, **fsigs; /* for an instance of a functor: each argument, and its signature */
   size_t nfargs, cfargs, nfsigs, cfsigs;
   char *callpath; /* for an instance of a functor: the call that applies it */
@@ -676,7 +669,7 @@ static const char *g_mname = "module", *g_tname = "template", *g_iname = "import
 enum { TD_EXPAND, TD_C11, TD_FORBID };
 static int g_typedefs = TD_EXPAND;
 enum { DISP_OFF, DISP_C11, DISP_BUILTIN };
-static int g_dispatch = DISP_OFF; /* forwarding macros: dispatch= in automod.conf */
+static int g_dispatch = DISP_OFF; /* dispatch= in automod.conf */
 /* How instances are built, templates= in automod.conf. inline: each file that sees an
  * instance compiles its own copy, from mod.h. source: each instance is a <name>.c file,
  * compiled once like any module, and the header declares its functions. */
@@ -981,6 +974,139 @@ static XParList *explicit_group(const Mod *m, const Tok *t, size_t a, size_t b, 
   return x;
 }
 
+static void fail_at(const Mod *m, int line, const char *msg);
+
+/* The end of a declaration's head: its first '{', or its end. */
+static size_t head_end(const Tok *t, size_t a, size_t b) {
+  size_t i;
+  for (i = a; i < b; i++)
+    if (tp(&t[i], '{'))
+      return i;
+  return b;
+}
+
+/* A template function's head is checked against its type list. The list names the template's
+ * parameters, all of them in order, and then the function's own type arguments. A head that uses a
+ * template parameter needs a list, which names every parameter the head uses, and each own argument
+ * in the list must appear in the head. The list is then cut to what the expansion takes: the owner's
+ * arguments come from the call, so a list with own arguments keeps just those. */
+static void check_head(const Mod *m, const Tok *t, size_t a, size_t b, long p, XParList **xpp) {
+  XParList *xp = *xpp;
+  size_t he = head_end(t, a, b), i, close = b, nhid = 0, chid = 0, q, k;
+  char **hid = NULL, *used = NULL;
+  char fname[256] = "function";
+  int anyp = 0, pcount = 0;
+  /* a head with no declarator the hub can read, such as a trait's method that a macro declares,
+   * has no parameter list to check */
+  if (!m->npar || p < 0)
+    return;
+  if ((tis(&t[a], "struct") || tis(&t[a], "union") || tis(&t[a], "enum")) && b > a + 3 &&
+      tp(&t[a + 2], '(') && tp(&t[b - 1], ')')) {
+    size_t j, d = 0;
+    for (j = a + 2; j < b; j++) {
+      if (tp(&t[j], '('))
+        d++;
+      else if (tp(&t[j], ')') && --d == 0)
+        break;
+    }
+    if (j == b - 1)
+      return;
+  }
+  if (p > (long)a && t[p - 1].kind == T_ID)
+    snprintf(fname, sizeof fname, "%.*s", (int)t[p - 1].len, t[p - 1].s);
+  if (xp)
+    for (close = (size_t)p; close < b && !tp(&t[close], ')'); close++)
+      ;
+  used = xrealloc(NULL, m->npar);
+  memset(used, 0, m->npar);
+  for (i = a; i < he; i++) {
+    const char *rs;
+    size_t rl;
+    int idx;
+    if (t[i].kind != T_ID || (xp && i >= (size_t)p && i <= close))
+      continue;
+    rl = raw_ident(m, &t[i], &rs);
+    idx = name_index(m->par, m->npar, rs, rl);
+    if (idx >= 0) {
+      used[idx] = 1;
+      anyp = 1;
+    } else {
+      char *id = xstrndup(rs, rl);
+      PUSH(hid, nhid, chid, id);
+    }
+  }
+  if (!xp) {
+    if (anyp) {
+      char msg[512], list[256] = "";
+      size_t n = 0;
+      for (k = 0; k < m->npar; k++)
+        if (used[k]) {
+          snprintf(list + n, sizeof list - n, "%s%s", n ? ", " : "", m->par[k]);
+          n = strlen(list);
+        }
+      snprintf(msg, sizeof msg,
+               "'%s' uses the template's parameter in its head but has no type list: "
+               "declare it as %s(%s)(...)",
+               fname, fname, list);
+      fail_at(m, t[a].line, msg);
+    }
+    goto done;
+  }
+  for (q = 0; q < xp->n; q++)
+    if (name_index(m->par, m->npar, xp->v[q], strlen(xp->v[q])) >= 0)
+      pcount++;
+  if (pcount) {
+    int ordered = xp->n >= m->npar;
+    for (k = 0; ordered && k < m->npar; k++)
+      ordered = !strcmp(xp->v[k], m->par[k]);
+    if (!ordered) {
+      char msg[512];
+      snprintf(msg, sizeof msg,
+               "'%s' names the template's parameters in its type list, all of them in order, "
+               "before its own",
+               fname);
+      fail_at(m, t[a].line, msg);
+    }
+  }
+  for (k = 0; k < m->npar; k++) {
+    int listed = 0;
+    for (q = 0; q < xp->n; q++)
+      if (!strcmp(xp->v[q], m->par[k]))
+        listed = 1;
+    if (used[k] && !listed) {
+      char msg[512];
+      snprintf(msg, sizeof msg, "'%s' uses %s in its head, but its type list doesn't name it", fname,
+               m->par[k]);
+      fail_at(m, t[a].line, msg);
+    }
+  }
+  for (q = 0; q < xp->n; q++) {
+    int inhead = 0;
+    if (name_index(m->par, m->npar, xp->v[q], strlen(xp->v[q])) >= 0)
+      continue;
+    for (k = 0; k < nhid; k++)
+      if (!strcmp(hid[k], xp->v[q]))
+        inhead = 1;
+    if (!inhead) {
+      char msg[512];
+      snprintf(msg, sizeof msg, "'%s' lists %s in its type list, but its head doesn't use it", fname,
+               xp->v[q]);
+      fail_at(m, t[a].line, msg);
+    }
+  }
+  if (pcount && xp->n > m->npar) {
+    for (k = 0; k < m->npar; k++)
+      free(xp->v[k]);
+    memmove(xp->v, xp->v + m->npar, (xp->n - m->npar) * sizeof *xp->v);
+    xp->n -= m->npar;
+  }
+done:
+  for (k = 0; k < nhid; k++)
+    free(hid[k]);
+  free(hid);
+  free(used);
+}
+
 /* The declarator's own NAME(ids)(: the group of type names is the explicit list, and a return
  * type such as option(U) before it doesn't name the function. Returns the group's '(', or -1. */
 static long xparen(const Mod *m, const Tok *t, size_t a, size_t b) {
@@ -1051,6 +1177,7 @@ static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
   if (p > (long)a && tis(&t[p - 1], "main"))
     return;
   xp = p > (long)a ? explicit_group(m, t, a, b, (size_t)p) : NULL;
+  check_head(m, t, a, b, p, &xp);
   emit_toks(&o, t, a, b, 0);
   bputc(&o, ';');
   if (t[a].flag != F_PRIV)
@@ -3183,7 +3310,7 @@ static void find_uses(const Mod *m, const Mod *ms, size_t n, Use **uv, size_t *n
             whole = 0;
         }
         /* only a project file names an instance: a template's own defines (#define For
-         * vec(T) in a trait impl) are its helpers, and stay the call's plain name */
+         * vec(T) in a trait impl) are its helpers, and keep their own names */
         if (whole && !m->is_inst && tp(&sub[cnt - 1], ')'))
           al[base + 2] = xstrndup(sub[1].s, sub[1].len);
       }
@@ -3284,87 +3411,6 @@ static void reject_templates(const Mod *ms, size_t n) {
     }
 }
 
-/* How many parameters the function name takes, as its declaration in it spells
- * them (0 for "void"); -1 when the item doesn't declare it. */
-static int fn_arity(const Item *it, const char *name) {
-  const char *s = it->text, *e = s + strlen(s), *p = s;
-  size_t nl = strlen(name);
-  for (; p + nl < e; p++) {
-    const char *q, *a, *c, *x, *y;
-    int depth = 0;
-    size_t commas = 0;
-    if (memcmp(p, name, nl) || (p > s && idchar((unsigned char)p[-1])))
-      continue;
-    q = p + nl;
-    while (q < e && isspace((unsigned char)*q))
-      q++;
-    if (q >= e || *q != '(')
-      continue;
-    a = c = q + 1;
-    for (; c < e; c++) {
-      if (*c == '(')
-        depth++;
-      else if (*c == ')') {
-        if (depth == 0)
-          break;
-        depth--;
-      } else if (*c == ',' && depth == 0)
-        commas++;
-    }
-    if (c >= e)
-      return -1;
-    x = a;
-    y = c;
-    while (x < y && isspace((unsigned char)*x))
-      x++;
-    while (y > x && isspace((unsigned char)y[-1]))
-      y--;
-    if (x == y || (y - x == 4 && !memcmp(x, "void", 4)))
-      return 0;
-    return (int)commas + 1;
-  }
-  return -1;
-}
-
-/* The position of the first parameter of a function whose type mentions the template
- * (vec, in struct vec * or by value), or -1 if none does. */
-static int dispatch_pos(const Item *it, const char *tmpl) {
-  size_t cnt = 0, i, depth = 0, open = 0, tl = strlen(tmpl);
-  int cur = 0, hit = 0, found = -1;
-  if (it->nxpar)
-    return -1; /* its explicit arguments name the instance: nothing to dispatch on */
-  Tok *t = lex(it->text, strlen(it->text), &cnt);
-  for (i = 0; i < cnt; i++)
-    if (t[i].kind != T_PP && tp(&t[i], '(')) {
-      open = i;
-      break;
-    }
-  if (i >= cnt) {
-    free(t);
-    return -1;
-  }
-  for (i = open + 1; i < cnt; i++) {
-    if (t[i].kind == T_PP)
-      continue;
-    if (depth == 0 && tp(&t[i], ')'))
-      break;
-    if (tp(&t[i], '('))
-      depth++;
-    else if (tp(&t[i], ')'))
-      depth--;
-    else if (depth == 0 && tp(&t[i], ',')) {
-      if (hit && found < 0)
-        found = cur;
-      cur++;
-      hit = 0;
-    } else if (t[i].kind == T_ID && t[i].len == tl && !memcmp(t[i].s, tmpl, tl))
-      hit = 1;
-  }
-  if (hit && found < 0)
-    found = cur;
-  free(t);
-  return found;
-}
 
 /* Every template call in a non-template file becomes an instance, named by its
  * expansion. The templates are then dropped: only their instances are compiled. */
@@ -3482,7 +3528,7 @@ static Buf g_xmacro; /* NAME(T) macros of the templates, written at the top of t
 
 /* NAME(float) at a call site: an explicit tuple of a manual function. Collected from the
  * project's files before the templates are expanded: each tuple makes one copy of the function
- * in every owner instance, and one dispatch op NAME_float. */
+ * in every owner instance. */
 
 static void xtup_add(const char *name, char **args, size_t nargs, size_t file, int line) {
   size_t k, v;
@@ -3506,10 +3552,10 @@ static void xtup_add(const char *name, char **args, size_t nargs, size_t file, i
   }
 }
 
-/* the owner's arguments a tuple of manual function x carries before its own: with dispatch, the owner
- * is chosen from the value, so none; without it, the call names the owner's type arguments */
+/* the owner's arguments a tuple of manual function x carries before its own: the call names the
+ * owner's type arguments, as it names the function's own */
 static size_t tuple_owner_n(const Mod *tm) {
-  return g_dispatch ? 0 : tm->npar;
+  return tm->npar;
 }
 
 /* whether a copy named name is already a module */
@@ -3568,84 +3614,6 @@ static void collect_xtuples(const Mod *ms, size_t n) {
       free(args);
     }
   }
-}
-
-/* A manual function's signature, from its raw text: the number of parameters, and the one
- * whose type is the template applied to its own parameters (the owner, which selects the
- * instance), or -1. */
-static int manual_sig(const Mod *tm, const XItem *x, int *arity) {
-  size_t cnt = 0, i, p1 = (size_t)-1, c1 = 0, p2, st, depth;
-  int owner = -1, np = 0;
-  Tok *t;
-  *arity = 0;
-  t = lex(tm->src + x->soff, x->eoff - x->soff, &cnt);
-  for (i = 1; i + 1 < cnt && p1 == (size_t)-1; i++) {
-    /* the declarator's NAME(ids)(, past any return type such as option(U) */
-    size_t c = i + 1;
-    int ok = t[i].kind == T_ID && tp(&t[i + 1], '(');
-    for (c = i + 2; ok && c < cnt && !tp(&t[c], ')'); c++)
-      if (t[c].kind != T_ID && !tp(&t[c], ','))
-        ok = 0;
-    if (ok && c + 1 < cnt && tp(&t[c + 1], '('))
-      p1 = i + 1;
-  }
-  if (p1 == (size_t)-1)
-    goto done;
-  depth = 0;
-  for (i = p1; i < cnt; i++) {
-    if (tp(&t[i], '('))
-      depth++;
-    else if (tp(&t[i], ')') && --depth == 0) {
-      c1 = i;
-      break;
-    }
-  }
-  if (i >= cnt || c1 + 1 >= cnt || !tp(&t[c1 + 1], '('))
-    goto done;
-  p2 = c1 + 1;
-  depth = 0;
-  st = p2 + 1;
-  for (i = p2 + 1; i < cnt; i++) {
-    int close = 0;
-    if (t[i].kind == T_PP)
-      continue;
-    if (tp(&t[i], '(') || tp(&t[i], '[') || tp(&t[i], '{'))
-      depth++;
-    else if (tp(&t[i], ']') || tp(&t[i], '}'))
-      depth--;
-    else if (tp(&t[i], ')')) {
-      if (depth == 0)
-        close = 1;
-      else
-        depth--;
-    } else if (depth == 0 && tp(&t[i], ','))
-      close = 1;
-    if (!close)
-      continue;
-    if (i > st && !(i == st + 1 && tis(&t[st], "void"))) {
-      size_t q;
-      np++;
-      for (q = st; q + 1 < i && owner < 0; q++) {
-        size_t g = q + 2;
-        int all = 1;
-        if (t[q].kind != T_ID || t[q].len != strlen(tm->modname) ||
-            memcmp(t[q].s, tm->modname, t[q].len) || !tp(&t[q + 1], '('))
-          continue;
-        for (; g < i && !tp(&t[g], ')'); g++)
-          if (t[g].kind != T_ID ? !tp(&t[g], ',') : name_index(tm->par, tm->npar, t[g].s, t[g].len) < 0)
-            all = 0;
-        if (all)
-          owner = np - 1;
-      }
-    }
-    st = i + 1;
-    if (tp(&t[i], ')') && depth == 0)
-      break;
-  }
-  *arity = np;
-done:
-  free(t);
-  return owner;
 }
 
 /* the value of the template's private #define of param, when it is one identifier */
@@ -4096,7 +4064,7 @@ static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, c
 }
 
 /* a manual function that takes only its own type arguments, not the template's: a generic member, which
- * has no owner, so it's copied per explicit argument and has no dispatch */
+ * has no owner, so it's copied per explicit argument */
 static int xit_is_generic(const Mod *tm, const XItem *x) {
   int b = classify_text(tm->src + x->soff, x->eoff - x->soff, tm->modname, tm->par, tm->npar);
   return (b & 1) == 0;
@@ -4202,9 +4170,8 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         continue;
       if (t.it[j].nxpar) {
         /* NAME(T)(params): T is the template's parameter, and the macro NAME(T) makes the
-         * instance's name. NAME(U)(params) with a type that isn't the template's is a manual
-         * function: one copy per explicit tuple, selected by its owner parameter. */
-        char msg[512];
+         * instance's name. NAME(T, U)(params) with the function's own U is a manual function: one
+         * copy per owner and explicit tuple, named by the call. */
         size_t q, nparam = 0, v;
         XItem x;
         if (strlen(t.it[j].name) <= strlen(ms[i].modname) ||
@@ -4214,24 +4181,6 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         for (q = 0; q < t.it[j].nxpar; q++)
           if (name_index(ms[i].par, ms[i].npar, t.it[j].xpar[q], strlen(t.it[j].xpar[q])) >= 0)
             nparam++;
-        if (nparam && nparam < t.it[j].nxpar) {
-          snprintf(msg, sizeof msg,
-                   "'%s' mixes the template's parameters with its own type arguments: "
-                   "a function's explicit list is all of one kind", t.it[j].name);
-          fail_at(&ms[i], t.it[j].oline, msg);
-        }
-        if (nparam) {
-          int same = t.it[j].nxpar == ms[i].npar;
-          for (q = 0; same && q < t.it[j].nxpar; q++)
-            same = !strcmp(t.it[j].xpar[q], ms[i].par[q]);
-          if (!same) {
-            snprintf(msg, sizeof msg,
-                     "'%s' takes explicit type arguments that aren't the template's parameters: "
-                     "write NAME(%s), in the template's parameter order",
-                     t.it[j].name, ms[i].npar ? ms[i].par[0] : "T");
-            fail_at(&ms[i], t.it[j].oline, msg);
-          }
-        }
         memset(&x, 0, sizeof x);
         x.name = xstrdup(t.it[j].name);
         x.nxpar = t.it[j].nxpar;
@@ -4258,12 +4207,12 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           PUSH(g_xsym, g_nxsym, g_cxsym, sy);
         }
         /* the macro: NAME(T) -> TMPL_T##suffix for a template's own parameters, and
-         * NAME(U) -> NAME_##U for the function's own, whose copies dispatch by tuple */
+         * NAME(A, B) -> the copy for owner A and the function's own type B */
         /* two levels, so the parameters are expanded before they are pasted (a #define T int
          * in the template's file must reach the name) */
-        Buf scratch = {0}, *mb = &g_xmacro;
-        if (!nparam && !g_dispatch && !xit_is_generic(&ms[i], &x)) {
-          /* without dispatch, NAME(A.., B..) names the copy for the owner of the arguments A.., with the
+        Buf *mb = &g_xmacro;
+        if (!nparam && !xit_is_generic(&ms[i], &x)) {
+          /* NAME(A.., B..) names the copy for the owner of the arguments A.., with the
            * function's own type arguments B..: option_map(int, float) is option_int_map_float */
           size_t o;
           bfmt(&g_xmacro, "#define %s(", x.name);
@@ -4279,7 +4228,9 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           for (v = 0; v < x.nxpar; v++)
             bfmt(&g_xmacro, "##_##B%lu", (unsigned long)v + 1);
           bfmt(&g_xmacro, "\n");
-          mb = &scratch;
+          if (name_index(ms[i].decl, ms[i].ndecl, x.name, strlen(x.name)) < 0)
+            PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(x.name));
+          continue;
         }
         bfmt(mb, "#define %s(", x.name);
         for (v = 0; v < x.nxpar; v++)
@@ -4305,36 +4256,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           bfmt(mb, "\n");
           if (name_index(ms[i].decl, ms[i].ndecl, x.name, strlen(x.name)) < 0)
             PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(x.name));
-          {
-            size_t g;
-            for (g = 0; g < g_nxtup; g++) {
-              Op op;
-              int ar = 0, owner;
-              size_t w;
-              Buf nm = {0};
-              if (strcmp(g_xtup[g].name, x.name) || g_xtup[g].nargs != x.nxpar)
-                continue;
-              if (!g_dispatch || xit_is_generic(&ms[i], &x))
-                continue;
-              owner = manual_sig(&ms[i], &x, &ar);
-              if (owner < 0 || ar < 1) {
-                snprintf(msg, sizeof msg,
-                         "'%s' has explicit type arguments but no parameter of the template's type "
-                         "to choose the instance by", x.name);
-                fail_at(&ms[i], t.it[j].oline, msg);
-              }
-              bfmt(&nm, "%s", x.name);
-              for (w = 0; w < g_xtup[g].nargs; w++)
-                bfmt(&nm, "_%s", g_xtup[g].args[w]);
-              op.name = nm.p;
-              op.arity = ar;
-              op.line = t.it[j].oline;
-              op.dpos = owner;
-              PUSH(ms[i].ops, ms[i].nops, ms[i].cops, op);
-            }
-          }
         }
-        free(scratch.p);
         continue;
       }
       if (t.it[j].kind == I_MACRO &&
@@ -4377,18 +4299,6 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         }
         if (name_index(ms[i].decl, ms[i].ndecl, names[k], strlen(names[k])) < 0)
           PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(names[k]));
-        if (k == 0 && strlen(names[0]) > strlen(ms[i].modname) + 1 &&
-            names[0][strlen(ms[i].modname)] == '_') {
-          int ar = fn_arity(&t.it[j], names[0]);
-          if (ar > 0) {
-            Op op;
-            op.name = xstrdup(names[0]);
-            op.arity = ar;
-            op.line = t.it[j].oline;
-            op.dpos = dispatch_pos(&t.it[j], ms[i].modname);
-            PUSH(ms[i].ops, ms[i].nops, ms[i].cops, op);
-          }
-        }
       }
     }
   }
@@ -4466,39 +4376,37 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
       }
     }
   }
-  /* without dispatch, a tuple that names its owner, option_map(int, float), requests the owner:
+  /* a tuple that names its owner, option_map(int, float), requests the owner:
    * option(int) is made, as a call of option(int) would make it */
-  if (!g_dispatch) {
-    size_t g4, i4, x4, w4;
-    for (g4 = 0; g4 < g_nxtup; g4++)
-      for (i4 = 0; i4 < *np; i4++) {
-        const Mod *tm = &(*msp)[i4];
-        if (!tm->npar)
+  size_t g4, i4, x4, w4;
+  for (g4 = 0; g4 < g_nxtup; g4++)
+    for (i4 = 0; i4 < *np; i4++) {
+      const Mod *tm = &(*msp)[i4];
+      if (!tm->npar)
+        continue;
+      for (x4 = 0; x4 < tm->nxit; x4++) {
+        const XItem *x = &tm->xit[x4];
+        Req r;
+        Buf nm = {0};
+        char **bind;
+        if (!x->manual || strcmp(g_xtup[g4].name, x->name) || g_xtup[g4].nargs != x->nxpar + tm->npar)
           continue;
-        for (x4 = 0; x4 < tm->nxit; x4++) {
-          const XItem *x = &tm->xit[x4];
-          Req r;
-          Buf nm = {0};
-          char **bind;
-          if (!x->manual || strcmp(g_xtup[g4].name, x->name) || g_xtup[g4].nargs != x->nxpar + tm->npar)
-            continue;
-          bind = xrealloc(NULL, tm->npar * sizeof *bind);
-          bfmt(&nm, "%s", tm->modname);
-          for (w4 = 0; w4 < tm->npar; w4++) {
-            bind[w4] = xstrdup(g_xtup[g4].args[w4]);
-            bfmt(&nm, "_%s", bind[w4]);
-          }
-          r.file = g_xtup[g4].file;
-          r.line = g_xtup[g4].line;
-          r.tmpl = (long)i4;
-          r.name = nm.p;
-          r.arg = bind;
-          r.narg = tm->npar;
-          r.key = call_key(tm->modname, bind, tm->npar);
-          PUSH(req, nreq, creq, r);
+        bind = xrealloc(NULL, tm->npar * sizeof *bind);
+        bfmt(&nm, "%s", tm->modname);
+        for (w4 = 0; w4 < tm->npar; w4++) {
+          bind[w4] = xstrdup(g_xtup[g4].args[w4]);
+          bfmt(&nm, "_%s", bind[w4]);
         }
+        r.file = g_xtup[g4].file;
+        r.line = g_xtup[g4].line;
+        r.tmpl = (long)i4;
+        r.name = nm.p;
+        r.arg = bind;
+        r.narg = tm->npar;
+        r.key = call_key(tm->modname, bind, tm->npar);
+        PUSH(req, nreq, creq, r);
       }
-  }
+    }
   copy_end = nreq;
   q = 0;
   {
@@ -4571,17 +4479,6 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           im.tmacro = gen_macro(&ms[req[q].tmpl]);
 
           im.aline = ms[req[q].tmpl].aline;
-          {
-            size_t o;
-            for (o = 0; o < ms[req[q].tmpl].nops; o++) {
-              Op op;
-              op.name = xstrdup(ms[req[q].tmpl].ops[o].name);
-              op.arity = ms[req[q].tmpl].ops[o].arity;
-              op.line = ms[req[q].tmpl].ops[o].line;
-              op.dpos = ms[req[q].tmpl].ops[o].dpos;
-              PUSH(im.ops, im.nops, im.cops, op);
-            }
-          }
           im.rel = xstrdup(req[q].name);
           im.noext = join(gendir, req[q].name);
           if (ms[req[q].tmpl].pkg)
@@ -4605,7 +4502,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
                 int owner_ok = 1;
                 if (strcmp(g_xtup[g3].name, x->name) || g_xtup[g3].nargs != x->nxpar + on)
                   continue;
-                /* without dispatch, the tuple names its owner: this copy is for that owner alone */
+                /* the tuple names its owner: this copy is for that owner alone */
                 for (w = 0; w < on; w++)
                   if (w >= req[q].narg || strcmp(g_xtup[g3].args[w], req[q].arg[w]))
                     owner_ok = 0;
@@ -4734,43 +4631,6 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
     }
   }
 
-  /* without dispatch, a template's operation takes its owner's type arguments in place of the
-   * instance: option_get(int) is option_int_get, as option_map(int, float) is for a manual function */
-  if (!g_dispatch) {
-    size_t mi2, o2, k2;
-    for (mi2 = 0; mi2 < *np; mi2++) {
-      const Mod *tm = &(*msp)[mi2];
-      if (!tm->npar || !tm->modname)
-        continue;
-      for (k2 = 0; k2 < tm->nops; k2++) {
-        const Op *op = &tm->ops[k2];
-        size_t x2;
-        int explicit_fn = 0;
-        /* an explicit function already has its macro */
-        for (x2 = 0; x2 < tm->nxit; x2++)
-          if (!strcmp(tm->xit[x2].name, op->name))
-            explicit_fn = 1;
-        if (explicit_fn)
-          continue;
-        bfmt(&g_xmacro, "#define %s(", op->name);
-        for (o2 = 0; o2 < tm->npar; o2++)
-          bfmt(&g_xmacro, "%sA%lu", o2 ? ", " : "", (unsigned long)o2 + 1);
-        bfmt(&g_xmacro, ") %s", tm->modname);
-        for (o2 = 0; o2 < tm->npar; o2++)
-          bfmt(&g_xmacro, "##_##A%lu", (unsigned long)o2 + 1);
-        bfmt(&g_xmacro, "##%s\n", op->name + strlen(tm->modname));
-        {
-          /* the template's own declaration of op is a declarator, as for a manual function */
-          TDef md;
-          md.tmpl = xstrdup(tm->modname);
-          md.name = xstrdup(op->name);
-          md.narg = 1; /* a plain operation keeps its parameter list */
-          md.tag = 0;
-          PUSH(g_mdef, g_nmdef, g_cmdef, md);
-        }
-      }
-    }
-  }
   check_exports(*msp, *np);
   /* importing a template means importing each of its instances */
   for (i = 0; i < *np; i++) {
@@ -5835,162 +5695,6 @@ static size_t *sees_build(const Mod *ms, size_t n, const Uses *uses, const size_
     *cnt = r;
   }
   return v;
-}
-
-/* The forwarding macros: vec_push(&v, x) calls the instance whose pointer type v has,
- * named as the template names the operation. dispatch=c11 selects with _Generic,
- * dispatch=builtin with GCC/Clang's __builtin_choose_expr. A type no instance has
- * names automod_no_instance, an int, so calling it is the error. The template's own
- * file skips them, since it declares the operations under those names. */
-static char *dispatch_type(const Mod *k, const char *fname, size_t dpos, int *isptr) {
-  size_t f;
-  for (f = 0; f < k->nit; f++) {
-    const Item *it = &k->it[f];
-    size_t cnt = 0, i, depth = 0, cur = 0, st, en = (size_t)-1, q, nidx = 0, cidx = 0;
-    size_t *idx = NULL;
-    Tok *t;
-    Buf b = {0};
-    int ptr = 0;
-    if (it->is_type || !it->name || strcmp(it->name, fname) || !it->text || !*it->text)
-      continue;
-    t = lex(it->text, strlen(it->text), &cnt);
-    /* the parameter list is the one after the operation's name: a return type may be a call */
-    for (i = 0; i + 1 < cnt; i++)
-      if (t[i].kind == T_ID && t[i].len == strlen(fname) && !memcmp(t[i].s, fname, t[i].len) &&
-          tp(&t[i + 1], '('))
-        break;
-    if (i + 1 >= cnt) {
-      free(t);
-      continue;
-    }
-    i++;
-    st = i + 1;
-    for (i = st; i < cnt; i++) {
-      if (t[i].kind == T_PP)
-        continue;
-      if (depth == 0 && (tp(&t[i], ',') || tp(&t[i], ')'))) {
-        if (cur == dpos) {
-          en = i;
-          break;
-        }
-        if (tp(&t[i], ')'))
-          break;
-        cur++;
-        st = i + 1;
-        continue;
-      }
-      if (tp(&t[i], '('))
-        depth++;
-      else if (tp(&t[i], ')'))
-        depth--;
-    }
-    if (en == (size_t)-1) {
-      free(t);
-      continue;
-    }
-    for (q = st; q < en; q++)
-      if (t[q].kind != T_PP && !tis(&t[q], "const")) {
-        PUSH(idx, nidx, cidx, q);
-        if (tp(&t[q], '*'))
-          ptr = 1;
-      }
-    /* a trailing name goes: after a '*', or after a type name that isn't a tag keyword */
-    if (nidx >= 2 && t[idx[nidx - 1]].kind == T_ID) {
-      const Tok *pv = &t[idx[nidx - 2]];
-      if (tp(pv, '*') || (pv->kind == T_ID && !tis(pv, "struct") && !tis(pv, "union") &&
-                          !tis(pv, "enum")))
-        nidx--;
-    }
-    for (q = 0; q < nidx; q++) {
-      if (q)
-        bputc(&b, ' ');
-      bput(&b, t[idx[q]].s, t[idx[q]].len);
-    }
-    free(idx);
-    free(t);
-    if (!b.n) {
-      free(b.p);
-      continue;
-    }
-    bputc(&b, 0);
-    *isptr = ptr;
-    return b.p;
-  }
-  return NULL;
-}
-
-static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
-  size_t i, j, k;
-  if (g_dispatch == DISP_OFF)
-    return;
-  bputs(h, "extern int automod_no_instance;\n");
-  for (i = first; i < n; i++) {
-    if (!ms[i].is_inst || !first_of_tmpl(ms, first, i))
-      continue;
-    for (j = 0; j < ms[i].nops; j++) {
-      const Op *op = &ms[i].ops[j];
-      const char *suffix = op->name + strlen(ms[i].tmpl) + 1;
-      size_t ar = (size_t)op->arity, a, closers = 0;
-      Buf e = {0}, params = {0}, args = {0};
-      if (ar == 0 || op->dpos < 0)
-        continue;
-      if (g_dispatch == DISP_C11)
-        bfmt(&e, "_Generic((a%d), ", op->dpos + 1);
-      for (k = 0; k < n; k++) {
-        Buf fnb = {0};
-        char *base;
-        int isptr = 0;
-        size_t x;
-        if (!ms[k].is_inst || strcmp(ms[k].tmpl, ms[i].tmpl))
-          continue;
-        const Mod *src = &ms[k];
-        size_t c2;
-        bfmt(&fnb, "%s_%s", ms[k].modname, suffix);
-        /* a copy of a manual function is a module named for its function */
-        for (c2 = 0; c2 < n; c2++)
-          if (ms[c2].is_inst && ms[c2].modname && !strcmp(ms[c2].modname, fnb.p))
-            src = &ms[c2];
-        base = dispatch_type(src, fnb.p, (size_t)op->dpos, &isptr);
-        if (base) {
-          for (x = 0; x < (isptr ? 2u : 1u); x++) {
-            Buf ty = {0};
-            bfmt(&ty, "%s%s", x ? "const " : "", base);
-            if (g_dispatch == DISP_C11)
-              bfmt(&e, "%s: %s, ", ty.p, fnb.p);
-            else {
-              bfmt(&e,
-                   "__builtin_choose_expr(__builtin_types_compatible_p(__typeof__(a%d), %s), "
-                   "%s, ",
-                   op->dpos + 1, ty.p, fnb.p);
-              closers++;
-            }
-            free(ty.p);
-          }
-          free(base);
-        }
-        free(fnb.p);
-      }
-      if (g_dispatch == DISP_C11)
-        bputs(&e, "default: automod_no_instance)");
-      else {
-        bputs(&e, "automod_no_instance");
-        for (a = 0; a < closers; a++)
-          bputc(&e, ')');
-      }
-      bputs(&params, "a1");
-      bputs(&args, "a1");
-      for (a = 2; a <= ar; a++) {
-        bfmt(&params, ", a%lu", (unsigned long)a);
-        bfmt(&args, ", a%lu", (unsigned long)a);
-      }
-      bfmt(h, "#if !CMOD_EQ(CMOD_THIS, %s)\n#line %d ", ms[i].tmpl, op->line);
-      put_c_string(h, ms[i].path);
-      bfmt(h, "\n#define %s(%s) %s(%s)\n#endif\n", op->name, params.p, e.p, args.p);
-      free(e.p);
-      free(params.p);
-      free(args.p);
-    }
-  }
 }
 
 /* whether the first line of the file at path contains needle */
@@ -7585,7 +7289,6 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   /* a functor's own file reads its parameters' names from the header (see emit_param_names) */
   for (k = 0; k < g_nfs; k++)
     emit_param_names(&h, g_fshadow[k], ms, n);
-  emit_dispatch(&h, ms, n, first);
   if (g_nvendor)
     bputs(&h, "#undef package\n");
   bfmt(&h,
@@ -8215,8 +7918,6 @@ static void write_symbols(const Mod *ms, size_t n, const char *autodir, const ch
     if (ms[i].is_inst && first_of_tmpl(ms, 0, i)) {
       bfmt(&b, "%s\t%s\t%d\n", ms[i].tmpl, ms[i].path, ms[i].aline);
       bfmt(&b, "CMOD_I_%s\t%s\t%d\n", ms[i].tmpl, ms[i].path, ms[i].aline);
-      for (k = 0; k < ms[i].nops; k++)
-        bfmt(&b, "%s\t%s\t%d\n", ms[i].ops[k].name, ms[i].path, ms[i].ops[k].line);
     }
   /* the macros a template generates for its explicit functions: NAME names the function's line
    * in the template, and CMOD_I_NAME is the macro that expands it */
@@ -9784,6 +9485,7 @@ static long rn_declname(const Tok **p, size_t a, size_t b) {
       /* a macro call's argument, as FT_DEFINE_SERVICE( Properties ), is not a declarator: the
        * expansion declares the names */
       if (e == i + 2 && p[i + 1]->kind == T_ID && !rn_kwd(p[i + 1]) &&
+          !(e + 1 < b && tp(p[e + 1], '(')) &&
           !(i > a && p[i - 1]->kind == T_ID && rn_pp && mfind(rn_pp, p[i - 1]->s, p[i - 1]->len))) {
         name = (long)(i + 1);
         i = e + 1;
