@@ -7397,7 +7397,13 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
   for (k = 0; k < ms[i].nimp; k++) {
     size_t j = name_lower(ms, n, ms[i].imp[k]);
     if (j >= n || strcmp(mod_name(&ms[j]), ms[i].imp[k])) {
-      if (warn)
+      /* a functor is not in ms: its instances are, and importing it is how a file names it */
+      size_t f;
+      int functor = 0;
+      for (f = 0; f < g_nfs; f++)
+        if (!strcmp(g_fshadow[f]->modname, ms[i].imp[k]))
+          functor = 1;
+      if (warn && !functor)
         fprintf(stderr, "automod: warning: %s imports unknown module '%s'\n", ms[i].path,
                 ms[i].imp[k]);
       continue;
