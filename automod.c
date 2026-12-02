@@ -4739,7 +4739,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           {
             /* each copy of a manual function is a module: it imports its owner and the instances
              * it calls, and no owner imports a copy, so the copies can't form a cycle */
-            const Mod *tm = &ms[req[q].tmpl];
+            const Mod *tm = &(*msp)[req[q].tmpl];
             size_t x3, g3;
             for (x3 = 0; x3 < tm->nxit; x3++) {
               const XItem *x = &tm->xit[x3];
