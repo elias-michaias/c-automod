@@ -756,6 +756,9 @@ typedef struct {
   char **sigs; /* the signatures a module asserts: "#define module foo: Ordered" */
   size_t nsigs, csigs;
   int sigline;
+  Tok *rtok; /* the module's tokens as written, kept while the expansion reads them, once the types pass preprocesses it */
+  size_t nrtok;
+  int prepped; /* 1 once the types pass has preprocessed it: the hub doesn't do it again */
 } Mod;
 static void pkg_expand(Mod *m, const Mod *ms, size_t n);
 
@@ -2988,7 +2991,8 @@ static void inherit_privacy(TV *o) {
   }
 }
 
-static void preprocess_local(Mod *m) {
+/* m's tokens in as the input, which the caller frees: the module keeps the preprocessed tokens */
+static void preprocess_text(Mod *m, Tok *in, size_t nin) {
   Pp *pp = calloc(1, sizeof *pp);
   TV out = {0};
   char *dir;
@@ -2997,13 +3001,18 @@ static void preprocess_local(Mod *m) {
   define_text(pp, "__STDC__", "1");
   define_text(pp, "__STDC_VERSION__", "199901L");
   dir = dirof(m->path);
-  pp_stream(pp, m->tok, m->ntok, dir, 0, 1, &out);
+  pp_stream(pp, in, nin, dir, 0, 1, &out);
   free(dir);
   free_pp(pp);
-  free(m->tok);
   inherit_privacy(&out);
   m->tok = out.v;
   m->ntok = out.n;
+}
+
+static void preprocess_local(Mod *m) {
+  Tok *old = m->tok;
+  preprocess_text(m, old, m->ntok);
+  free(old);
 }
 
 /* Opt-in: the system preprocessor, run once for all module files. Its line
@@ -3868,9 +3877,11 @@ static void find_uses(const Mod *m, const Mod *ms, size_t n, Use **uv, size_t *n
   Tok *tk = NULL;
   size_t *tl = NULL, ntl = 0, ctl = 0; /* the indices of the templates in ms */
   char **al = NULL; /* per token: the name a define gives its call, "#define IntSet Set(IntOrd)" */
+  const Tok *mt = m->rtok ? m->rtok : m->tok;
+  size_t mn = m->rtok ? m->nrtok : m->ntok;
   /* a call inside a #define counts too: its tokens are read from the directive */
-  for (i = 0; i < m->ntok; i++) {
-    const Tok *k = &m->tok[i];
+  for (i = 0; i < mn; i++) {
+    const Tok *k = &mt[i];
     if (k->kind == T_PP) {
       size_t cnt = 0, q, base = ntk, depth = 0;
       Tok *sub = lex(k->s + 1, k->len - 1, &cnt);
@@ -4417,6 +4428,20 @@ static void load_tuples(const char *path, const Mod *ms, size_t n) {
 }
 #endif
 
+/* 1 once the hub has collected the explicit tuples from the modules' own text, before the types pass forks */
+static int g_xtup_pre;
+
+/* the types pass's tuples, which each expansion reads after the module's own explicit tuples */
+static void load_tuples_file(const Mod *ms, size_t n) {
+#if !defined(_WIN32)
+  if (g_tuples_path)
+    load_tuples(g_tuples_path, ms, n);
+#else
+  (void)ms;
+  (void)n;
+#endif
+}
+
 static void collect_xtuples(const Mod *ms, size_t n) {
   size_t i, j, v;
   for (i = 0; i < g_nxtup; i++) {
@@ -4464,10 +4489,7 @@ static void collect_xtuples(const Mod *ms, size_t n) {
       free(args);
     }
   }
-#if !defined(_WIN32)
-  if (g_tuples_path)
-    load_tuples(g_tuples_path, ms, n);
-#endif
+  load_tuples_file(ms, n);
 }
 
 /* the value of the template's private #define of param, when it is one identifier */
@@ -5413,7 +5435,10 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
   g_nxsym = 0;
   g_ntdef = 0;
   g_nmdef = 0;
-  collect_xtuples(*msp, *np);
+  if (!g_xtup_pre)
+    collect_xtuples(*msp, *np);
+  else
+    load_tuples_file(*msp, *np);
   for (i = 0; i < *np; i++)
     if ((*msp)[i].npar && (*msp)[i].modname) {
       char *gm = gen_macro(&(*msp)[i]);
@@ -24569,10 +24594,26 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(cmd, "hub")) {
     char *gd = source_dir(AUTO_DIR);
+    split_members(&ms, &n, &c, nroot, out);
+    for (k = 0; k < n; k++)
+      pkg_expand(&ms[k], ms, n);
+    /* The types pass forks here, and its child and the hub both need each module's preprocessed text. The
+     * modules that aren't templates are preprocessed once, before the fork. The expansion reads the text as
+     * written, so the explicit tuples are collected first, and each module keeps its tokens as written. */
+    if (g_cpp != CPP_CC) {
+      collect_xtuples(ms, n);
+      g_xtup_pre = 1;
+      for (k = 0; k < n; k++)
+        if (!ms[k].npar) {
+          ms[k].rtok = ms[k].tok;
+          ms[k].nrtok = ms[k].ntok;
+          preprocess_text(&ms[k], ms[k].rtok, ms[k].nrtok);
+          ms[k].prepped = 1;
+        }
+    }
 #if !defined(_WIN32)
     types_pass(AUTO_DIR);
 #endif
-    split_members(&ms, &n, &c, nroot, out);
     {
       Buf ud = {0};
       if (*nroot)
@@ -24582,9 +24623,11 @@ int main(int argc, char **argv) {
       prune_units(ud.p, ms, n);
       free(ud.p);
     }
-    for (k = 0; k < n; k++)
-      pkg_expand(&ms[k], ms, n);
     expand_templates(&ms, &n, &c, gd, nroot);
+    for (k = 0; k < n; k++) {
+      free(ms[k].rtok);
+      ms[k].rtok = NULL;
+    }
     free(gd);
   } else
     reject_templates(ms, n);
@@ -24602,7 +24645,8 @@ int main(int argc, char **argv) {
     preprocess_cc(ms, n, *hubdir ? hubdir : ".");
   } else {
     for (k = 0; k < n; k++)
-      preprocess_local(&ms[k]);
+      if (!ms[k].prepped)
+        preprocess_local(&ms[k]);
   }
   for (k = 0; k < n; k++)
     parse(&ms[k]);
