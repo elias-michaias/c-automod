@@ -109,6 +109,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #define MKDIR(p) mkdir((p), 0777)
@@ -533,8 +534,29 @@ typedef struct {
   size_t nargs;
   size_t file; /* the module that writes the tuple, and the line */
   int line;
+  char **canon; /* the C type of each parameter of the copy's function, as the analyzer types it */
+  size_t ncanon, ccanon;
 } XTup;
 static XTup *g_xtup;
+/* a manual function of a template, as the expansion reads it: the types pass probes it per owner instance */
+typedef struct {
+  char *tmpl, *name, *ptext; /* the template, the function, and its parameter list's text */
+  char **par, **own;         /* the template's parameters, and the function's own type arguments */
+  size_t npar, nown;
+  int *dpos;                 /* the positions of the parameters that name the owner or an own argument */
+  size_t ndpos;
+} MItem;
+static MItem *g_mi;
+static size_t g_nmi, g_cmi;
+static char **g_dnames; /* every dispatch symbol of the templates' functions: NAME_ */
+static size_t g_ndn, g_cdn;
+
+
+#if !defined(_WIN32)
+static const char *g_tuples_path; /* the types pass's tuples, read as explicit tuples */
+static char *g_tuples_out;        /* in the types pass's child: where it writes them */
+static int g_infer;              /* 1 in the types pass's child, 2 while it writes the header it types from */
+#endif
 /* the macros a template generates for its explicit functions, with the line each is defined on,
  * for the symbol table: a template is not kept after its instances are made */
 typedef struct {
@@ -587,6 +609,7 @@ typedef struct {
   int arity;    /* a template function: its parameter count */
   int *dpos;    /* a template function: the parameters whose type is the template, in order */
   size_t ndpos;
+  size_t pofs, peofs; /* a template function: its parameter list's text in the template's source */
   size_t soff, eoff; /* the function's text in the template's source, from its first token to '}' */
 } Item;
 typedef struct {
@@ -603,6 +626,8 @@ typedef struct {
   int arity, line;
   int *dpos;
   size_t ndpos;
+  int manual;  /* a function with its own type arguments: its entries are the tuples of its copies */
+  size_t nown; /* its own type arguments */
 } Op;
 typedef struct {
   char *path, *rel, *noext, *src;
@@ -792,6 +817,7 @@ static void add_item(Mod *m, int kind, const CS *cs, const char *s, size_t n,
   it.arity = 0;
   it.dpos = NULL;
   it.ndpos = 0;
+  it.pofs = it.peofs = 0;
   it.soff = it.eoff = 0;
   PUSH(m->it, m->nit, m->cit, it);
 }
@@ -1160,6 +1186,17 @@ static long last_paren(const Tok *t, size_t a, size_t b) {
   return -1;
 }
 
+/* whether name is one of the function's own type arguments (not a template parameter) */
+static int own_name(const Mod *m, const Item *it, const char *name, size_t len) {
+  size_t q;
+  if (name_index(m->par, m->npar, name, len) >= 0)
+    return 0;
+  for (q = 0; q < it->nxpar; q++)
+    if (strlen(it->xpar[q]) == len && !memcmp(it->xpar[q], name, len))
+      return 1;
+  return 0;
+}
+
 /* The arity of a template function's head, and the positions of its parameters whose type names the
  * template (struct vec(T) * or by value): the ones its instances are dispatched by. The parameter
  * list is the group that ends the head, after an explicit list NAME(T). */
@@ -1183,6 +1220,8 @@ static void head_dispatch(const Mod *m, const Tok *t, size_t a, size_t b, Item *
     it->arity = 0;
     return;
   }
+  it->pofs = t[open + 1].off;
+  it->peofs = t[b - 2].off + t[b - 2].len;
   depth = 0;
   for (i = (size_t)open + 1; i < b - 1; i++) {
     if (t[i].kind == T_PP)
@@ -1198,8 +1237,12 @@ static void head_dispatch(const Mod *m, const Tok *t, size_t a, size_t b, Item *
       hit = 0;
       continue;
     }
-    if (t[i].kind == T_ID && t[i].len == tl && !memcmp(t[i].s, m->modname, tl))
-      hit = 1;
+    if (t[i].kind == T_ID) {
+      const char *rs;
+      size_t rl = raw_ident(m, &t[i], &rs);
+      if ((rl == tl && !memcmp(rs, m->modname, tl)) || (it->manual && own_name(m, it, rs, rl)))
+        hit = 1;
+    }
   }
   if (hit)
     PUSH(dp, n, c, (int)cur);
@@ -1256,8 +1299,7 @@ static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
     for (q = 0; q < xp->n; q++)
       if (name_index(m->par, m->npar, xp->v[q], strlen(xp->v[q])) < 0)
         m->it[m->nit - 1].manual = 1;
-    if (!m->it[m->nit - 1].manual)
-      head_dispatch(m, t, a, b, &m->it[m->nit - 1]);
+    head_dispatch(m, t, a, b, &m->it[m->nit - 1]);
     free(xp);
   }
   if (p > (long)a && t[p - 1].kind == T_ID)
@@ -3610,6 +3652,8 @@ static void xtup_add(const char *name, char **args, size_t nargs, size_t file, i
     x.file = file;
     x.line = line;
     x.nargs = nargs;
+    x.canon = NULL;
+    x.ncanon = x.ccanon = 0;
     x.args = xrealloc(NULL, nargs * sizeof *x.args);
     for (v = 0; v < nargs; v++)
       x.args[v] = xstrdup(args[v]);
@@ -3631,6 +3675,78 @@ static int has_copy(const Mod *ms, size_t n, const char *name) {
       return 1;
   return 0;
 }
+
+#if !defined(_WIN32)
+/* the types pass's tuples: name, owner arguments, own arguments, and each parameter's C type. They're read as
+ * explicit tuples, so the copies are made for them, and their dispatch types are the analyzer's. */
+static void load_tuples(const char *path, const Mod *ms, size_t n) {
+  size_t len = 0;
+  char *text = slurp(path, &len), *s;
+  if (!text)
+    return;
+  text = xstrndup(text, len);
+  for (s = text; *s;) {
+    char *e = strchr(s, '\n'), *f[6];
+    size_t k = 0, v, file = 0;
+    if (e)
+      *e = 0;
+    f[k++] = s;
+    while (k < 6) {
+      char *tab = strchr(f[k - 1], '\t');
+      if (!tab)
+        break;
+      *tab = 0;
+      f[k++] = tab + 1;
+    }
+    if (k == 6) {
+      char **args = NULL;
+      size_t nargs = 0, cargs = 0, x, i;
+      char *list[2];
+      int li;
+      list[0] = f[1];
+      list[1] = f[2];
+      for (li = 0; li < 2; li++) {
+        char *q = list[li];
+        while (*q) {
+          char *c = strchr(q, ',');
+          size_t l = c ? (size_t)(c - q) : strlen(q);
+          PUSH(args, nargs, cargs, xstrndup(q, l));
+          q = c ? c + 1 : q + l;
+        }
+      }
+      for (i = 0; i < n; i++)
+        if (!strcmp(ms[i].path, f[4]))
+          file = i;
+      xtup_add(f[0], args, nargs, file, atoi(f[5]));
+      for (x = g_nxtup; x-- > 0;)
+        if (!strcmp(g_xtup[x].name, f[0]) && g_xtup[x].nargs == nargs) {
+          int same = 1;
+          for (v = 0; same && v < nargs; v++)
+            same = !strcmp(g_xtup[x].args[v], args[v]);
+          if (same) {
+            if (!g_xtup[x].ncanon) {
+              char *q = f[3];
+              while (*q) {
+                char *c = strchr(q, ';');
+                size_t l = c ? (size_t)(c - q) : strlen(q);
+                PUSH(g_xtup[x].canon, g_xtup[x].ncanon, g_xtup[x].ccanon, xstrndup(q, l));
+                q = c ? c + 1 : q + l;
+              }
+            }
+            break;
+          }
+        }
+      for (v = 0; v < nargs; v++)
+        free(args[v]);
+      free(args);
+    }
+    if (!e)
+      break;
+    s = e + 1;
+  }
+  free(text);
+}
+#endif
 
 static void collect_xtuples(const Mod *ms, size_t n) {
   size_t i, j, v;
@@ -3679,6 +3795,10 @@ static void collect_xtuples(const Mod *ms, size_t n) {
       free(args);
     }
   }
+#if !defined(_WIN32)
+  if (g_tuples_path)
+    load_tuples(g_tuples_path, ms, n);
+#endif
 }
 
 /* the value of the template's private #define of param, when it is one identifier */
@@ -4148,6 +4268,36 @@ static void copy_head(Buf *ct, const char *path, const char *what, const char *c
     bputc(ct, '\n');
 }
 
+/* the manual function item j of the template t (loaded from the template's file), recorded for the types pass */
+static void record_mitem(const Mod *tm, const Mod *t, size_t j) {
+  const Item *it = &t->it[j];
+  MItem mi;
+  size_t q;
+  Buf dn = {0};
+  mi.tmpl = xstrdup(tm->modname);
+  mi.name = xstrdup(it->name);
+  mi.ptext = xstrndup(t->src + it->pofs, it->peofs - it->pofs);
+  mi.npar = tm->npar;
+  mi.par = xrealloc(NULL, (tm->npar ? tm->npar : 1) * sizeof *mi.par);
+  for (q = 0; q < tm->npar; q++)
+    mi.par[q] = xstrdup(tm->par[q]);
+  mi.nown = 0;
+  mi.own = NULL;
+  {
+    size_t cown = 0;
+    for (q = 0; q < it->nxpar; q++)
+      if (name_index(tm->par, tm->npar, it->xpar[q], strlen(it->xpar[q])) < 0)
+        PUSH(mi.own, mi.nown, cown, xstrdup(it->xpar[q]));
+  }
+  mi.ndpos = it->ndpos;
+  mi.dpos = xrealloc(NULL, (it->ndpos ? it->ndpos : 1) * sizeof *mi.dpos);
+  memcpy(mi.dpos, it->dpos, it->ndpos * sizeof *mi.dpos);
+  if (it->manual)
+    PUSH(g_mi, g_nmi, g_cmi, mi);
+  bfmt(&dn, "%s_", it->name);
+  PUSH(g_dnames, g_ndn, g_cdn, dn.p);
+}
+
 static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gendir,
                              const char *root) {
   size_t i, q, nreq = 0, creq = 0, copy_start = 0, copy_end = 0;
@@ -4295,6 +4445,19 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           bfmt(&g_xmacro, "\n");
           if (name_index(ms[i].decl, ms[i].ndecl, x.name, strlen(x.name)) < 0)
             PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(x.name));
+          if (t.it[j].ndpos) {
+            Op op;
+            op.name = xstrdup(t.it[j].name);
+            op.arity = t.it[j].arity;
+            op.line = t.it[j].oline;
+            op.ndpos = t.it[j].ndpos;
+            op.dpos = xrealloc(NULL, op.ndpos * sizeof *op.dpos);
+            memcpy(op.dpos, t.it[j].dpos, op.ndpos * sizeof *op.dpos);
+            op.manual = 1;
+            op.nown = t.it[j].nxpar;
+            PUSH(ms[i].ops, ms[i].nops, ms[i].cops, op);
+            record_mitem(&ms[i], &t, j);
+          }
           continue;
         }
         bfmt(mb, "#define %s(", x.name);
@@ -4322,7 +4485,10 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
             op.ndpos = t.it[j].ndpos;
             op.dpos = xrealloc(NULL, op.ndpos * sizeof *op.dpos);
             memcpy(op.dpos, t.it[j].dpos, op.ndpos * sizeof *op.dpos);
+            op.manual = 0;
+            op.nown = 0;
             PUSH(ms[i].ops, ms[i].nops, ms[i].cops, op);
+            record_mitem(&ms[i], &t, j);
           }
         } else {
           bfmt(mb, "%s", x.name);
@@ -5861,66 +6027,118 @@ static char *dispatch_type(const Mod *k, const char *fname, size_t dpos, int *is
   return NULL;
 }
 
-/* The dispatch expression for op from the dispatch position level on, over the instances kset: a
- * _Generic (dispatch=c11) or a chain of __builtin_choose_expr (dispatch=builtin) on the argument at
- * that position, whose branch for each instance is the next position's choice among that instance
- * alone, or the instance's function at the last position. A type no instance has is
- * automod_no_instance, an int, so calling it is the error. */
+/* One argument of a dispatch: the candidates' types at a position, and the function each one selects. A
+ * pointer's type is written with and without const, so the const and the plain pointer both match. */
 typedef struct {
-  char *fn;   /* the instance's function, NAME_suffix of the instance */
-  char **ty;  /* per dispatch position: the parameter's type */
-  int *ptr;   /* per dispatch position: whether it's a pointer, so const T * matches too */
+  char *fn;  /* the function the instance's copy is */
+  char **ty; /* per dispatch position: the parameter's C type, without a leading const for a pointer */
+  int *ptr;  /* per position: whether it's a pointer, so the const variant matches too */
 } DInst;
 typedef struct {
-  char *ty;
-  Buf body;
+  char *ty, *body;
 } DEnt;
+typedef struct {
+  char *ty;
+  size_t k;
+} DVar;
 
-static Buf dispatch_expr(const Op *op, const DInst *di, const size_t *kset, size_t nk, size_t level,
-                         int c11) {
+/* The dispatch expression for op from the dispatch position level on, over the candidates kset. The
+ * candidates with the same type at this position share a branch, which cascades through the next position
+ * with only them, so the search narrows by argument order. c11 writes a _Generic, builtin a chain of
+ * __builtin_choose_expr. A type no candidate has is automod_no_instance, an int, so calling it is the error. */
+static char *join3p(const char *a, const char *b) {
+  char *r = xrealloc(NULL, strlen(a) + strlen(b) + 1);
+  strcpy(r, a);
+  strcat(r, b);
+  return r;
+}
+
+static Buf dispatch_expr(const Op *op, const DInst *di, const size_t *kset, size_t nk, size_t level, int c11) {
   Buf e = {0};
-  DEnt *ent = NULL;
-  size_t j, x, q, nent = 0, cent = 0;
+  DVar *vs = NULL;
+  DEnt *ents = NULL;
+  size_t j, x, q, r, nv = 0, cv = 0, nent = 0, ce = 0;
   for (j = 0; j < nk; j++)
     for (x = 0; x < (size_t)(di[kset[j]].ptr[level] ? 2 : 1); x++) {
-      DEnt en;
-      Buf ty = {0};
-      bfmt(&ty, "%s%s", x ? "const " : "", di[kset[j]].ty[level]);
-      en.ty = ty.p;
-      if (level + 1 == op->ndpos) {
-        memset(&en.body, 0, sizeof en.body);
-        bputs(&en.body, di[kset[j]].fn);
-      } else
-        en.body = dispatch_expr(op, di, &kset[j], 1, level + 1, c11);
-      PUSH(ent, nent, cent, en);
+      DVar v;
+      v.ty = x ? join3p("const ", di[kset[j]].ty[level]) : xstrdup(di[kset[j]].ty[level]);
+      v.k = kset[j];
+      PUSH(vs, nv, cv, v);
     }
+  for (q = 0; q < nv; q++) {
+    size_t *sub = NULL, ns = 0, cs = 0;
+    DEnt en;
+    int seen = 0;
+    for (r = 0; r < q && !seen; r++)
+      seen = !strcmp(vs[r].ty, vs[q].ty);
+    if (seen)
+      continue;
+    for (r = q; r < nv; r++) {
+      size_t z;
+      int dup = 0;
+      if (strcmp(vs[r].ty, vs[q].ty))
+        continue;
+      for (z = 0; z < ns && !dup; z++)
+        dup = sub[z] == vs[r].k;
+      if (!dup)
+        PUSH(sub, ns, cs, vs[r].k);
+    }
+    en.ty = xstrdup(vs[q].ty);
+    if (level + 1 == op->ndpos) {
+      en.body = xstrdup(di[sub[0]].fn);
+    } else {
+      Buf inner = dispatch_expr(op, di, sub, ns, level + 1, c11);
+      en.body = inner.p;
+    }
+    PUSH(ents, nent, ce, en);
+    free(sub);
+  }
   if (c11) {
     bfmt(&e, "_Generic((a%d), ", op->dpos[level] + 1);
     for (q = 0; q < nent; q++)
-      bfmt(&e, "%s: %s, ", ent[q].ty, ent[q].body.p);
+      bfmt(&e, "%s: %s, ", ents[q].ty, ents[q].body);
     bputs(&e, "default: automod_no_instance)");
   } else {
     bputs(&e, "automod_no_instance");
     for (q = nent; q-- > 0;) {
       Buf n = {0};
-      bfmt(&n, "__builtin_choose_expr(__builtin_types_compatible_p(__typeof__(a%d), %s), %s, %s)",
-           op->dpos[level] + 1, ent[q].ty, ent[q].body.p, e.p);
+      /* a conditional decays a function designator to its pointer, as _Generic does */
+      bfmt(&n, "__builtin_choose_expr(__builtin_types_compatible_p(__typeof__(1 ? (a%d) : (a%d)), %s), %s, %s)",
+           op->dpos[level] + 1, op->dpos[level] + 1, ents[q].ty, ents[q].body, e.p);
       free(e.p);
       e = n;
     }
   }
   for (q = 0; q < nent; q++) {
-    free(ent[q].ty);
-    free(ent[q].body.p);
+    free(ents[q].ty);
+    free(ents[q].body);
   }
-  free(ent);
+  free(ents);
+  for (q = 0; q < nv; q++)
+    free(vs[q].ty);
+  free(vs);
   return e;
 }
 
-/* The dispatch symbols: NAME_ is the template's function NAME, which picks the instance from the types of
- * the arguments that are the template's (struct vec(T) * or by value), cascading through them in argument
- * order: the first selects the instance, and each later one must match it. Not written in the template's
- * own file, which declares the functions under their instance names. */
+/* the copy of a manual function for the tuple g: the owner instance's name, then the function's suffix and its
+ * own arguments: option_int_map_float. -1 if the owner has no instance, so there's no copy */
+static long tuple_instance(const Mod *ms, size_t n, const char *tmpl, const Op *op, size_t g, char **fn) {
+  size_t nowner = g_xtup[g].nargs - op->nown, v, k;
+  char *key = call_key(tmpl, g_xtup[g].args, nowner);
+  Buf b = {0};
+  for (k = 0; k < n; k++)
+    if (ms[k].is_inst && ms[k].ispec && !strcmp(ms[k].ispec, key) && !strcmp(ms[k].tmpl, tmpl))
+      break;
+  free(key);
+  if (k == n)
+    return -1;
+  bfmt(&b, "%s%s", ms[k].modname, op->name + strlen(tmpl));
+  for (v = nowner; v < g_xtup[g].nargs; v++)
+    bfmt(&b, "_%s", g_xtup[g].args[v]);
+  *fn = b.p;
+  return (long)k;
+}
+
 static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
   size_t i, j, k;
   if (g_dispatch == DISP_OFF)
@@ -5932,38 +6150,75 @@ static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
     for (j = 0; j < ms[i].nops; j++) {
       const Op *op = &ms[i].ops[j];
       const char *suffix = op->name + strlen(ms[i].tmpl) + 1;
-      size_t ar = (size_t)op->arity, a;
-      size_t *kset = NULL, nk = 0, ck = 0;
+      size_t ar = (size_t)op->arity, a, nk = 0, ck = 0, ndi, g;
+      size_t *kset = NULL;
       DInst *di;
       Buf e = {0}, params = {0}, args = {0};
       if (ar == 0 || op->ndpos == 0)
         continue;
-      di = xrealloc(NULL, n * sizeof *di);
-      memset(di, 0, n * sizeof *di);
-      for (k = 0; k < n; k++) {
-        Buf fnb = {0};
-        size_t p2;
-        int ok = 1;
-        if (!ms[k].is_inst || strcmp(ms[k].tmpl, ms[i].tmpl))
-          continue;
-        bfmt(&fnb, "%s_%s", ms[k].modname, suffix);
-        di[k].fn = fnb.p;
-        di[k].ty = xrealloc(NULL, op->ndpos * sizeof *di[k].ty);
-        memset(di[k].ty, 0, op->ndpos * sizeof *di[k].ty);
-        di[k].ptr = xrealloc(NULL, op->ndpos * sizeof *di[k].ptr);
-        memset(di[k].ptr, 0, op->ndpos * sizeof *di[k].ptr);
-        for (p2 = 0; p2 < op->ndpos && ok; p2++) {
-          int isptr = 0;
-          char *base = dispatch_type(&ms[k], fnb.p, (size_t)op->dpos[p2], &isptr);
-          if (!base)
-            ok = 0;
-          else {
-            di[k].ty[p2] = base;
-            di[k].ptr[p2] = isptr;
+      ndi = op->manual ? g_nxtup : n;
+      di = xrealloc(NULL, (ndi ? ndi : 1) * sizeof *di);
+      memset(di, 0, (ndi ? ndi : 1) * sizeof *di);
+      if (op->manual) {
+        /* the tuples of the function: each copy's parameter types are the analyzer's, from the types pass */
+        for (g = 0; g < g_nxtup; g++) {
+          size_t p2;
+          char *fn = NULL;
+          int ok = 1;
+          if (strcmp(g_xtup[g].name, op->name) || g_xtup[g].nargs < op->nown || !g_xtup[g].ncanon)
+            continue;
+          if (tuple_instance(ms, n, ms[i].tmpl, op, g, &fn) < 0) {
+            free(fn);
+            continue;
           }
+          di[g].fn = fn;
+          di[g].ty = xrealloc(NULL, op->ndpos * sizeof *di[g].ty);
+          di[g].ptr = xrealloc(NULL, op->ndpos * sizeof *di[g].ptr);
+          for (p2 = 0; p2 < op->ndpos && ok; p2++) {
+            const char *c;
+            size_t at = (size_t)op->dpos[p2];
+            if (at >= g_xtup[g].ncanon) {
+              ok = 0;
+              break;
+            }
+            c = g_xtup[g].canon[at];
+            if (c[strlen(c) - 1] == '*') {
+              di[g].ptr[p2] = 1;
+              di[g].ty[p2] = xstrdup(!strncmp(c, "const ", 6) ? c + 6 : c);
+            } else {
+              di[g].ptr[p2] = 0;
+              di[g].ty[p2] = xstrdup(c);
+            }
+          }
+          if (ok)
+            PUSH(kset, nk, ck, g);
         }
-        if (ok)
-          PUSH(kset, nk, ck, k);
+      } else {
+        for (k = 0; k < n; k++) {
+          Buf fnb = {0};
+          size_t p2;
+          int ok = 1;
+          if (!ms[k].is_inst || strcmp(ms[k].tmpl, ms[i].tmpl))
+            continue;
+          bfmt(&fnb, "%s_%s", ms[k].modname, suffix);
+          di[k].fn = fnb.p;
+          di[k].ty = xrealloc(NULL, op->ndpos * sizeof *di[k].ty);
+          memset(di[k].ty, 0, op->ndpos * sizeof *di[k].ty);
+          di[k].ptr = xrealloc(NULL, op->ndpos * sizeof *di[k].ptr);
+          memset(di[k].ptr, 0, op->ndpos * sizeof *di[k].ptr);
+          for (p2 = 0; p2 < op->ndpos && ok; p2++) {
+            int isptr = 0;
+            char *base = dispatch_type(&ms[k], fnb.p, (size_t)op->dpos[p2], &isptr);
+            if (!base)
+              ok = 0;
+            else {
+              di[k].ty[p2] = base;
+              di[k].ptr[p2] = isptr;
+            }
+          }
+          if (ok)
+            PUSH(kset, nk, ck, k);
+        }
       }
       e = dispatch_expr(op, di, kset, nk, 0, g_dispatch == DISP_C11);
       for (a = 1; a <= ar; a++) {
@@ -5973,11 +6228,12 @@ static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
       bfmt(h, "#if !CMOD_EQ(CMOD_THIS, %s)\n#line %d ", ms[i].tmpl, op->line);
       put_c_string(h, ms[i].path);
       bfmt(h, "\n#define %s_(%s) (%s)(%s)\n#endif\n", op->name, params.p, e.p, args.p);
-      for (k = 0; k < n; k++)
+      for (k = 0; k < ndi; k++)
         if (di[k].fn) {
+          size_t x;
           free(di[k].fn);
-          for (a = 0; a < op->ndpos; a++)
-            free(di[k].ty[a]);
+          for (x = 0; x < op->ndpos; x++)
+            free(di[k].ty[x]);
           free(di[k].ty);
           free(di[k].ptr);
         }
@@ -7367,8 +7623,672 @@ static void emit_config(Buf *h, const char *out) {
   }
 }
 
+#if !defined(_WIN32)
+/* The types pass, before the build: a child process goes on with the build up to the header, and types the
+ * calls there, writing the tuples; the parent waits, and reads them. Only the child's own run types. */
+static void types_pass(const char *ad) {
+  Buf tp = {0};
+  pid_t pid;
+  int st = 0;
+  if (g_dispatch == DISP_OFF || g_infer)
+    return;
+  bfmt(&tp, "%s/types/tuples.txt", ad);
+  pid = fork();
+  if (pid < 0)
+    die("cannot start the types pass", NULL);
+  if (pid == 0) {
+    g_infer = 1;
+    g_tuples_out = tp.p;
+    return;
+  }
+  if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+    exit(1);
+  g_tuples_path = tp.p;
+}
+#endif
+
+static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir);
+
+/* ---- the types pass: the argument types of the calls to a manual function's dispatch symbol ----
+ * A manual function has its own type argument, so its copies can't be told apart by the type of the
+ * owner's argument alone: the copy for option_map(T, U) depends on U, which the call's argument fixes. The
+ * hub reads those types with the analyzer (types/decls.c). A child process does it, before the parent
+ * generates anything. It writes the header without dispatch symbols, to .automod/types, and probes each
+ * manual function's parameter types for each owner instance, with its own type arguments as placeholder
+ * structs. Each call's argument types are matched to the probes: the owner instance by its parameters, and
+ * the own types by unifying the placeholders with the argument types. Every tuple, the explicit ones and the
+ * inferred, is probed once more with its types spelled, so the dispatch table has the C type of each
+ * parameter. The parent reads the tuples as if the source named them. Only POSIX: elsewhere the types pass
+ * is skipped. */
+#if !defined(_WIN32)
+int decls_main(int argc, char **argv);
+
+
+typedef struct {
+  size_t mi;      /* the manual function */
+  char **owner;   /* the owner instance's arguments */
+  size_t nowner;
+} PMap; /* the probe with this id is the function's parameters for the owner instance */
+static PMap *g_pm;
+static size_t g_npm, g_cpm;
+
+typedef struct {
+  char *callee, *file, *type;
+  int line, idx;
+} CRow;
+
+typedef struct {
+  char *name;
+  char **par;
+  size_t npar, cpar;
+} PFn;
+
+typedef struct {
+  size_t mi;
+  char **args; /* the owner's arguments, then the own */
+  size_t nargs;
+  const char *file; /* the caller that makes the call, and the call's line: the tuple belongs to it */
+  int line;
+} TupT;
+static TupT *g_tup;
+static size_t g_ntup, g_ctup;
+
+/* a row of the analyzer's output: file, line, col, kind, name, type. Splits it in place */
+static int row_split(char *s, char **file, char **nm, char **ty, int *line, char **kind) {
+  char *f[6];
+  int k = 0;
+  while (k < 5) {
+    char *tab = strchr(s, '\t');
+    if (!tab)
+      return 0;
+    *tab = 0;
+    f[k++] = s;
+    s = tab + 1;
+  }
+  f[5] = s;
+  *file = f[0];
+  *line = atoi(f[1]);
+  *kind = f[3];
+  *nm = f[4];
+  *ty = f[5];
+  return 1;
+}
+
+/* the lines of a file, each NUL-terminated in place */
+static char **lines_of(const char *path, size_t *nout) {
+  size_t len = 0, nl = 0, cl = 0;
+  char *text = slurp(path, &len), *s, **rows;
+  if (!text) {
+    *nout = 0;
+    return NULL;
+  }
+  for (s = text; s < text + len; s++)
+    if (*s == '\n')
+      nl++;
+  rows = xrealloc(NULL, (nl + 1) * sizeof *rows);
+  s = text;
+  while (s < text + len) {
+    char *e = memchr(s, '\n', (size_t)((text + len) - s));
+    if (!e)
+      e = text + len;
+    *e = 0;
+    rows[cl++] = s;
+    s = e + 1;
+  }
+  *nout = cl;
+  return rows;
+}
+
+/* the analyzer on the preprocessed file in, its rows to out. A child process: the analyzer's state is global */
+static int run_decls(const char *in, const char *out) {
+  pid_t pid = fork();
+  int st = 0;
+  if (pid < 0)
+    die("cannot start the type analyzer", NULL);
+  if (pid == 0) {
+    int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644), rc;
+    char *av[] = {(char *)"decls", (char *)in, NULL};
+    if (fd < 0)
+      _exit(2);
+    dup2(fd, 1);
+    setenv("DECLS_C", "1", 1);
+    rc = decls_main(2, av);
+    fflush(stdout);
+    _exit(rc);
+  }
+  if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+    return -1;
+  return 0;
+}
+
+/* the source preprocessed, with the given folders for its includes: the analyzer reads preprocessed text */
+static int preprocess_for_types(const char *src, const char *out, const char *inc1, const char *inc2) {
+  Buf cmd = {0};
+  const char *cc = getenv("AUTOMOD_CC");
+  int rc;
+  bfmt(&cmd, "%s -E -x c -I%s -I%s %s %s > %s", cc ? cc : "cc", inc1, inc2, g_cppflags, src, out);
+  rc = system(cmd.p);
+  free(cmd.p);
+  return rc == 0 ? 0 : -1;
+}
+
+/* the arguments of an instance's key, "vec(int, double)": int and double */
+static char **key_args(const char *key, size_t *nout) {
+  const char *o = strchr(key, '('), *e = strrchr(key, ')'), *s;
+  char **v = NULL;
+  size_t n = 0, c = 0;
+  *nout = 0;
+  if (!o || !e || e < o)
+    return NULL;
+  for (s = o + 1; s < e;) {
+    const char *q = s, *a, *b;
+    while (q < e && *q != ',')
+      q++;
+    a = s;
+    b = q;
+    while (a < b && *a == ' ')
+      a++;
+    while (b > a && b[-1] == ' ')
+      b--;
+    PUSH(v, n, c, xstrndup(a, (size_t)(b - a)));
+    s = q < e ? q + 1 : e;
+  }
+  *nout = n;
+  return v;
+}
+
+/* whether a placeholder starts at p: the index of the own argument, and the placeholder's length */
+static int ph_at(const char *p, char **ph, size_t nph, size_t *j, size_t *len) {
+  size_t q;
+  for (q = 0; q < nph; q++) {
+    size_t l = strlen(ph[q]);
+    if (!strncmp(p, ph[q], l) && !idchar((unsigned char)p[l])) {
+      *j = q;
+      *len = l;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* whether the type t is the pattern p, with the placeholders taking the spans they match. val holds the spans */
+static int unify(const char *p, const char *t, char **ph, size_t nph, char **val) {
+  size_t j, pl;
+  while (*p) {
+    if (ph_at(p, ph, nph, &j, &pl)) {
+      size_t L, tl = strlen(t);
+      if (val[j]) {
+        size_t vl = strlen(val[j]);
+        return !strncmp(t, val[j], vl) && unify(p + pl, t + vl, ph, nph, val);
+      }
+      for (L = 1; L <= tl; L++) {
+        val[j] = xstrndup(t, L);
+        if (unify(p + pl, t + L, ph, nph, val))
+          return 1;
+        free(val[j]);
+        val[j] = NULL;
+      }
+      return 0;
+    }
+    if (*t != *p)
+      return 0;
+    p++;
+    t++;
+  }
+  return *t == 0;
+}
+
+/* a probe of one manual function: its owner's arguments, and its own types (placeholders or spelled) */
+static void probe_block(Buf *b, const MItem *mi, size_t id, char **owner, char **ownv) {
+  size_t q;
+  for (q = 0; q < mi->npar; q++)
+    bfmt(b, "#undef %s\n#define %s %s\n", mi->par[q], mi->par[q], owner[q]);
+  for (q = 0; q < mi->nown; q++)
+    bfmt(b, "#undef %s\n#define %s %s\n", mi->own[q], mi->own[q], ownv[q]);
+  bfmt(b, "void automod_probe_%lu(%s);\n", (unsigned long)id, mi->ptext);
+}
+
+/* the probes' parameter types, by function: the analyzer's rows for the probe file */
+static PFn *probe_fns(const char *rows_path, size_t *nout) {
+  size_t n = 0, i, cn = 0, nf = 0;
+  char **rows = lines_of(rows_path, &n);
+  PFn *f = NULL;
+  for (i = 0; i < n; i++) {
+    char *file, *nm, *ty, *kind;
+    int line;
+    if (!row_split(rows[i], &file, &nm, &ty, &line, &kind))
+      continue;
+    if (!strcmp(kind, "FunctionDecl") && !strncmp(nm, "automod_probe_", 14)) {
+      PFn x;
+      x.name = xstrdup(nm);
+      x.par = NULL;
+      x.npar = x.cpar = 0;
+      PUSH(f, nf, cn, x);
+    } else if (!strcmp(kind, "ParmVarDecl") && nf) {
+      PUSH(f[nf - 1].par, f[nf - 1].npar, f[nf - 1].cpar, xstrdup(ty));
+    }
+  }
+  *nout = nf;
+  return f;
+}
+
+/* writes the probe file, with the header, and returns the probes the analyzer typed */
+static PFn *run_probes(const char *dir, const char *name, const Buf *body, const Buf *imports, size_t *npf) {
+  Buf path = {0}, text = {0}, ipath = {0}, rpath = {0};
+  PFn *f;
+  bfmt(&path, "%s/%s.c", dir, name);
+  bputs(&text, "#define module automod_types\n");
+  if (imports->n)
+    bfmt(&text, "#define import (%s)\n", imports->p);
+  bputs(&text, "#include \"mod.h\"\n");
+  bput(&text, body->p ? body->p : "", body->n);
+  write_str(path.p, &text);
+  bfmt(&ipath, "%s/%s.i", dir, name);
+  bfmt(&rpath, "%s/%s.rows", dir, name);
+  if (preprocess_for_types(path.p, ipath.p, dir, dir) != 0)
+    die("the system preprocessor failed on the types probe", path.p);
+  if (run_decls(ipath.p, rpath.p) != 0)
+    die("the type analyzer failed on the types probe", path.p);
+  f = probe_fns(rpath.p, npf);
+  free(path.p);
+  free(text.p);
+  free(ipath.p);
+  free(rpath.p);
+  return f;
+}
+
+static PFn *probe_find(PFn *f, size_t nf, size_t id) {
+  char want[64];
+  size_t k;
+  snprintf(want, sizeof want, "automod_probe_%lu", (unsigned long)id);
+  for (k = 0; k < nf; k++)
+    if (!strcmp(f[k].name, want))
+      return &f[k];
+  return NULL;
+}
+
+/* the calls to the dispatch symbols in the file base, in order: each argument's type as the analyzer reads it */
+static CRow *call_rows(const char *rows_path, const char *base, size_t *nout) {
+  size_t n = 0, i, c = 0, nr = 0;
+  char **rows = lines_of(rows_path, &n);
+  CRow *r = NULL;
+  for (i = 0; i < n; i++) {
+    char *file, *nm, *ty, *kind, *hash;
+    int line;
+    CRow x;
+    if (!row_split(rows[i], &file, &nm, &ty, &line, &kind) || strcmp(kind, "CallArg") || strcmp(file, base))
+      continue;
+    hash = strrchr(nm, '#');
+    if (!hash)
+      continue;
+    x.file = xstrdup(file);
+    x.line = line;
+    x.callee = xstrndup(nm, (size_t)(hash - nm));
+    x.idx = atoi(hash + 1);
+    x.type = xstrdup(ty);
+    PUSH(r, nr, c, x);
+  }
+  *nout = nr;
+  return r;
+}
+
+/* whether sym is the dispatch symbol of the function name: NAME_ */
+static int dispatch_is(const char *name, const char *sym) {
+  size_t l = strlen(name);
+  return strlen(sym) == l + 1 && !strncmp(sym, name, l) && sym[l] == '_';
+}
+
+static int ident_only(const char *s) {
+  if (!*s)
+    return 0;
+  for (; *s; s++)
+    if (!idchar((unsigned char)*s))
+      return 0;
+  return 1;
+}
+
+static int tup_same(const TupT *a, const TupT *b) {
+  size_t v;
+  if (a->mi != b->mi || a->nargs != b->nargs)
+    return 0;
+  for (v = 0; v < a->nargs; v++)
+    if (strcmp(a->args[v], b->args[v]))
+      return 0;
+  return 1;
+}
+
+/* drops a leading "const " and the owner arguments' const: a call may pass a pointer to an owner without it */
+static char *drop_const(const char *s) {
+  char *r = xstrdup(s), *x = strstr(r, "const ");
+  if (x)
+    memmove(x, x + 6, strlen(x + 6) + 1);
+  return r;
+}
+
+/* the own types of a call, read against a probe of the manual function: NULL when the call doesn't match it */
+static char **match_call(const MItem *mi, const PFn *pf, char **args, size_t nargs, size_t *nown_out) {
+  size_t q, k;
+  char **ph = xrealloc(NULL, (mi->nown ? mi->nown : 1) * sizeof *ph);
+  char **val = xrealloc(NULL, (mi->nown ? mi->nown : 1) * sizeof *val);
+  char **own = NULL;
+  int ok = 1;
+  for (q = 0; q < mi->nown; q++) {
+    Buf b = {0};
+    bfmt(&b, "struct automod_%s_%s", mi->name, mi->own[q]);
+    ph[q] = b.p;
+    val[q] = NULL;
+  }
+  for (k = 0; k < mi->ndpos && ok; k++) {
+    size_t p = (size_t)mi->dpos[k];
+    if (p >= pf->npar || p >= nargs) {
+      ok = 0;
+      break;
+    }
+    if (strstr(pf->par[p], "struct automod_")) {
+      if (!unify(pf->par[p], args[p], ph, mi->nown, val))
+        ok = 0;
+    } else {
+      char *a = drop_const(args[p]), *b = drop_const(pf->par[p]);
+      if (strcmp(a, b))
+        ok = 0;
+      free(a);
+      free(b);
+    }
+  }
+  for (q = 0; ok && q < mi->nown; q++)
+    if (!val[q] || !ident_only(val[q]))
+      ok = 0;
+  if (ok) {
+    own = xrealloc(NULL, (mi->nown ? mi->nown : 1) * sizeof *own);
+    for (q = 0; q < mi->nown; q++)
+      own[q] = xstrdup(val[q]);
+    *nown_out = mi->nown;
+  }
+  for (q = 0; q < mi->nown; q++) {
+    free(ph[q]);
+    free(val[q]);
+  }
+  free(ph);
+  free(val);
+  if (!ok) {
+    free(own);
+    return NULL;
+  }
+  return own;
+}
+
+/* writes the tuples: name, owner arguments, own arguments, and each parameter's C type, all tab separated */
+static void write_tuples(const char *path, const MItem *mi, TupT *tup, size_t ntup, PFn *pf, size_t npf) {
+  Buf b = {0};
+  size_t t, v, p;
+  for (t = 0; t < ntup; t++) {
+    const MItem *m = &mi[tup[t].mi];
+    PFn *f = probe_find(pf, npf, t);
+    size_t npar = tup[t].nargs - m->nown;
+    if (!f) {
+      fail_path(path, 0, "the type analyzer didn't type a tuple");
+      continue;
+    }
+    bfmt(&b, "%s\t", m->name);
+    for (v = 0; v < npar; v++)
+      bfmt(&b, "%s%s", v ? "," : "", tup[t].args[v]);
+    bputc(&b, '\t');
+    for (v = npar; v < tup[t].nargs; v++)
+      bfmt(&b, "%s%s", v > npar ? "," : "", tup[t].args[v]);
+    bputc(&b, '\t');
+    for (p = 0; p < f->npar; p++)
+      bfmt(&b, "%s%s", p ? ";" : "", f->par[p]);
+    bfmt(&b, "\t%s\t%d\n", tup[t].file, tup[t].line);
+  }
+    write_str(path, &b);
+  free(b.p);
+}
+
+/* the types pass: runs in the child. Writes the tuples to tpath, or fails at a call it can't type */
+static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
+  Buf dirb = {0}, hdr = {0}, body = {0}, imports = {0};
+  char *dir;
+  size_t i, k, npf = 0, npm = 0;
+  PFn *pf = NULL;
+  bfmt(&dirb, "%s/types", ad);
+  dir = dirb.p ? dirb.p : dirb.p;
+  mkdirs(dir);
+  /* the header without dispatch symbols; the dispatch names are declared, so the callers parse */
+  bfmt(&hdr, "%s/mod.h", dir);
+  run_hub(ms, n, hdr.p, dir);
+  {
+    FILE *f = fopen(hdr.p, "ab");
+    if (!f)
+      die("cannot write the types header", hdr.p);
+    for (k = 0; k < g_ndn; k++)
+      fprintf(f, "int %s();\n", g_dnames[k]);
+    fclose(f);
+  }
+  /* the templates the probes use, imported as the callers import theirs */
+  for (i = 0; i < g_nmi; i++) {
+    size_t d;
+    int seen = 0;
+    for (d = 0; d < i && !seen; d++)
+      seen = !strcmp(g_mi[d].tmpl, g_mi[i].tmpl);
+    if (!seen)
+      bfmt(&imports, "%s%s", imports.n ? ", " : "", g_mi[i].tmpl);
+  }
+  /* round 1: each manual function's parameters for each owner instance, own types as placeholders */
+  for (i = 0; i < g_nmi; i++) {
+    for (k = 0; k < n; k++) {
+      size_t na = 0, q2;
+      char **owner, **ownv;
+      if (!ms[k].is_inst || strcmp(ms[k].tmpl, g_mi[i].tmpl))
+        continue;
+      owner = key_args(ms[k].ispec, &na);
+      if (!owner || na != g_mi[i].npar)
+        continue;
+      ownv = xrealloc(NULL, (g_mi[i].nown ? g_mi[i].nown : 1) * sizeof *ownv);
+      for (q2 = 0; q2 < g_mi[i].nown; q2++) {
+        Buf ph = {0};
+        bfmt(&ph, "struct automod_%s_%s", g_mi[i].name, g_mi[i].own[q2]);
+        ownv[q2] = ph.p;
+      }
+      probe_block(&body, &g_mi[i], g_npm, owner, ownv);
+      PUSH(g_pm, g_npm, g_cpm, ((PMap){i, owner, na}));
+      for (q2 = 0; q2 < g_mi[i].nown; q2++)
+        free(ownv[q2]);
+      free(ownv);
+    }
+  }
+  pf = run_probes(dir, "probe1", &body, &imports, &npf);
+  npm = npf;
+  free(body.p);
+  memset(&body, 0, sizeof body);
+  /* each caller's calls to the dispatch symbols, matched to the probes */
+  for (k = 0; k < n; k++) {
+    Buf cp = {0}, ip = {0}, rp = {0};
+    size_t nr = 0, j, occ = 0, g, x = 0;
+    CRow *cr;
+    char *base;
+    int any = 0;
+    if (!ms[k].modname || ms[k].npar || ms[k].is_inst || !ms[k].tok)
+      continue;
+    for (j = 0; j + 1 < ms[k].ntok; j++)
+      if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '(')) {
+        for (g = 0; g < g_ndn; g++)
+          if (strlen(g_dnames[g]) == ms[k].tok[j].len && !strncmp(g_dnames[g], ms[k].tok[j].s, ms[k].tok[j].len))
+            occ++, any = 1;
+      }
+    if (!any)
+      continue;
+    bfmt(&cp, "%s/c%lu.c", dir, (unsigned long)k);
+    {
+      Buf sb = {0};
+      bput(&sb, ms[k].src, ms[k].srclen);
+      write_str(cp.p, &sb);
+      free(sb.p);
+    }
+    bfmt(&ip, "%s/c%lu.i", dir, (unsigned long)k);
+    bfmt(&rp, "%s/c%lu.rows", dir, (unsigned long)k);
+    {
+      char *cdir = dirof(ms[k].path);
+      if (preprocess_for_types(cp.p, ip.p, dir, *cdir ? cdir : ".") != 0)
+        die("the system preprocessor failed on a caller", ms[k].path);
+      free(cdir);
+    }
+    if (run_decls(ip.p, rp.p) != 0)
+      die("the type analyzer failed on a caller", ms[k].path);
+    base = strrchr(cp.p, '/') ? strrchr(cp.p, '/') + 1 : cp.p;
+    cr = call_rows(rp.p, base, &nr);
+    {
+      size_t groups = 0, d2;
+      for (x = 0; x < nr; x++)
+        if (cr[x].idx == 0)
+          for (d2 = 0; d2 < g_ndn; d2++)
+            if (!strcmp(g_dnames[d2], cr[x].callee))
+              groups++;
+      if (groups != occ) {
+        size_t line = 0;
+        for (j = 0; j + 1 < ms[k].ntok && !line; j++)
+          if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '('))
+            for (g = 0; g < g_ndn; g++)
+              if (strlen(g_dnames[g]) == ms[k].tok[j].len && !strncmp(g_dnames[g], ms[k].tok[j].s, ms[k].tok[j].len))
+                line = (size_t)ms[k].tok[j].line;
+        fail_at(&ms[k], (int)line, "the type analyzer couldn't type every call of a dispatch symbol here");
+      }
+    }
+    x = 0;
+    while (x < nr) {
+      size_t y = x, na, mx;
+      char **args;
+      for (y = x + 1; y < nr && cr[y].idx != 0; y++)
+        ;
+      na = y - x;
+      args = xrealloc(NULL, (na ? na : 1) * sizeof *args);
+      for (j = 0; j < na; j++)
+        args[j] = cr[x + j].type;
+      {
+        int isman = 0;
+        for (mx = 0; mx < g_nmi; mx++)
+          if (dispatch_is(g_mi[mx].name, cr[x].callee))
+            isman = 1;
+        if (!isman) {
+          free(args);
+          x = y;
+          continue;
+        }
+      }
+      for (mx = 0; mx < g_nmi; mx++) {
+        const MItem *mi = &g_mi[mx];
+        size_t e;
+        if (!dispatch_is(mi->name, cr[x].callee))
+          continue;
+        for (e = 0; e < g_npm; e++) {
+          PFn *f;
+          char **own;
+          size_t nown = 0;
+          TupT t;
+          size_t r;
+          if (g_pm[e].mi != mx)
+            continue;
+          f = probe_find(pf, npm, e);
+          if (!f)
+            continue;
+          own = match_call(mi, f, args, na, &nown);
+          if (!own)
+            continue;
+          t.mi = mx;
+          t.file = ms[k].path;
+          t.line = cr[x].line;
+          t.nargs = g_pm[e].nowner + nown;
+          t.args = xrealloc(NULL, (t.nargs ? t.nargs : 1) * sizeof *t.args);
+          for (r = 0; r < g_pm[e].nowner; r++)
+            t.args[r] = xstrdup(g_pm[e].owner[r]);
+          for (r = 0; r < nown; r++)
+            t.args[g_pm[e].nowner + r] = own[r];
+          {
+            int dup = 0;
+            size_t d;
+            for (d = 0; d < g_ntup && !dup; d++)
+              dup = tup_same(&g_tup[d], &t);
+            if (!dup)
+              PUSH(g_tup, g_ntup, g_ctup, t);
+          }
+          goto matched;
+        }
+        continue;
+      matched:
+        break;
+      }
+      if (mx == g_nmi) {
+        Buf msg = {0};
+        bfmt(&msg, "no instance of %s takes these argument types", cr[x].callee);
+        fail_at(&ms[k], cr[x].line, msg.p);
+      }
+      free(args);
+      x = y;
+    }
+    free(cp.p);
+    free(ip.p);
+    free(rp.p);
+  }
+  /* round 2: every tuple, the explicit ones too, probed with its types spelled, for the dispatch table */
+  {
+    size_t gi, t, mi;
+    for (gi = 0; gi < g_nxtup; gi++)
+      for (mi = 0; mi < g_nmi; mi++) {
+        const MItem *m = &g_mi[mi];
+        size_t npar = m->npar, v;
+        TupT t;
+        int dup = 0;
+        if (strcmp(g_xtup[gi].name, m->name) || g_xtup[gi].nargs != npar + m->nown)
+          continue;
+        t.mi = mi;
+        t.file = "";
+        t.line = 0;
+        t.nargs = g_xtup[gi].nargs;
+        t.args = xrealloc(NULL, (t.nargs ? t.nargs : 1) * sizeof *t.args);
+        for (v = 0; v < t.nargs; v++)
+          t.args[v] = xstrdup(g_xtup[gi].args[v]);
+        for (v = 0; v < g_ntup && !dup; v++)
+          dup = tup_same(&g_tup[v], &t);
+        if (dup)
+          free(t.args);
+        else
+          PUSH(g_tup, g_ntup, g_ctup, t);
+      }
+    for (t = 0; t < g_ntup; t++) {
+      const MItem *m = &g_mi[g_tup[t].mi];
+      char **ownv = xrealloc(NULL, (m->nown ? m->nown : 1) * sizeof *ownv);
+      size_t npar = m->npar, q2;
+      for (q2 = 0; q2 < m->nown; q2++)
+        ownv[q2] = g_tup[t].args[npar + q2];
+      probe_block(&body, m, t, g_tup[t].args, ownv);
+      free(ownv);
+    }
+    if (g_ntup) {
+      PFn *pf2 = run_probes(dir, "probe2", &body, &imports, &npf);
+      write_tuples(tpath, g_mi, g_tup, g_ntup, pf2, npf);
+    } else {
+      FILE *f = fopen(tpath, "w");
+      if (f)
+        fclose(f);
+    }
+  }
+}
+#endif
+
 static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   Buf h = {0};
+#if !defined(_WIN32)
+  if (g_infer == 1) {
+    /* the types pass's child: the header it types from has no dispatch symbols, and no fragments */
+    g_infer = 2;
+    g_dispatch = DISP_OFF;
+    g_fragments = FRAG_OFF;
+    g_templates = TPL_INLINE;
+    infer_run(ms, n, autodir, g_tuples_out);
+    fflush(stdout);
+    fflush(stderr);
+    _exit(0);
+  }
+#endif
   char *dir = xstrdup(autodir);
   size_t first, lo, hi, i, k, p;
   Uses *uses;
@@ -8297,6 +9217,13 @@ static int lsp_build(Lsp *L, Proj *p) {
   co = load_conf(p->root, L->out_given, L->td_given);
   free(co);
   g_hub = strrchr(p->out, '/') ? strrchr(p->out, '/') + 1 : p->out;
+#if !defined(_WIN32)
+  {
+    char *ad = join(p->root, AUTO_DIR);
+    types_pass(ad);
+    free(ad);
+  }
+#endif
   /* the vendored copies are written first, and are project files like the others */
   vendor_refresh(p->root, &vc);
   nvp = vc.np;
@@ -12554,6 +13481,9 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(cmd, "hub")) {
     char *gd = source_dir(AUTO_DIR);
+#if !defined(_WIN32)
+    types_pass(AUTO_DIR);
+#endif
     split_members(&ms, &n, &c, nroot, out);
     {
       Buf ud = {0};

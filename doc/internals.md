@@ -65,6 +65,19 @@ So automod copies the code, and the preprocessor names it. Neither one knows the
 
 C has no type inference, so a call can't pick an instance from the types of its arguments by itself. A call names its type, `vec_push(int)(&nums, 3)`. With `dispatch=c11` or `builtin`, automod also writes the dispatch symbol `vec_push_`: a macro that compares the type of each argument of the template's type with the instances', in argument order, and calls the one that matches, with `_Generic` or `__builtin_choose_expr`. A type no instance has ends in `automod_no_instance`, which the program doesn't link.
 
+## The types pass
+
+A function whose own type argument comes from the call, such as `option_map(T, U)`, can't be chosen by the argument types of its owner alone: the copy depends on `U`, which only the call's other argument fixes. So with dispatch on, the hub reads those types with its type analyzer, `types/decls.c`, which reads preprocessed C and types its expressions the way clang does.
+
+The hub forks before its own build. The child builds the project up to the header, and writes the header to `.automod/types/mod.h` without dispatch symbols, but with a declaration of each symbol. Then it works in four steps:
+
+1. Each manual function is probed per owner instance: a probe declares the function's parameters, with the owner's arguments and placeholders for its own type arguments, and the analyzer types the probe.
+2. Each caller file is copied, preprocessed, and analyzed. Its calls to the dispatch symbols are read as the analyzer's `CallArg` rows, with each argument's type.
+3. Each call's argument types are matched to the probes: the owner's parameters pick the instance, and the placeholders take the own types, by unification.
+4. Every tuple, the explicit ones and the inferred, is probed again with its types spelled, so the dispatch table has the C type of each parameter.
+
+The child writes the tuples to `.automod/types/tuples.txt`. The parent reads them as explicit tuples, so their copies are made like any other, and the dispatch symbol selects among them. The types pass runs a second build of the project, which is why a dispatch project takes longer to build. A project with dispatch off doesn't run it. Only POSIX systems run the types pass.
+
 ## Functors: composition by substitution
 
 A functor is a parametric module, with a signature parameter: `#define module Set, (O: Ordered)`. Applying it, `Set(IntOrd)`, is the same operation as a template call, with a difference: the argument is a module, not a type.

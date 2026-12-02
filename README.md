@@ -226,7 +226,7 @@ int main(void) {
 
 **Any build system.** The hub writes build files for make, ninja, CMake, Meson, just, and JSON for your own tool. Recompile only the files a change touches, or just keep it simple with a unity build. [Building](doc/build.md)
 
-**Small and fast.** automod is one C file, a 179 KiB binary linked only against the C library. A 50-module project regenerates its header in about 13 ms. [Performance](doc/performance.md)
+**Small and fast.** automod is a C file and its type analyzer, `types/decls.c`, linked only against the C library. A 50-module project regenerates its header in about 13 ms, and a project that dispatches on its own type arguments builds the project twice. [Performance](doc/performance.md)
 
 **Standard C.** Strict C99 by default, so `-std=c99 -Wpedantic -Werror` builds work, but there are caveats. For many projects, you'll want `c11` mode. [Typedef modes](doc/language.md#typedef-modes)
 

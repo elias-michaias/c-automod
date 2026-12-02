@@ -1320,16 +1320,143 @@ static char *spell(Type *t) {
   return b.s ? b.s : xdup("");
 }
 
+/* The same type as C spells it, as a type name: "const struct X *", "float (*)(int)". The hub compares and
+ * writes types this way; the canonical spelling is for the comparison with clang. */
+static Type *unq(Type *t);
+
+static char *join3(const char *a, const char *sep, const char *b) {
+  size_t la = strlen(a), ls = strlen(sep), lb = strlen(b);
+  char *r = xmalloc(la + ls + lb + 1);
+  memcpy(r, a, la);
+  memcpy(r + la, sep, ls);
+  memcpy(r + la + ls, b, lb + 1);
+  return r;
+}
+
+static char *cdecl_of(Type *t, const char *d);
+
+/* the parameters of fn, as a list: "int, float", or "void" for a prototype with none */
+static char *cdecl_params(Type *fn) {
+  char *r = xdup(fn->np || !fn->proto ? "" : "void");
+  int i;
+  for (i = 0; i < fn->np; i++) {
+    char *s = cdecl_of(fn->params[i], ""), *n = join3(r, i ? ", " : "", s);
+    free(r);
+    free(s);
+    r = n;
+  }
+  if (fn->variadic) {
+    char *n = join3(r, fn->np ? ", " : "", "...");
+    free(r);
+    r = n;
+  }
+  return r;
+}
+
+static char *cdecl_of(Type *t, const char *d) {
+  char *r;
+  int ext = d && *d;
+  switch (t->kind) {
+  case K_BUILTIN:
+  case K_TAG:
+    return ext ? join3(t->name, " ", d) : xdup(t->name);
+  case K_QUAL: {
+    static const char *const names[] = {"_Atomic", "const", "restrict", "volatile"};
+    static const unsigned bits[] = {Q_ATOMIC, Q_CONST, Q_RESTRICT, Q_VOLATILE};
+    char q[64] = "";
+    int i;
+    for (i = 0; i < 4; i++)
+      if (t->quals & bits[i]) {
+        if (q[0])
+          strcat(q, " ");
+        strcat(q, names[i]);
+      }
+    if (unq(t->inner) == t->inner && t->inner->kind == K_PTR) {
+      /* a qualified pointer: its qualifiers follow the star */
+      char *nd = join3("* ", q, ext ? " " : "");
+      char *all = ext ? join3(nd, "", d) : nd;
+      r = cdecl_of(t->inner->inner, all);
+      if (ext)
+        free(all);
+      free(nd);
+      return r;
+    }
+    r = cdecl_of(t->inner, d);
+    {
+      char *out = join3(q, " ", r);
+      free(r);
+      return out;
+    }
+  }
+  case K_PTR: {
+    int wrap = unq(t->inner)->kind == K_FN || unq(t->inner)->kind == K_ARR;
+    char *nd = xdup("*");
+    char *x;
+    if (ext) {
+      x = join3(nd, "", d);
+      free(nd);
+      nd = x;
+    }
+    if (wrap) {
+      x = join3("(", nd, ")");
+      free(nd);
+      nd = x;
+    }
+    r = cdecl_of(t->inner, nd);
+    free(nd);
+    return r;
+  }
+  case K_ARR: {
+    char num[32], *nd, *x;
+    if (t->hasn)
+      snprintf(num, sizeof num, "%ld", t->n);
+    else
+      num[0] = 0;
+    nd = join3("[", num, "]");
+    if (ext) {
+      x = join3(d, "", nd);
+      free(nd);
+      nd = x;
+    }
+    r = cdecl_of(t->inner, nd);
+    free(nd);
+    return r;
+  }
+  case K_FN: {
+    char *ps = cdecl_params(t), *nd, *x;
+    x = join3("(", ps, ")");
+    free(ps);
+    nd = x;
+    if (ext) {
+      x = join3(d, "", nd);
+      free(nd);
+      nd = x;
+    }
+    r = cdecl_of(t->inner, nd);
+    free(nd);
+    return r;
+  }
+  default:
+    return xdup("?");
+  }
+}
+
+static char *cspell(Type *t) {
+  return cdecl_of(t, "");
+}
+
 /* ---- output ---- */
 
 static int quiet; /* parsing the builtins' prelude: its declarations are typed, but not printed */
+
+static int c_types; /* DECLS_C=1: the types print as C type names, for the hub */
 
 static void row(Tok *where, const char *kind, const char *name, Type *t) {
   char *c;
   /* a declaration inside a function body is a local: its type is used, but its row is not printed */
   if (body_active || quiet)
     return;
-  c = spell(t);
+  c = c_types ? cspell(t) : spell(t);
   printf("%s\t%d\t%d\t%s\t%s\t%s\n", basename_of(files[where->file]), where->line, where->col, kind, name, c);
   free(c);
 }
@@ -2587,6 +2714,22 @@ static void brow(Tok *pos, const char *kind, const char *canon) {
   put(b, "\n");
 }
 
+/* One argument of a call to the function named callee: its position, and its type after the conversion to
+ * the parameter. The hub matches these to the calls of a dispatch symbol, in order. */
+static void call_arg_row(Tok *where, const char *callee, int idx, Type *t) {
+  Buf *b = &body_rows;
+  char line[256], *c;
+  if (!where || quiet || !c_types) /* for the hub's types pass only: clang has no such rows */
+    return;
+  c = c_types ? cspell(t) : spell(t);
+  snprintf(line, sizeof line, "%s\t%d\t%d\tCallArg\t%s#%d\t", basename_of(files[where->file]), where->line,
+           where->col, callee, idx);
+  put(b, line);
+  put(b, c);
+  put(b, "\n");
+  free(c);
+}
+
 static Ex *emit_node(const char *kind, Tok *pos, Type *t, int lval) {
   Ex *e = xmalloc(sizeof *e);
   char *c = spell(t);
@@ -3335,13 +3478,17 @@ static Ex *ex_postfix_rest(P *p, Ex *e) {
       Ex *callee, *fnp;
       Type *fn;
       int i = 0;
+      Tok *named = NULL;
       adv(p);
       callee = e;
+      if (callee->pos && callee->pos->kind == TK_ID)
+        named = callee->pos;
       fnp = rv(callee);
       if (unq(fnp->t)->kind != K_PTR || unq(unq(fnp->t)->inner)->kind != K_FN)
         die(files[k->file], k->line, "a call of something that isn't a function", NULL);
       fn = unq(unq(fnp->t)->inner);
       while (!isp(p, ")")) {
+        Tok *at0 = pk(p);
         Ex *a = fn->vastart && i == 1 ? ex_assign(p) : rv(ex_assign(p));
         if (i < fn->np && fn->proto) {
           Type *pt = unq(fn->params[i]);
@@ -3357,6 +3504,8 @@ static Ex *ex_postfix_rest(P *p, Ex *e) {
           a = convert(a, builtin_type("double"));
         else if (is_integer(a->t))
           a = convert(a, promote(a->t));
+        if (named)
+          call_arg_row(at0, named->text, i, a->t);
         i++;
         if (isp(p, ","))
           adv(p);
@@ -4626,9 +4775,12 @@ static void parse_unit(P *p) {
   }
 }
 
-int main(int argc, char **argv) {
+/* decls_main analyzes one preprocessed file and prints its rows on stdout. The hub links this in (AUTOMOD_HUB)
+ * and runs it in a child process per file; the standalone analyzer gets a main that calls it. */
+int decls_main(int argc, char **argv) {
   FILE *f;
   char *src;
+  c_types = getenv("DECLS_C") != NULL;
   long n;
   P p;
   if (argc != 2) {
@@ -4684,3 +4836,7 @@ int main(int argc, char **argv) {
   parse_unit(&p);
   return 0;
 }
+
+#ifndef AUTOMOD_HUB
+int main(int argc, char **argv) { return decls_main(argc, argv); }
+#endif

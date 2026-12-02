@@ -3,8 +3,9 @@ CFLAGS ?= -std=c99 -Wpedantic -Wall -Wextra -Werror -O2
 
 all: automod
 
-automod: automod.c
-	$(CC) $(CFLAGS) -o $@ automod.c
+# the hub runs the type analyzer, types/decls.c, on the preprocessed files; AUTOMOD_HUB leaves out its main
+automod: automod.c types/decls.c
+	$(CC) $(CFLAGS) -DAUTOMOD_HUB -o $@ automod.c types/decls.c
 
 # every test: the projects in tests/cases, and the language server's in tests/lsp (tests/run.py)
 check: automod

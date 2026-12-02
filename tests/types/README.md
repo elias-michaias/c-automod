@@ -23,5 +23,5 @@ The oracle is clang's own AST (`clang -Xclang -ast-dump=json -fsyntax-only`), re
   builtins clang types by their call (`__builtin_elementwise_*`, `__builtin_shufflevector`, the atomics, the
   varargs) are typed in `decls.c`.
 
-The analyzer builds with `cc -std=c99 -Wpedantic -Wall -Wextra -Werror -O2 tests/types/decls.c`. Needs clang on PATH
+The analyzer builds with `cc -std=c99 -Wpedantic -Wall -Wextra -Werror -O2 types/decls.c`. Needs clang on PATH
 for the comparisons; the analyzer itself needs only the preprocessed text.

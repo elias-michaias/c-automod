@@ -169,7 +169,7 @@ vec_push_(&reals, 2.5);     /* vec_double_push */
 
 The symbol picks the instance from the arguments whose type is the template's, as a pointer (`struct vec(T) *`) or by value (`struct vec(T)`). It checks them in argument order: the first selects the instance, and each later one must be that instance too. A call that mixes two instances, or passes some other type where the template's is expected, is a compile error. An argument of the function's own parameter type, such as the `T x` of `vec_push`, doesn't choose anything, so a literal converts as it does for any call. `c11` selects with `_Generic`, which needs C11. `builtin` uses GCC and Clang's `__builtin_choose_expr`, and works in C99.
 
-A function with its own type argument, such as `option_map(T, U)`, has no dispatch symbol: its copy depends on that argument, so name it, as in `option_map(int, float)`.
+A function with its own type argument, such as `option_map(T, U)`, gets one too. Its copy depends on that argument, which the hub reads from the call: `option_map_(&a, half)` takes `U` from `half`'s return type, so the call needs no type named. The hub reads the argument types with its type analyzer, in a first pass over the project (see [The types pass](internals.md#the-types-pass)). The own type must be one identifier, such as `float`, so its copy can be named, and a call whose arguments match no instance is a hub error, at the call's line. The explicit call, `option_map(int, float)`, works in every mode.
 
 ### Several parameters
 
@@ -268,7 +268,7 @@ int vec_banner(void) { return 42; }  /* an ordinary member of the module */
 `vec(int)` is then a type in any file that imports `vec`. Each declaration in the file goes to one of four groups, by the parameters it uses:
 - **The template's parameter** (`vec_push(T)`): copied for each instance, and called as `vec_push(int)`.
 - **The function's own type argument** (`box_get(U)` with `box(U)`): a generic member, copied for each explicit argument. It has no owner: `box_get(int)` is `box_get_int`.
-- **Both** (`option_map(T, U)`): copied for each owner and explicit argument, and called as `option_map(int, float)`. It has no dispatch symbol.
+- **Both** (`option_map(T, U)`): copied for each owner and explicit argument, and called as `option_map(int, float)`, or by its dispatch symbol with `dispatch=c11` or `builtin`, which reads `U` from the call.
 - **Neither**: an ordinary member, compiled once in the module's own file.
 
 The module's file splits into a module unit and a template unit, and the build compiles the module unit from `.automod/units/`. This works with unity on or off, with fragments on or off, and with `templates=inline` or `templates=source`. The language server shows the template's own file the same way: the editor default, `typedef int T;`, gives the template's own names a type. A parameter's own editor default is a private `typedef` or `#define`, as above.

@@ -34,8 +34,8 @@ SKIP_FILES = {None, '<built-in>', '<command line>'}
 
 def analyzer():
     exe = Path(tempfile.gettempdir()) / 'automod-decls'
-    src = HERE / 'decls.c'
-    inputs = [src, HERE / 'builtins.inc']
+    src = HERE.parent.parent / 'types' / 'decls.c'
+    inputs = [src, HERE.parent.parent / 'types' / 'builtins.inc']
     if not exe.exists() or exe.stat().st_mtime < max(f.stat().st_mtime for f in inputs):
         subprocess.run(['cc', '-std=c99', '-Wpedantic', '-Wall', '-Wextra', '-Werror', '-O2', '-o', str(exe),
                         str(src)], check=True)
