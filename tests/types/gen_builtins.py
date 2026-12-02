@@ -107,10 +107,11 @@ def write(lines):
     """Replaces the builtins table in automod.c, between its BEGIN and END markers."""
     out = HERE.parent.parent / 'automod.c'
     text = BEGIN
+    text += '#ifdef AUTOMOD_BUILTINS\n'
     text += 'static const char *const ta_builtins_prelude[] = {\n'
     for line in lines:
         text += '  "' + line.replace('\\', '\\\\').replace('"', '\\"') + '",\n'
-    text += '  NULL\n};\n' + END
+    text += '  NULL\n};\n#else\nstatic const char *const ta_builtins_prelude[] = {NULL};\n#endif\n' + END
     src = out.read_text()
     a = src.index(BEGIN)
     e = src.index(END, a) + len(END)

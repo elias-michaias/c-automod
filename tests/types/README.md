@@ -18,7 +18,7 @@ The oracle is clang's own AST (`clang -Xclang -ast-dump=json -fsyntax-only`), re
 - `cases.sh` runs `compare.py` on every file in `cases/`. Each case must match with no skipped body.
 - `corpus.sh` runs `compare.py` on translation units from the libraries in `doc/vendor.md`, found under `$LIBS`
   (default `/tmp/libs`), including their SIMD intrinsic headers.
-- `gen_builtins.py` writes the builtins table in `automod.c`, between its BEGIN and END markers: the prototypes of
+- `gen_builtins.py` writes the builtins table in `automod.c`, between its BEGIN and END markers, behind `AUTOMOD_BUILTINS` (`make BUILTINS=0` leaves it out): the prototypes of
   clang's builtins with fixed signatures, which the analyzer parses before its input. It reads them from clang's own declarations. Rerun it when clang changes. The
   builtins clang types by their call (`__builtin_elementwise_*`, `__builtin_shufflevector`, the atomics, the
   varargs) are typed in `automod.c`.
