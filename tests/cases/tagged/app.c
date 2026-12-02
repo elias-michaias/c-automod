@@ -67,7 +67,18 @@ int app_explicit(int *r) {
     r[16] = option_unwrap_or(int)(&doubled, -1);
     r[17] = handle(&c);
     r[18] = handle(&ok42);
-    return 19;
+    {
+        struct option(int) some = option_some(int)(21), none2 = option_none(int)();
+        struct result(int, parse_err_t) okv = result_ok(int, parse_err_t)(7);
+        struct result(int, parse_err_t) errv = result_err(int, parse_err_t)((parse_err_t)PARSE_BAD_CHAR);
+        struct result(int, parse_err_t) fromv = result_from_option(int, parse_err_t)(&none2, (parse_err_t)PARSE_ZERO);
+        r[19] = option_unwrap_or(int)(&some, 0);
+        r[20] = option_is_some(int)(&none2);
+        r[21] = result_unwrap_or(int, parse_err_t)(&okv, 0);
+        r[22] = (int)errv.as.err;
+        r[23] = (int)fromv.as.err;
+    }
+    return 24;
 }
 
 #if !AUTOMOD_CONFIG_DISPATCH_OFF
@@ -113,6 +124,17 @@ int app_dispatch(int *r) {
     r[16] = option_unwrap_or_(&doubled, -1);
     r[17] = handle(&c);
     r[18] = handle(&ok42);
-    return 19;
+    {
+        struct option(int) some = option_some_(21), none2 = option_none_(int)();
+        struct result(int, parse_err_t) okv = result_ok_(parse_err_t)(7);
+        struct result(int, parse_err_t) errv = result_err_(int)((parse_err_t)PARSE_BAD_CHAR);
+        struct result(int, parse_err_t) fromv = result_from_option_(&none2, (parse_err_t)PARSE_ZERO);
+        r[19] = option_unwrap_or_(&some, 0);
+        r[20] = option_is_some_(&none2);
+        r[21] = result_unwrap_or_(&okv, 0);
+        r[22] = (int)errv.as.err;
+        r[23] = (int)fromv.as.err;
+    }
+    return 24;
 }
 #endif

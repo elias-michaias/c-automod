@@ -17,7 +17,9 @@ MODULES = ['option.c', 'result.c', 'list.c', 'parse.c', 'app.c', 'run.c']
 # app_explicit, by hand: is_ok 1, unwrap 123, Err 20 (BAD_CHAR), Err 10 (EMPTY), 12 + 30, Err 20, map 42 * 2,
 # map_err gives the code 10 / 10, parse_checked 5, Err 30 (ZERO), a list of 3, find 12, none -1, and_then 12 / 2,
 # from_option None to Err 10, unwrap_or 99, option_map 12 * 2, handle Err as -10, handle Ok as 42
-EXPECT = [1, 123, 20, 10, 42, 20, 84, 1, 5, 30, 3, 12, -1, 6, 10, 99, 24, -10, 42]
+# the constructors: some 21, none is not some, ok 7, err 20, from_option of None with ZERO is err 30;
+# the dispatch forms take the types they can't read from the arguments first: option_none_(int), result_ok_(parse_err_t)
+EXPECT = [1, 123, 20, 10, 42, 20, 84, 1, 5, 30, 3, 12, -1, 6, 10, 99, 24, -10, 42, 21, 0, 7, 20, 30]
 INSTANCES = ['option_int', 'option_int_and_then_int', 'option_int_map_int', 'list_int',
              'result_int_int', 'result_int_parse_err_t', 'result_int_parse_err_t_map_int',
              'result_int_parse_err_t_map_err_int', 'result_int_parse_err_t_and_then_int']

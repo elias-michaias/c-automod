@@ -609,6 +609,8 @@ typedef struct {
   int arity;    /* a template function: its parameter count */
   int *dpos;    /* a template function: the parameters whose type is the template, in order */
   size_t ndpos;
+  int *undis;   /* a template function: the head's type arguments that no dispatched parameter names */
+  size_t nundis;
   size_t pofs, peofs; /* a template function: its parameter list's text in the template's source */
   size_t soff, eoff; /* the function's text in the template's source, from its first token to '}' */
 } Item;
@@ -626,6 +628,8 @@ typedef struct {
   int arity, line;
   int *dpos;
   size_t ndpos;
+  int *undis;  /* the explicit type arguments no dispatched parameter names: written first, NAME_(T)(args) */
+  size_t nundis;
   int manual;  /* a function with its own type arguments: its entries are the tuples of its copies */
   size_t nown; /* its own type arguments */
 } Op;
@@ -657,6 +661,8 @@ typedef struct {
   char **par; /* parameters, from "#define module vec, (t: type)" */
   size_t npar, cpar;
   XItem *xit; /* the template's explicit functions, copied from its expansion */
+  char **targs; /* an instance: the arguments it was made with, in order */
+  size_t ntargs;
 
   size_t nxit, cxit;
   char **parsig; /* per parameter: the signature it must satisfy, or NULL for a type */
@@ -817,6 +823,8 @@ static void add_item(Mod *m, int kind, const CS *cs, const char *s, size_t n,
   it.arity = 0;
   it.dpos = NULL;
   it.ndpos = 0;
+  it.undis = NULL;
+  it.nundis = 0;
   it.pofs = it.peofs = 0;
   it.soff = it.eoff = 0;
   PUSH(m->it, m->nit, m->cit, it);
@@ -1200,11 +1208,17 @@ static int own_name(const Mod *m, const Item *it, const char *name, size_t len) 
 /* The arity of a template function's head, and the positions of its parameters whose type names the
  * template (struct vec(T) * or by value): the ones its instances are dispatched by. The parameter
  * list is the group that ends the head, after an explicit list NAME(T). */
-static void head_dispatch(const Mod *m, const Tok *t, size_t a, size_t b, Item *it) {
-  size_t i, depth = 0, cur = 0, tl = strlen(m->modname), n = 0, c = 0;
+/* The parameters of a template function's head that the template dispatches by, in order. A parameter that names
+ * the module dispatches. Otherwise a parameter that names one of the template's parameters, unless it is a
+ * function pointer, dispatches only if it names an owner argument
+ * that no dispatching parameter names: a value of type T fills in T, but doesn't change a call that T is already
+ * found by. men gets the owner arguments the dispatching parameters name. */
+static void head_params(const Mod *m, const Tok *t, size_t a, size_t b, Item *it, unsigned char *men) {
+  size_t i, depth = 0, cur = 0, tl = strlen(m->modname), n = 0, c = 0, nx = it->nxpar, np = 1, q, p;
   int *dp = NULL;
   long open = -1;
-  int hit = 0;
+  int hit = 0, own = 0, paren = 0;
+  unsigned char *cm, *pm, *kind;
   if (b <= a + 1 || !tp(&t[b - 1], ')'))
     return;
   for (i = b; i-- > a;) {
@@ -1222,33 +1236,91 @@ static void head_dispatch(const Mod *m, const Tok *t, size_t a, size_t b, Item *
   }
   it->pofs = t[open + 1].off;
   it->peofs = t[b - 2].off + t[b - 2].len;
-  depth = 0;
-  for (i = (size_t)open + 1; i < b - 1; i++) {
-    if (t[i].kind == T_PP)
-      continue;
+  for (i = (size_t)open + 1, depth = 0; i < b - 1; i++) {
     if (tp(&t[i], '('))
       depth++;
     else if (tp(&t[i], ')'))
       depth--;
+    else if (depth == 0 && tp(&t[i], ','))
+      np++;
+  }
+  cm = xrealloc(NULL, (nx ? nx : 1) * sizeof *cm);
+  memset(cm, 0, (nx ? nx : 1) * sizeof *cm);
+  pm = xrealloc(NULL, (np * (nx ? nx : 1)) * sizeof *pm);
+  memset(pm, 0, (np * (nx ? nx : 1)) * sizeof *pm);
+  kind = xrealloc(NULL, np * sizeof *kind);
+  memset(kind, 0, np * sizeof *kind);
+  depth = 0;
+  for (i = (size_t)open + 1; i < b - 1; i++) {
+    if (t[i].kind == T_PP)
+      continue;
+    if (tp(&t[i], '(')) {
+      depth++;
+      if (i + 1 < b - 1 && tp(&t[i + 1], '*'))
+        paren = 1;
+    } else if (tp(&t[i], ')'))
+      depth--;
     else if (depth == 0 && tp(&t[i], ',')) {
-      if (hit)
-        PUSH(dp, n, c, (int)cur);
+      kind[cur] = hit ? 1 : (own && !paren) ? 2 : 0;
+      memcpy(pm + cur * (nx ? nx : 1), cm, (nx ? nx : 1));
+      memset(cm, 0, (nx ? nx : 1) * sizeof *cm);
       cur++;
-      hit = 0;
+      hit = own = paren = 0;
       continue;
     }
     if (t[i].kind == T_ID) {
       const char *rs;
-      size_t rl = raw_ident(m, &t[i], &rs);
+      size_t rl = raw_ident(m, &t[i], &rs), x;
       if ((rl == tl && !memcmp(rs, m->modname, tl)) || (it->manual && own_name(m, it, rs, rl)))
         hit = 1;
+      if (!it->manual && name_index(m->par, m->npar, rs, rl) >= 0 &&
+          name_index(it->xpar, nx, rs, rl) >= 0)
+        own = 1;
+      for (x = 0; x < nx; x++)
+        if (strlen(it->xpar[x]) == rl && !memcmp(it->xpar[x], rs, rl))
+          cm[x] = 1;
     }
   }
-  if (hit)
-    PUSH(dp, n, c, (int)cur);
+  kind[cur] = hit ? 1 : (own && !paren) ? 2 : 0;
+  memcpy(pm + cur * (nx ? nx : 1), cm, (nx ? nx : 1));
+  free(cm);
+  for (p = 0; p < np; p++)
+    if (kind[p] == 1)
+      for (q = 0; q < nx; q++)
+        men[q] |= pm[p * (nx ? nx : 1) + q];
+  for (p = 0; p < np; p++) {
+    int need = 0;
+    if (kind[p] == 2)
+      for (q = 0; q < nx && !need; q++)
+        need = pm[p * (nx ? nx : 1) + q] && !men[q];
+    if (kind[p] == 1 || need) {
+      PUSH(dp, n, c, (int)p);
+      for (q = 0; q < nx; q++)
+        men[q] |= pm[p * (nx ? nx : 1) + q];
+    }
+  }
+  free(pm);
+  free(kind);
   it->arity = (int)cur + 1;
   it->dpos = dp;
   it->ndpos = n;
+}
+
+/* The arity of a template function's head, the positions of its parameters the template dispatches by, and the
+ * head's own type arguments that none of them names (undis): those the call must write, NAME_(T)(args). */
+static void head_dispatch(const Mod *m, const Tok *t, size_t a, size_t b, Item *it) {
+  size_t nx = it->nxpar, q, nu = 0, cu = 0;
+  unsigned char *men = xrealloc(NULL, (nx ? nx : 1) * sizeof *men);
+  int *u = NULL;
+  memset(men, 0, (nx ? nx : 1) * sizeof *men);
+  head_params(m, t, a, b, it, men);
+  if (!it->manual)
+    for (q = 0; q < nx; q++)
+      if (!men[q])
+        PUSH(u, nu, cu, (int)q);
+  free(men);
+  it->undis = u;
+  it->nundis = nu;
 }
 
 static void finish_func(Mod *m, const CS *cs, const Tok *t, size_t a, size_t b,
@@ -4527,6 +4599,8 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
             memcpy(op.dpos, t.it[j].dpos, op.ndpos * sizeof *op.dpos);
             op.manual = 1;
             op.nown = t.it[j].nxpar;
+            op.undis = NULL;
+            op.nundis = 0;
             PUSH(ms[i].ops, ms[i].nops, ms[i].cops, op);
             record_mitem(&ms[i], &t, j);
           }
@@ -4549,14 +4623,17 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           bfmt(mb, "##%s\n", x.name + strlen(ms[i].modname));
           if (name_index(ms[i].decl, ms[i].ndecl, x.name, strlen(x.name)) < 0)
             PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(x.name));
-          if (t.it[j].ndpos) {
+          if (t.it[j].ndpos || t.it[j].nundis) {
             Op op;
             op.name = xstrdup(t.it[j].name);
             op.arity = t.it[j].arity;
             op.line = t.it[j].oline;
             op.ndpos = t.it[j].ndpos;
-            op.dpos = xrealloc(NULL, op.ndpos * sizeof *op.dpos);
+            op.dpos = xrealloc(NULL, (op.ndpos ? op.ndpos : 1) * sizeof *op.dpos);
             memcpy(op.dpos, t.it[j].dpos, op.ndpos * sizeof *op.dpos);
+            op.nundis = t.it[j].nundis;
+            op.undis = xrealloc(NULL, (op.nundis ? op.nundis : 1) * sizeof *op.undis);
+            memcpy(op.undis, t.it[j].undis, op.nundis * sizeof *op.undis);
             op.manual = 0;
             op.nown = 0;
             PUSH(ms[i].ops, ms[i].nops, ms[i].cops, op);
@@ -4764,6 +4841,13 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           im = load_text_off(ms[req[q].tmpl].path, text, len, root, 1);
           im.is_inst = 1;
           im.ispec = req[q].key;
+          im.ntargs = req[q].narg;
+          im.targs = xrealloc(NULL, (im.ntargs ? im.ntargs : 1) * sizeof *im.targs);
+          {
+            size_t v;
+            for (v = 0; v < im.ntargs; v++)
+              im.targs[v] = xstrdup(req[q].arg[v]);
+          }
           im.sigline = ms[req[q].tmpl].sigline;
       if (is_functor(&ms[req[q].tmpl])) {
         size_t j, k2;
@@ -4799,6 +4883,8 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
               op.name = xstrdup(op.name);
               op.dpos = xrealloc(NULL, op.ndpos * sizeof *op.dpos);
               memcpy(op.dpos, ms[req[q].tmpl].ops[o].dpos, op.ndpos * sizeof *op.dpos);
+              op.undis = xrealloc(NULL, (op.nundis ? op.nundis : 1) * sizeof *op.undis);
+              memcpy(op.undis, ms[req[q].tmpl].ops[o].undis, op.nundis * sizeof *op.undis);
               PUSH(im.ops, im.nops, im.cops, op);
             }
           }
@@ -6335,12 +6421,78 @@ static long tuple_instance(const Mod *ms, size_t n, const char *tmpl, const Op *
   return (long)k;
 }
 
+/* The explicit arguments an instance was made with, at the op's undischarged positions: its key, int_parse_err_t */
+static char *undis_key(const Mod *k, const Op *op) {
+  Buf b = {0};
+  size_t u;
+  for (u = 0; u < op->nundis; u++) {
+    if (u)
+      bputc(&b, '_');
+    bputs(&b, k->targs[op->undis[u]]);
+  }
+  bputc(&b, 0);
+  return b.p;
+}
+
+/* An op whose explicit type arguments no dispatched parameter names: the call writes them first, as
+ * NAME_(int, parse_err_t)(v). The front macro pastes them into the helper NAME_E_int_parse_err_t, which cascades
+ * over the instances with that tuple, as an op without them does. kset holds the candidates, di their types. */
+static void emit_prefix(Buf *h, const Mod *ms, const Op *op, const DInst *di, const size_t *kset, size_t nk,
+                        size_t ar, int c11) {
+  Buf params = {0}, args = {0};
+  char **keys = xrealloc(NULL, (nk ? nk : 1) * sizeof *keys);
+  size_t j, r, a, u;
+  for (j = 0; j < nk; j++)
+    keys[j] = undis_key(&ms[kset[j]], op);
+  for (a = 1; a <= ar; a++) {
+    bfmt(&params, "%sa%lu", a > 1 ? ", " : "", (unsigned long)a);
+    bfmt(&args, "%sa%lu", a > 1 ? ", " : "", (unsigned long)a);
+  }
+  for (j = 0; j < nk; j++) {
+    size_t *sub = NULL, ns = 0, cs = 0;
+    int seen = 0;
+    char *body;
+    for (r = 0; r < j && !seen; r++)
+      seen = !strcmp(keys[r], keys[j]);
+    if (seen)
+      continue;
+    for (r = j; r < nk; r++)
+      if (!strcmp(keys[r], keys[j]))
+        PUSH(sub, ns, cs, kset[r]);
+    if (op->ndpos) {
+      Buf inner = dispatch_expr(op, di, sub, ns, 0, c11);
+      body = inner.p;
+    } else
+      body = xstrdup(di[sub[0]].fn);
+    bfmt(h, "#define %s_E_%s(%s) (%s)(%s)\n", op->name, keys[j], params.p ? params.p : "", body,
+         args.p ? args.p : "");
+    free(body);
+    free(sub);
+  }
+  bfmt(h, "#define %s_(", op->name);
+  for (u = 0; u < op->nundis; u++)
+    bfmt(h, "%sA%lu", u ? ", " : "", (unsigned long)u + 1);
+  bfmt(h, ") %s_E_", op->name);
+  for (u = 0; u < op->nundis; u++)
+    bfmt(h, "%s##A%lu", u ? "##_" : "", (unsigned long)u + 1);
+  bfmt(h, "\n");
+  for (j = 0; j < nk; j++)
+    free(keys[j]);
+  free(keys);
+  free(params.p);
+  free(args.p);
+}
+
+/* the types pass's forwarders, written after its declarations: a forwarder would expand int NAME_(); */
+static Buf g_fwd;
+
 static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
   size_t i, j, k;
   /* the types pass's header has the configuration's macros, but no dispatch symbols: the types are read from calls */
-  if (g_dispatch == DISP_OFF || g_infer == 2)
+  if (g_dispatch == DISP_OFF)
     return;
-  bputs(h, "extern int automod_no_instance;\n");
+  if (g_infer != 2)
+    bputs(h, "extern int automod_no_instance;\n");
   for (i = first; i < n; i++) {
     if (!ms[i].is_inst || !first_of_tmpl(ms, first, i))
       continue;
@@ -6351,7 +6503,21 @@ static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
       size_t *kset = NULL;
       DInst *di;
       Buf e = {0}, params = {0}, args = {0};
-      if (ar == 0 || op->ndpos == 0)
+      /* the types pass's header: an op with explicit arguments first writes NAME_ without them, so the
+       * analyzer types the call by its values, as a call of NAME_ */
+      if (g_infer == 2) {
+        if (op->nundis) {
+          Buf ps = {0};
+          size_t u;
+          for (u = 0; u < op->nundis; u++)
+            bfmt(&ps, "%sA%lu", u ? ", " : "", (unsigned long)u + 1);
+          bfmt(&g_fwd, "#if !CMOD_EQ(CMOD_THIS, %s)\n#define %s_(%s) %s_\n#endif\n", ms[i].tmpl, op->name, ps.p,
+               op->name);
+          free(ps.p);
+        }
+        continue;
+      }
+      if (op->nundis == 0 && (ar == 0 || op->ndpos == 0))
         continue;
       ndi = op->manual ? g_nxtup : n;
       di = xrealloc(NULL, (ndi ? ndi : 1) * sizeof *di);
@@ -6413,18 +6579,27 @@ static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
               di[k].ptr[p2] = isptr;
             }
           }
+          for (p2 = 0; p2 < op->nundis && ok; p2++)
+            if (!ms[k].targs || ms[k].ntargs <= (size_t)op->undis[p2])
+              ok = 0;
           if (ok)
             PUSH(kset, nk, ck, k);
         }
       }
-      e = dispatch_expr(op, di, kset, nk, 0, g_dispatch == DISP_C11);
+      if (op->nundis == 0)
+        e = dispatch_expr(op, di, kset, nk, 0, g_dispatch == DISP_C11);
       for (a = 1; a <= ar; a++) {
         bfmt(&params, "%sa%lu", a > 1 ? ", " : "", (unsigned long)a);
         bfmt(&args, "%sa%lu", a > 1 ? ", " : "", (unsigned long)a);
       }
       bfmt(h, "#if !CMOD_EQ(CMOD_THIS, %s)\n#line %d ", ms[i].tmpl, op->line);
       put_c_string(h, ms[i].path);
-      bfmt(h, "\n#define %s_(%s) (%s)(%s)\n#endif\n", op->name, params.p, e.p, args.p);
+      bfmt(h, "\n");
+      if (op->nundis)
+        emit_prefix(h, ms, op, di, kset, nk, ar, g_dispatch == DISP_C11);
+      else
+        bfmt(h, "#define %s_(%s) (%s)(%s)\n", op->name, params.p, e.p, args.p);
+      bfmt(h, "#endif\n");
       for (k = 0; k < ndi; k++)
         if (di[k].fn) {
           size_t x;
@@ -10643,6 +10818,17 @@ static void ta_call_arg_row(ta_Tok *where, const char *callee, int idx, ta_Type 
   free(c);
 }
 
+/* A call with no arguments: its row starts the call's group, as idx 0, with no CallArg rows after it. */
+static void ta_call_none_row(ta_Tok *where, const char *callee) {
+  ta_Buf *b = &ta_body_rows;
+  char line[256];
+  if (!where || ta_quiet || !ta_c_types)
+    return;
+  snprintf(line, sizeof line, "%s\t%d\t%d\tCallNone\t%s#0\tvoid\n", ta_basename_of(ta_files[where->file]),
+           where->line, where->col, callee);
+  ta_put(b, line);
+}
+
 static ta_Ex *ta_emit_node(const char *kind, ta_Tok *pos, ta_Type *t, int lval) {
   ta_Ex *e = ta_xmalloc(sizeof *e);
   char *c = ta_spell(t);
@@ -11400,6 +11586,8 @@ static ta_Ex *ta_ex_postfix_rest(ta_P *p, ta_Ex *e) {
       if (ta_unq(fnp->t)->kind != ta_K_PTR || ta_unq(ta_unq(fnp->t)->inner)->kind != ta_K_FN)
         ta_die(ta_files[k->file], k->line, "a call of something that isn't a function", NULL);
       fn = ta_unq(ta_unq(fnp->t)->inner);
+      if (named && ta_isp(p, ")"))
+        ta_call_none_row(ta_pk(p), named->text);
       while (!ta_isp(p, ")")) {
         ta_Tok *at0 = ta_pk(p);
         ta_Ex *a = fn->vastart && i == 1 ? ta_ex_assign(p) : ta_rv(ta_ex_assign(p));
@@ -15242,7 +15430,8 @@ static CRow *call_rows(const char *rows_path, const char *base, size_t *nout) {
     char *file, *nm, *ty, *kind, *hash;
     int line;
     CRow x;
-    if (!row_split(rows[i], &file, &nm, &ty, &line, &kind) || strcmp(kind, "CallArg") || strcmp(file, base))
+    if (!row_split(rows[i], &file, &nm, &ty, &line, &kind) ||
+        (strcmp(kind, "CallArg") && strcmp(kind, "CallNone")) || strcmp(file, base))
       continue;
     hash = strrchr(nm, '#');
     if (!hash)
@@ -15388,6 +15577,9 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
       die("cannot write the types header", hdr.p);
     for (k = 0; k < g_ndn; k++)
       fprintf(f, "int %s();\n", g_dnames[k]);
+    fwrite(g_fwd.p, 1, g_fwd.n, f);
+    free(g_fwd.p);
+    memset(&g_fwd, 0, sizeof g_fwd);
     fclose(f);
   }
   /* the templates the probes use, imported as the callers import theirs */
