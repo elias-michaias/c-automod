@@ -16127,6 +16127,92 @@ static void ta_reset(void) {
   memset(&ta_body_gaps, 0, sizeof ta_body_gaps);
 }
 
+/* the identifiers of a unit's text, in a set: a hash table over pointers into the text. The arena frees it. */
+typedef struct {
+  const char **p;
+  size_t *n;
+  size_t cap, cnt;
+} ta_IdSet;
+
+static int ta_idchar(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static size_t ta_id_hash(const char *s, size_t n) {
+  size_t h = 1469598103934665603ULL, i;
+  for (i = 0; i < n; i++) {
+    h ^= (unsigned char)s[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static void ta_id_put(ta_IdSet *t, const char *s, size_t n) {
+  size_t i;
+  if (2 * (t->cnt + 1) > t->cap) {
+    ta_IdSet nt;
+    size_t k;
+    nt.cap = t->cap ? 2 * t->cap : 4096;
+    nt.p = ta_xmalloc(nt.cap * sizeof *nt.p);
+    nt.n = ta_xmalloc(nt.cap * sizeof *nt.n);
+    memset(nt.p, 0, nt.cap * sizeof *nt.p);
+    nt.cnt = 0;
+    for (k = 0; k < t->cap; k++)
+      if (t->p[k]) {
+        size_t j = ta_id_hash(t->p[k], t->n[k]) & (nt.cap - 1);
+        while (nt.p[j])
+          j = (j + 1) & (nt.cap - 1);
+        nt.p[j] = t->p[k];
+        nt.n[j] = t->n[k];
+        nt.cnt++;
+      }
+    *t = nt;
+  }
+  i = ta_id_hash(s, n) & (t->cap - 1);
+  while (t->p[i]) {
+    if (t->n[i] == n && !memcmp(t->p[i], s, n))
+      return;
+    i = (i + 1) & (t->cap - 1);
+  }
+  t->p[i] = s;
+  t->n[i] = n;
+  t->cnt++;
+}
+
+static int ta_ids_has(const ta_IdSet *t, const char *s, size_t n) {
+  size_t i;
+  if (!t->cap)
+    return 0;
+  i = ta_id_hash(s, n) & (t->cap - 1);
+  while (t->p[i]) {
+    if (t->n[i] == n && !memcmp(t->p[i], s, n))
+      return 1;
+    i = (i + 1) & (t->cap - 1);
+  }
+  return 0;
+}
+
+static ta_IdSet ta_ids_of(const char *s, size_t n) {
+  ta_IdSet t;
+  size_t i = 0;
+  memset(&t, 0, sizeof t);
+  while (i < n) {
+    size_t e = i;
+    if (ta_idchar(s[i]) && !(s[i] >= '0' && s[i] <= '9')) {
+      while (e < n && ta_idchar(s[e]))
+        e++;
+      ta_id_put(&t, s + i, e - i);
+      i = e;
+    } else if (s[i] >= '0' && s[i] <= '9') {
+      while (e < n && ta_idchar(s[e]))
+        e++;
+      i = e;
+    } else
+      i++;
+  }
+  return t;
+}
+
 /* ta_analyze analyzes one preprocessed file, printing its rows to out. ctypes spells the types as C names. */
 static int ta_analyze(const char *path, FILE *out, int ctypes) {
   FILE *f;
@@ -16153,15 +16239,25 @@ static int ta_analyze(const char *path, FILE *out, int ctypes) {
   ta_typedef_builtins();
   ta_builtin_fns();
   {
-    /* the prototypes as one unit: tokenize ends each piece with an end-of-file token */
+    /* the prototypes as one unit: tokenize ends each piece with an end-of-file token. A builtin the unit doesn't name
+     * is not declared for it: only the names in the unit's text are kept, which is most of the prelude's cost. */
     size_t total = 1, at = 0;
     int i;
     char *all;
+    ta_IdSet ids = ta_ids_of(src, (size_t)n);
     for (i = 0; ta_builtins_prelude[i]; i++)
       total += strlen(ta_builtins_prelude[i]) + 1;
     all = ta_xmalloc(total);
     for (i = 0; ta_builtins_prelude[i]; i++) {
-      size_t len = strlen(ta_builtins_prelude[i]);
+      const char *b = strstr(ta_builtins_prelude[i], "__builtin");
+      size_t len = strlen(ta_builtins_prelude[i]), e;
+      if (b) {
+        size_t start = (size_t)(b - ta_builtins_prelude[i]);
+        for (e = start; e < len && ta_idchar(ta_builtins_prelude[i][e]); e++)
+          ;
+        if (!ta_ids_has(&ids, b, e - start))
+          continue;
+      }
       memcpy(all + at, ta_builtins_prelude[i], len);
       at += len;
       all[at++] = '\n';
