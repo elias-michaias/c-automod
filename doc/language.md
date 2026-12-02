@@ -127,11 +127,13 @@ A parameterized head is a template when its name is the module's own. These decl
 - `typedef struct vec(T) {...} vec(T);`, the typedef of the template's own struct, which repeats the typedef each instance gets;
 - `typedef const T *vec(T);`, a typedef of a type that uses the parameters.
 
-A name in the parentheses is a parameter when the declaration's type uses it, as the `T` of `typedef const T *vec(T);` is. A head named as another module is refused: `union box(T)` in the file of module `other` is an error, since only the module's own name is a template for now. Two templates in one file, and a signature that requires a template, aren't supported yet.
+A name in the parentheses is a parameter when the declaration's type uses it, as the `T` of `typedef const T *vec(T);` is. A head with another name declares its own template in the same module, as `union box(T)` does in a file named `other`. A module can declare several templates, each from its own declaration, and each one's name can differ from the module's. Each declaration goes to the template it names: one whose name the declaration mentions, or whose name is the prefix of the declaration's own name, so `pair_sum(T)` is `pair`'s. A declaration that names two templates is an error, and so is one that uses a template's parameter but names none. A signature that requires a template isn't supported yet.
+
+Importing a module imports all of its templates, as it imports its other symbols: a template comes with its module, so `#define import (shapes)` gives the file `option(int)`, `pair(int)`, and any other template `shapes` declares.
 
 `#define template vec, (T: type)` still declares the same template, and a file that uses it works as before. It's the form that also gives a parameter its kind, as a [functor](#functors) does.
 
-A function that uses a parameter in its head names it in its own parentheses, `vec_push(T)(...)`, as [Explicit type arguments](#explicit-type-arguments) describes. The template takes the module's name, since only the module's name is imported. A parameter's editor default is a private `#define T int` or a private `typedef int T;`, which names the parameter without a prefix and isn't copied into instances. When the template declares its own type as a struct, union, or enum, the header declares that type for the editor, named by its private defaults (`vec_int` for `#define T int`). A template with no such type, such as a trait, gets only the macro for its name, so `vec(T)` is a type in the template's file without a typedef written by hand. A module has no parameters, so `#define module vec, (T: type)` is an error that points to `template`. The declaration in the file, without the line, is how most templates are written. A template is also not imported as a module's namespace: see [Using one](#using-one). The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
+A function that uses a parameter in its head names it in its own parentheses, `vec_push(T)(...)`, as [Explicit type arguments](#explicit-type-arguments) describes. A template comes with its module, so importing the module imports it. A parameter's editor default is a private `#define T int` or a private `typedef int T;`, which names the parameter without a prefix and isn't copied into instances. When the template declares its own type as a struct, union, or enum, the header declares that type for the editor, named by its private defaults (`vec_int` for `#define T int`). A template with no such type, such as a trait, gets only the macro for its name, so `vec(T)` is a type in the template's file without a typedef written by hand. A module has no parameters, so `#define module vec, (T: type)` is an error that points to `template`. The declaration in the file, without the line, is how most templates are written. A template is also not imported as a module's namespace: see [Using one](#using-one). The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
 
 ### Using one
 
@@ -265,7 +267,7 @@ Types and typedefs in a template are always public, since a file that uses an in
 
 ### Templates in modules
 
-A template can be a member of a module, declared in the module's file. The template takes the module's name, since only the module's name is what other files import:
+A template can be a member of a module, declared in the module's file. Importing the module imports the template, so other files see it through the module's name:
 
 ```c
 /* vec.c */
