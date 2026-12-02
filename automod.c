@@ -565,6 +565,18 @@ typedef struct {
 } InstReq;
 static InstReq *g_ireq;
 static size_t g_nireq, g_cireq;
+/* A call to a manual function that no instance matches yet: a later round, with the instances this one asked
+ * for, may match it. The callers with a pending call are typed again. */
+typedef struct {
+  char *path, *callee;
+  size_t k;
+  int line;
+} PendCall;
+static PendCall *g_pend;
+static size_t g_npend, g_cpend;
+static char **g_pend_paths; /* the callers the last round left a call pending in */
+static size_t g_npend_paths, g_cpend_paths;
+static size_t g_loaded_ireq; /* the instance requests the round started with */
 /* a template's function that dispatches, as the types pass needs it: the templates are dropped after the
  * expansion, so their functions are kept here */
 typedef struct {
@@ -8161,14 +8173,14 @@ static void emit_config(Buf *h, const char *out) {
 }
 
 #if !defined(_WIN32)
-/* The number of instance requests in the tuples file: a round that finds no new one is the last. */
-static size_t count_inst_lines(const char *path) {
-  size_t len = 0, n = 0, i;
+/* The lines of the tuples file that start with prefix: its instance requests, or its pending calls */
+static size_t count_prefix_lines(const char *path, const char *prefix) {
+  size_t len = 0, n = 0, i, pl = strlen(prefix);
   char *text = slurp(path, &len);
   if (!text)
     return 0;
   for (i = 0; i < len; i++)
-    if ((i == 0 || text[i - 1] == '\n') && len - i >= 5 && !memcmp(text + i, "@inst", 5))
+    if ((i == 0 || text[i - 1] == '\n') && len - i >= pl && !memcmp(text + i, prefix, pl))
       n++;
   free(text);
   return n;
@@ -8185,7 +8197,7 @@ static void types_pass(const char *ad) {
     return;
   bfmt(&tp, "%s/types/tuples.txt", ad);
   for (round = 0;; round++) {
-    size_t asked;
+    size_t asked, pending;
     pid_t pid;
     int st = 0;
     if (round == 8)
@@ -8201,9 +8213,10 @@ static void types_pass(const char *ad) {
     }
     if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
       exit(1);
-    asked = count_inst_lines(tp.p);
+    asked = count_prefix_lines(tp.p, "@inst");
+    pending = count_prefix_lines(tp.p, "@pending");
     g_tuples_path = tp.p;
-    if (round > 0 && asked == g_asked_before)
+    if (round > 0 && asked == g_asked_before && !pending)
       break;
     g_asked_before = asked;
   }
@@ -8872,7 +8885,8 @@ static int ta_starts_type(ta_P *p) {
   ta_Tok *k = ta_pk(p);
   return k->kind == ta_TK_ID && (ta_builtin_word(k->text) || ta_qual_bit(k->text) || ta_typedef_find(k->text) ||
                               !strcmp(k->text, "struct") || !strcmp(k->text, "union") ||
-                              !strcmp(k->text, "enum") || !strcmp(k->text, "const"));
+                              !strcmp(k->text, "enum") || !strcmp(k->text, "const") ||
+                              !strcmp(k->text, "__auto_type"));
 }
 
 static void ta_skip_attrs(ta_P *p) {
@@ -10151,6 +10165,7 @@ static ta_Member *ta_find_member(ta_Type *t, const char *name, long *off) {
 
 typedef struct {
   int td;
+  int autotype; /* __auto_type: the type is the initializer's */
   unsigned quals;
   int nwords;
   char *words[32];
@@ -10173,6 +10188,11 @@ static void ta_spec(ta_P *p, ta_Spec *s) {
     }
     if (!strcmp(k->text, "typedef")) {
       s->td = 1;
+      ta_adv(p);
+    } else if (!strcmp(k->text, "__auto_type")) {
+      /* GNU's __auto_type: a local whose type is its initializer's; the placeholder is int until then */
+      s->autotype = 1;
+      s->type = ta_builtin_type("int");
       ta_adv(p);
     } else if (ta_storage_word(k->text) || ta_nullability(k->text)) {
       ta_adv(p);
@@ -12549,6 +12569,13 @@ static void ta_ex_local_decl(ta_P *p) {
     if (s.td) {
       ta_name_anonymous_tag(t, name);
       ta_local_td_add(name, t);
+    } else if (s.autotype) {
+      ta_Ex *e;
+      if (!ta_isp(p, "="))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "__auto_type needs an initializer", name);
+      ta_adv(p);
+      e = ta_rv(ta_ex_assign(p));
+      ta_local_add(name, e->t);
     } else {
       ta_local_add(name, t);
       if (ta_isp(p, "=")) {
@@ -15952,7 +15979,33 @@ static void write_inst_requests(const char *path) {
       fprintf(f, "%s%s", a ? "," : "", g_ireq[r].args[a]);
     fprintf(f, "\t%s\t%d\t%s\n", g_ireq[r].file, g_ireq[r].line, g_ireq[r].owner);
   }
+  for (r = 0; r < g_npend; r++)
+    fprintf(f, "@pending\t%s\t%d\t%s\n", g_pend[r].path, g_pend[r].line, g_pend[r].callee);
   fclose(f);
+}
+
+/* the callers the tuples file leaves a call pending in: read by the round that types them again */
+static void load_pending_paths(const char *path) {
+  size_t len = 0;
+  char *text = path ? slurp(path, &len) : NULL, *q;
+  if (!text)
+    return;
+  text = xstrndup(text, len);
+  for (q = text; *q;) {
+    char *e = strchr(q, '\n');
+    if (e)
+      *e = 0;
+    if (!strncmp(q, "@pending\t", 9)) {
+      char *t1 = q + 9, *t2 = strchr(t1, '\t');
+      if (t2)
+        *t2 = 0;
+      PUSH(g_pend_paths, g_npend_paths, g_cpend_paths, xstrdup(t1));
+    }
+    if (!e)
+      break;
+    q = e + 1;
+  }
+  free(text);
 }
 
 /* The instance bodies: the header's functions, typed like a caller. A dispatch call in an instance's body needs
@@ -16077,12 +16130,22 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
   npm = npf;
   free(body.p);
   memset(&body, 0, sizeof body);
+  g_loaded_ireq = g_nireq;
+  load_pending_paths(g_tuples_path);
   infer_bodies(ms, n, dir);
   /* each caller's calls to the dispatch symbols, matched to the probes. The callers' own calls don't change
    * with the instances a later round adds, and the tuples and requests they found are in the tuples file the
    * round reads, so only round 0 types them */
-  for (k = 0; k < n && !g_types_round; k++) {
+  for (k = 0; k < n; k++) {
     Buf cp = {0}, ip = {0}, rp = {0};
+    if (g_types_round) {
+      size_t q2;
+      int pending = 0;
+      for (q2 = 0; q2 < g_npend_paths && !pending; q2++)
+        pending = !strcmp(g_pend_paths[q2], ms[k].path);
+      if (!pending)
+        continue;
+    }
     size_t nr = 0, j, occ = 0, g, x = 0;
     CRow *cr;
     char *base;
@@ -16198,9 +16261,12 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
         break;
       }
       if (mx == g_nmi) {
-        Buf msg = {0};
-        bfmt(&msg, "no instance of %s takes these argument types", cr[x].callee);
-        fail_at(&ms[k], cr[x].line, msg.p);
+        PendCall pc;
+        pc.path = xstrdup(ms[k].path);
+        pc.callee = xstrdup(cr[x].callee);
+        pc.k = k;
+        pc.line = cr[x].line;
+        PUSH(g_pend, g_npend, g_cpend, pc);
       }
       free(args);
       x = y;
@@ -16208,6 +16274,12 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
     free(cp.p);
     free(ip.p);
     free(rp.p);
+  }
+  /* a round that asked for nothing new can't match a pending call either: that's the call's error */
+  if (g_npend && g_types_round && g_nireq == g_loaded_ireq) {
+    Buf msg = {0};
+    bfmt(&msg, "no instance of %s takes these argument types", g_pend[0].callee);
+    fail_at(&ms[g_pend[0].k], g_pend[0].line, msg.p);
   }
   /* round 2: every tuple, the explicit ones too, probed with its types spelled, for the dispatch table */
   {
