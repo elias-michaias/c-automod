@@ -17069,32 +17069,202 @@ static char *instance_text(const char *tmpl, char **args, size_t nargs, size_t *
 
 /* A unit's text, typed: written as stem.c in dir, preprocessed with the includes of cdir, and analyzed. Its rows are
  * those of the file base. A call the analyzer can't type yet is unres: its name is in un, its line in ul. */
-static CRow *unit_rows(const char *dir, const char *stem, Buf *text, const char *cdir, const char *base, size_t *nr,
-                       const char **un, int *ul, int *unres, int *failed) {
-  Buf cp = {0}, ip = {0}, rp = {0};
-  CRow *cr;
+/* The analysis cache. A unit's declarations are read from its text, the header and the declarations of the round, the
+ * headers beside it, and this program; the key is a hash of all of them. A hit is the rows the analyzer wrote for the
+ * same key, with the unit's unresolved call and its skipped bodies. A failed run is not cached. */
+static uint64_t g_exe_key;
+static int g_exe_keyed;
+static uint64_t exe_key(void) {
+  if (!g_exe_keyed) {
+    size_t n = 0;
+    char *t = slurp("/proc/self/exe", &n);
+    g_exe_key = fnv_add(1469598103934665603ULL, t ? t : "", t ? n : 0);
+    free(t);
+    g_exe_keyed = 1;
+  }
+  return g_exe_key;
+}
+
+/* the headers beside a unit: their names and contents, summed, so the order they're read in doesn't matter */
+static uint64_t dir_headers_key(const char *cdir) {
+  DIR *d = opendir(*cdir ? cdir : ".");
+  struct dirent *e;
+  uint64_t sum = 0;
+  if (!d)
+    return 0;
+  while ((e = readdir(d)) != NULL) {
+    size_t l = strlen(e->d_name), n = 0;
+    char *t;
+    Buf path = {0};
+    if (l < 3 || strcmp(e->d_name + l - 2, ".h"))
+      continue;
+    bfmt(&path, "%s/%s", *cdir ? cdir : ".", e->d_name);
+    t = slurp(path.p, &n);
+    sum += fnv_add(fnv_add(1469598103934665603ULL, e->d_name, l), t ? t : "", t ? n : 0);
+    free(t);
+    free(path.p);
+  }
+  closedir(d);
+  return sum;
+}
+
+static uint64_t unit_key(const char *dir, const char *stem, const Buf *text, const char *cdir) {
+  uint64_t h = 1469598103934665603ULL, e = exe_key(), hd;
+  static const char *const beside[] = {"mod.h", "synth.h"};
+  size_t i;
+  h = fnv_add(h, &e, sizeof e);
+  h = fnv_add(h, stem, strlen(stem));
+  h = fnv_add(h, cdir, strlen(cdir));
+  h = fnv_add(h, text->p ? text->p : "", text->n);
+  for (i = 0; i < 2; i++) {
+    Buf path = {0};
+    size_t n = 0;
+    char *t;
+    bfmt(&path, "%s/%s", dir, beside[i]);
+    t = slurp(path.p, &n);
+    h = fnv_add(h, beside[i], strlen(beside[i]));
+    h = fnv_add(h, t ? t : "-", t ? n : 1);
+    free(t);
+    free(path.p);
+  }
+  hd = dir_headers_key(cdir);
+  h = fnv_add(h, &hd, sizeof hd);
+  /* the dispatch table and the dispatch names: the analyzer types a call to a dispatch symbol from them */
+  for (i = 0; i < g_ndtab; i++) {
+    const DTEntry *en = &g_dtab[i];
+    size_t d;
+    h = fnv_add(h, en->name, strlen(en->name));
+    h = fnv_add(h, en->fn, strlen(en->fn));
+    for (d = 0; d < en->ndpos; d++) {
+      size_t sz = en->ty[d] ? strlen(en->ty[d]) : 0;
+      size_t dp = en->dpos[d];
+      int pt = en->ptr[d];
+      h = fnv_add(h, &dp, sizeof dp);
+      h = fnv_add(h, &pt, sizeof pt);
+      h = fnv_add(h, en->ty[d] ? en->ty[d] : "", sz);
+    }
+  }
+  for (i = 0; i < g_ndn; i++)
+    h = fnv_add(h, g_dnames[i], strlen(g_dnames[i]));
+  return h;
+}
+
+/* the cache keeps a few hundred unit results; past that, the cache starts over */
+static void cache_prune(const char *dir) {
+  Buf cd = {0};
+  DIR *d;
+  struct dirent *e;
+  size_t count = 0;
+  bfmt(&cd, "%s/cache", dir);
+  d = opendir(cd.p);
+  if (!d) {
+    free(cd.p);
+    return;
+  }
+  while ((e = readdir(d)) != NULL)
+    count++;
+  rewinddir(d);
+  if (count > 400)
+    while ((e = readdir(d)) != NULL) {
+      Buf f = {0};
+      if (strlen(e->d_name) > 5 && !strcmp(e->d_name + strlen(e->d_name) - 5, ".rows")) {
+        bfmt(&f, "%s/%s", cd.p, e->d_name);
+        unlink(f.p);
+        free(f.p);
+      }
+    }
+  closedir(d);
+  free(cd.p);
+}
+
+/* The declarations of a unit, into rp: from the cache when its key is there, else from the analyzer, and then cached.
+ * Returns nonzero if the analyzer failed (the error is g_unit_err). unres, un, and ul are its first unresolved call,
+ * if any; un is the caller's to free. The unit's skipped bodies are counted in g_gaps. */
+static int unit_decls(const char *dir, const char *stem, const Buf *text, const char *cdir, const char *base,
+                      const char *rp, int *unres, char **un, int *ul) {
+  Buf cf = {0}, cp = {0}, ip = {0};
+  uint64_t key = unit_key(dir, stem, text, cdir);
+  int rc = 0;
+  *unres = 0;
+  *un = NULL;
+  *ul = 0;
+  bfmt(&cf, "%s/cache/%016llx.rows", dir, (unsigned long long)key);
+  {
+    size_t n = 0;
+    char *c = slurp(cf.p, &n);
+    if (c && n > 0 && !strncmp(c, "automod-cache\t", 14)) {
+      char *nl = memchr(c, '\n', n);
+      int u = 0, l = 0, gaps = 0;
+      char name[256] = "-";
+      if (nl && sscanf(c, "automod-cache\t%d\t%d\t%d\t%255s", &u, &l, &gaps, name) == 4) {
+        Buf rows = {0};
+        bput(&rows, nl + 1, n - (size_t)(nl + 1 - c));
+        write_str(rp, &rows);
+        free(rows.p);
+        *unres = u;
+        *ul = l;
+        if (strcmp(name, "-"))
+          *un = xstrdup(name);
+        g_gaps += gaps;
+        free(c);
+        free(cf.p);
+        return 0;
+      }
+    }
+    free(c);
+  }
   bfmt(&cp, "%s/%s.c", dir, stem);
   bfmt(&ip, "%s/%s.i", dir, stem);
-  bfmt(&rp, "%s/%s.rows", dir, stem);
   write_str(cp.p, text);
   if (preprocess_for_types(cp.p, ip.p, dir, cdir) != 0)
     die("the system preprocessor failed on a unit", base);
-  *failed = 0;
-  *unres = 0;
+  if (run_unit_decls(ip.p, rp) != 0) {
+    rc = 1;
+  } else {
+    const char *name = NULL;
+    int line = 0;
+    size_t n = 0;
+    char *rows;
+    Buf out = {0};
+    g_gaps += ta_body_gaps;
+    *unres = ta_unresolved(&name, &line);
+    *ul = line;
+    if (*unres && name)
+      *un = xstrdup(name);
+    bfmt(&out, "automod-cache\t%d\t%d\t%d\t%s\n", *unres, line, ta_body_gaps, *unres && name ? name : "-");
+    rows = slurp(rp, &n);
+    bput(&out, rows ? rows : "", rows ? n : 0);
+    free(rows);
+    {
+      Buf dirp = {0};
+      bfmt(&dirp, "%s/cache", dir);
+      mkdirs(dirp.p);
+      free(dirp.p);
+    }
+    write_str(cf.p, &out);
+    free(out.p);
+  }
+  free(cf.p);
+  free(cp.p);
+  free(ip.p);
+  return rc;
+}
+
+/* A unit of a caller or an instance: its rows for base, from unit_decls. failed is set when the analyzer failed. */
+static CRow *unit_rows(const char *dir, const char *stem, Buf *text, const char *cdir, const char *base, size_t *nr,
+                       char **un, int *ul, int *unres, int *failed) {
+  Buf rp = {0};
+  CRow *cr;
+  bfmt(&rp, "%s/%s.rows", dir, stem);
   *nr = 0;
-  if (run_unit_decls(ip.p, rp.p) != 0) {
+  if (unit_decls(dir, stem, text, cdir, base, rp.p, unres, un, ul) != 0) {
     *failed = 1;
     g_gaps++;
-    free(cp.p);
-    free(ip.p);
     free(rp.p);
     return NULL;
   }
-  g_gaps += ta_body_gaps;
-  *unres = ta_unresolved(un, ul);
+  *failed = 0;
   cr = call_rows(rp.p, base, nr);
-  free(cp.p);
-  free(ip.p);
   free(rp.p);
   return cr;
 }
@@ -17196,7 +17366,7 @@ static void unit_requests(const Mod *ms, size_t n, CRow *cr, size_t nr, const ch
 /* A caller, typed with the declarations of the instances it calls */
 static void caller_unit(const Mod *ms, size_t n, size_t k, const char *dir, PFn *pf, size_t npm) {
   Buf sb = {0}, base = {0}, stem = {0};
-  const char *un = NULL;
+  char *un = NULL;
   char *cdir;
   CRow *cr;
   size_t nr = 0, j, occ = 0, g, groups = 0, d2;
@@ -17317,7 +17487,7 @@ static void inst_unit(const Mod *ms, size_t n, size_t r, const char *dir, PFn *p
   size_t nargs = g_ireq[r].nargs, len = 0, nr = 0;
   char *text, *key, *cdir;
   Buf sb = {0}, stem = {0};
-  const char *un = NULL;
+  char *un = NULL;
   CRow *cr;
   int ul = 0, unres = 0, failed = 0;
   if (instance_exists(ms, n, tmpl, args, nargs))
@@ -17413,7 +17583,7 @@ static PFn *build_probes(const Mod *ms, size_t n, const char *dir, const Buf *im
 }
 
 static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
-  Buf cp = {0}, ip = {0}, rp = {0}, sb = {0};
+  Buf rp = {0}, sb = {0};
   CRow *cr;
   size_t nr = 0, x = 0;
   size_t nimp = 0, k2;
@@ -17426,7 +17596,6 @@ static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
       nimp++;
   if (nimp == 0 || nimp > CMOD_IMPORT_MAX)
     return;
-  bfmt(&cp, "%s/bodies.c", dir);
   bputs(&sb, "#define module automod_bodies\n#define import (");
   for (k2 = 0, nimp = 0; k2 < n; k2++)
     if (!ms[k2].is_inst && ms[k2].modname) {
@@ -17434,21 +17603,17 @@ static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
       nimp++;
     }
   bputs(&sb, ")\n#include \"mod.h\"\n#include \"synth.h\"\n");
-  write_str(cp.p, &sb);
-  free(sb.p);
-  bfmt(&ip, "%s/bodies.i", dir);
-  bfmt(&rp, "%s/bodies.rows", dir);
-  if (preprocess_for_types(cp.p, ip.p, dir, dir) != 0)
-    die("the system preprocessor failed on the instance bodies", dir);
-  if (run_unit_decls(ip.p, rp.p) != 0) {
-    g_gaps++;
-    return;
-  }
-  g_gaps += ta_body_gaps;
   {
-    const char *un = NULL;
-    int ul = 0;
-    if (ta_unresolved(&un, &ul)) {
+    int unres = 0, ul = 0;
+    char *un = NULL;
+    bfmt(&rp, "%s/bodies.rows", dir);
+    if (unit_decls(dir, "bodies", &sb, dir, dir, rp.p, &unres, &un, &ul) != 0) {
+      free(sb.p);
+      g_gaps++;
+      return;
+    }
+    free(sb.p);
+    if (unres) {
       PendCall pc;
       pc.path = xstrdup("");
       pc.callee = xstrdup(un);
@@ -17456,6 +17621,7 @@ static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
       pc.line = ul;
       PUSH(g_pend, g_npend, g_cpend, pc);
     }
+    free(un);
   }
   cr = call_rows(rp.p, NULL, &nr);
   while (x < nr) {
@@ -17501,6 +17667,7 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
   bfmt(&dirb, "%s/types", ad);
   dir = dirb.p ? dirb.p : dirb.p;
   mkdirs(dir);
+  cache_prune(dir);
   /* the header without dispatch symbols; the dispatch names are declared, so the callers parse */
   bfmt(&hdr, "%s/mod.h", dir);
   run_hub(ms, n, hdr.p, dir);
