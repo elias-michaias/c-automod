@@ -8560,6 +8560,11 @@ static jmp_buf ta_body_jb;
 static int ta_body_active;
 static const char *ta_body_why;
 static jmp_buf ta_try_jb;
+/* a top-level error, when a run asks to get it back rather than exit: the unit of the types pass, which is retried
+ * while the round's declarations grow */
+static jmp_buf ta_top_jb;
+static int ta_top_armed, ta_quiet;
+static char ta_err_msg[512];
 static int ta_trying; /* a speculative parse is running: a die returns to it rather than skipping the body */
 
 static void ta_die(const char *file, int line, const char *msg, const char *near) {
@@ -8571,7 +8576,10 @@ static void ta_die(const char *file, int line, const char *msg, const char *near
     ta_body_why = why;
     longjmp(ta_body_jb, 1);
   }
-  fprintf(stderr, "decls: %s:%d: %s%s%s\n", file, line, msg, near ? " near " : "", near ? near : "");
+  snprintf(ta_err_msg, sizeof ta_err_msg, "%s:%d: %s%s%s", file, line, msg, near ? " near " : "", near ? near : "");
+  if (ta_top_armed)
+    longjmp(ta_top_jb, 1);
+  fprintf(stderr, "decls: %s\n", ta_err_msg);
   exit(2);
 }
 
@@ -15737,9 +15745,21 @@ static int ta_analyze(const char *path, FILE *out, int ctypes) {
 static int ta_run(const char *path, FILE *out, int ctypes) {
   int rc;
   ta_unres = 0;
-  rc = ta_analyze(path, out, ctypes);
+  if (setjmp(ta_top_jb) == 0) {
+    ta_top_armed = 1;
+    rc = ta_analyze(path, out, ctypes);
+  } else {
+    rc = 2;
+    if (!ta_quiet)
+      fprintf(stderr, "decls: %s\n", ta_err_msg);
+  }
+  ta_top_armed = 0;
   ta_reset();
   return rc;
+}
+
+const char *ta_last_error(void) {
+  return ta_err_msg;
 }
 
 
@@ -15845,6 +15865,21 @@ static int run_decls(const char *in, const char *out) {
     return -1;
   rc = ta_run(in, f, 1);
   fclose(f);
+  return rc;
+}
+
+/* a unit of the round: its failure is kept, not fatal, since a unit can need an instance the round declares later.
+ * The round's last pass reports it. */
+static char *g_unit_err;
+static int run_unit_decls(const char *in, const char *out) {
+  int rc;
+  ta_quiet = 1;
+  rc = run_decls(in, out);
+  ta_quiet = 0;
+  if (rc != 0) {
+    free(g_unit_err);
+    g_unit_err = xstrdup(ta_last_error());
+  }
   return rc;
 }
 
@@ -16550,6 +16585,15 @@ static void dtab_add_synth(const char *name, const char *fn, const DFn *d, char 
   PUSH(g_dtab, g_ndtab, g_cdtab, en);
 }
 
+/* whether the template declares its own struct, union, or enum: its instances have the typedef the header gives them */
+static int tmpl_has_tag(const char *tmpl) {
+  size_t t;
+  for (t = 0; t < g_ntmods; t++)
+    if (g_tmods[t].modname && !strcmp(g_tmods[t].modname, tmpl))
+      return declares_own_tag(&g_tmods[t]);
+  return 0;
+}
+
 /* The instance tmpl(args): its struct, declared, and each of the template's dispatch functions, declared and made
  * a candidate. Each instance is declared once per run. Returns 1 if it wasn't declared before. */
 static int synth_instance(const char *tmpl, char **args, size_t nargs) {
@@ -16580,7 +16624,10 @@ static int synth_instance(const char *tmpl, char **args, size_t nargs) {
       si.args[x] = xstrdup(args[x]);
     PUSH(g_sinst, g_nsinst, g_csinst, si);
   }
-  bfmt(&g_synth, "struct %s;\n", inst.p);
+  if (tmpl_has_tag(tmpl))
+    bfmt(&g_synth, "typedef struct %s %s;\n", inst.p, inst.p);
+  else
+    bfmt(&g_synth, "struct %s;\n", inst.p);
   for (r = 0; r < g_ndfn; r++) {
     const DFn *d = &g_dfn[r];
     Buf fb = {0}, decl = {0};
@@ -16628,10 +16675,28 @@ static void synth_source(Buf *sb, const char *src, size_t len, int with_synth) {
   }
 }
 
-/* The instances the requests name that the header doesn't have yet, declared, and synth.h written with them */
+/* The instances the requests name that the header doesn't have yet, declared, and synth.h written with them. An
+ * argument that names an instance the header has (option_int, for option(option(int))) gets its typedef here too: the
+ * instance's own unit doesn't import the template the argument is an instance of. */
+static char **g_argtd;
+static size_t g_nargtd, g_cargtd;
 static void synth_requests(const Mod *ms, size_t n, const char *dir) {
-  size_t r;
+  size_t r, x, k;
   Buf path = {0};
+  for (r = 0; r < g_nireq; r++)
+    for (x = 0; x < g_ireq[r].nargs; x++)
+      for (k = 0; k < n; k++) {
+        size_t d;
+        int seen = 0;
+        if (!ms[k].is_inst || !ms[k].modname || strcmp(ms[k].modname, g_ireq[r].args[x]) || !tmpl_has_tag(ms[k].tmpl))
+          continue;
+        for (d = 0; d < g_nargtd && !seen; d++)
+          seen = !strcmp(g_argtd[d], ms[k].modname);
+        if (!seen) {
+          PUSH(g_argtd, g_nargtd, g_cargtd, xstrdup(ms[k].modname));
+          bfmt(&g_synth, "typedef struct %s %s;\n", ms[k].modname, ms[k].modname);
+        }
+      }
   for (r = 0; r < g_nireq; r++)
     if (!instance_exists(ms, n, g_ireq[r].tmpl, g_ireq[r].args, g_ireq[r].nargs))
       synth_instance(g_ireq[r].tmpl, g_ireq[r].args, g_ireq[r].nargs);
@@ -16666,7 +16731,7 @@ static char *instance_text(const char *tmpl, char **args, size_t nargs, size_t *
 /* A unit's text, typed: written as stem.c in dir, preprocessed with the includes of cdir, and analyzed. Its rows are
  * those of the file base. A call the analyzer can't type yet is unres: its name is in un, its line in ul. */
 static CRow *unit_rows(const char *dir, const char *stem, Buf *text, const char *cdir, const char *base, size_t *nr,
-                       const char **un, int *ul, int *unres) {
+                       const char **un, int *ul, int *unres, int *failed) {
   Buf cp = {0}, ip = {0}, rp = {0};
   CRow *cr;
   bfmt(&cp, "%s/%s.c", dir, stem);
@@ -16675,8 +16740,17 @@ static CRow *unit_rows(const char *dir, const char *stem, Buf *text, const char 
   write_str(cp.p, text);
   if (preprocess_for_types(cp.p, ip.p, dir, cdir) != 0)
     die("the system preprocessor failed on a unit", base);
-  if (run_decls(ip.p, rp.p) != 0)
-    die("the type analyzer failed on a unit", base);
+  *failed = 0;
+  *unres = 0;
+  *nr = 0;
+  if (run_unit_decls(ip.p, rp.p) != 0) {
+    *failed = 1;
+    g_gaps++;
+    free(cp.p);
+    free(ip.p);
+    free(rp.p);
+    return NULL;
+  }
   g_gaps += ta_body_gaps;
   *unres = ta_unresolved(un, ul);
   cr = call_rows(rp.p, base, nr);
@@ -16787,7 +16861,7 @@ static void caller_unit(const Mod *ms, size_t n, size_t k, const char *dir, PFn 
   char *cdir;
   CRow *cr;
   size_t nr = 0, j, occ = 0, g, groups = 0, d2;
-  int ul = 0, unres = 0;
+  int ul = 0, unres = 0, failed = 0;
   if (!ms[k].modname || ms[k].npar || ms[k].is_inst || !ms[k].tok)
     return;
   for (j = 0; j + 1 < ms[k].ntok; j++)
@@ -16801,9 +16875,14 @@ static void caller_unit(const Mod *ms, size_t n, size_t k, const char *dir, PFn 
   bfmt(&stem, "c%lu", (unsigned long)k);
   bfmt(&base, "%s.c", stem.p);
   cdir = dirof(ms[k].path);
-  cr = unit_rows(dir, stem.p, &sb, *cdir ? cdir : ".", base.p, &nr, &un, &ul, &unres);
+  cr = unit_rows(dir, stem.p, &sb, *cdir ? cdir : ".", base.p, &nr, &un, &ul, &unres, &failed);
   free(cdir);
   free(sb.p);
+  if (failed) {
+    free(base.p);
+    free(stem.p);
+    return;
+  }
   if (unres) {
     PendCall pc;
     pc.path = xstrdup(ms[k].path);
@@ -16901,7 +16980,7 @@ static void inst_unit(const Mod *ms, size_t n, size_t r, const char *dir, PFn *p
   Buf sb = {0}, stem = {0};
   const char *un = NULL;
   CRow *cr;
-  int ul = 0, unres = 0;
+  int ul = 0, unres = 0, failed = 0;
   if (instance_exists(ms, n, tmpl, args, nargs))
     return;
   text = instance_text(tmpl, args, nargs, &len, &path);
@@ -16914,9 +16993,15 @@ static void inst_unit(const Mod *ms, size_t n, size_t r, const char *dir, PFn *p
   synth_source(&sb, text, len, 1);
   bfmt(&stem, "u%lu", (unsigned long)r);
   cdir = dirof(path);
-  cr = unit_rows(dir, stem.p, &sb, *cdir ? cdir : ".", path, &nr, &un, &ul, &unres);
+  cr = unit_rows(dir, stem.p, &sb, *cdir ? cdir : ".", path, &nr, &un, &ul, &unres, &failed);
   free(cdir);
   free(sb.p);
+  if (failed) {
+    free(key);
+    free(text);
+    free(stem.p);
+    return;
+  }
   if (unres) {
     PendCall pc;
     pc.path = xstrdup(path);
@@ -17016,8 +17101,10 @@ static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
   bfmt(&rp, "%s/bodies.rows", dir);
   if (preprocess_for_types(cp.p, ip.p, dir, dir) != 0)
     die("the system preprocessor failed on the instance bodies", dir);
-  if (run_decls(ip.p, rp.p) != 0)
-    die("the type analyzer failed on the instance bodies", dir);
+  if (run_unit_decls(ip.p, rp.p) != 0) {
+    g_gaps++;
+    return;
+  }
   g_gaps += ta_body_gaps;
   {
     const char *un = NULL;
@@ -17110,6 +17197,8 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
     g_npend = 0;
     g_uninst = 0;
     g_gaps = 0;
+    free(g_unit_err);
+    g_unit_err = NULL;
     synth_requests(ms, n, dir);
     if (probed != g_nireq) {
       pf = build_probes(ms, n, dir, &imports, &npm);
@@ -17123,6 +17212,8 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
     if (g_nireq == before)
       break;
   }
+  if (g_unit_err)
+    die("the type analyzer failed on a unit", g_unit_err);
   g_closed = g_npend == 0 && g_uninst == 0 && g_gaps == 0;
   /* a round that asked for nothing new can't match a pending call either: that's the call's error */
   if (g_npend && g_types_round && g_nireq == g_loaded_ireq && g_newtup == 0) {
