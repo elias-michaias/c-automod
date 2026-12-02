@@ -7197,32 +7197,22 @@ static size_t *inst_by_tmpl(const Mod *ms, size_t n, size_t *nt) {
   return v;
 }
 
-/* The instances that module i sees through the modules it imports: each imported module's
- * uses that are instances, and an imported instance itself, in index order. A template's
- * instances are not listed here: module_deps stands for their group by one entry. */
-static size_t *sees_build(const Mod *ms, size_t n, const Uses *uses, const Mod *i, size_t *cnt) {
-  size_t *v = NULL, c = 0, k, j;
-  *cnt = 0;
+/* Marks in mk the instances that module i sees through the modules it imports: each imported
+ * module's uses that are instances, and an imported instance itself. A template's instances
+ * are not marked here: module_deps stands for their group by one entry. */
+static void sees_mark(const Mod *ms, size_t n, const Uses *uses, const Mod *i, const size_t *lo, unsigned char *mk) {
+  size_t k, j;
   for (k = 0; k < i->nimp; k++) {
     const char *imp = i->imp[k];
     size_t x;
-    for (x = name_lower(ms, n, imp); x < n && !strcmp(mod_name(&ms[x]), imp); x++) {
+    for (x = lo[k]; x < n && !strcmp(mod_name(&ms[x]), imp); x++) {
       for (j = 0; j < uses[x].n; j++)
         if (ms[uses[x].v[j]].is_inst)
-          PUSH(v, *cnt, c, uses[x].v[j]);
+          mk[uses[x].v[j]] = 1;
       if (ms[x].is_inst)
-        PUSH(v, *cnt, c, x);
+        mk[x] = 1;
     }
   }
-  qsort(v, *cnt, sizeof *v, uint_cmp);
-  {
-    size_t r = 0, w;
-    for (w = 0; w < *cnt; w++)
-      if (w == 0 || v[w] != v[w - 1])
-        v[r++] = v[w];
-    *cnt = r;
-  }
-  return v;
 }
 
 /* The base type of the parameter at position dpos of the instance function fname, as written in the
@@ -8755,11 +8745,21 @@ static long tgroup_of(const Grp *G, const char *name) {
  * indices in ms, one per name, so the work is in numbers, not in name comparisons. */
 static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const Uses *uses,
                         const size_t *byt, Grp *G, size_t i, int warn) {
-  size_t *nm = NULL, nnm = 0, cnm = 0, k, w, self;
+  unsigned char *mk = calloc(n ? n : 1, 1); /* the modules the dependencies name, by index: read in index order */
+  size_t k, self, *lo;
   size_t *tc, *pc;
   char *tdone, *pdone, *tfull;
+  const char *run = NULL;
+  int runpkg = 0;
+  if (!mk)
+    die("out of memory", NULL);
   self = name_lower(ms, n, ms[i].modname);
-  PUSH(nm, nnm, cnm, self);
+  mk[self] = 1;
+  lo = malloc((ms[i].nimp ? ms[i].nimp : 1) * sizeof *lo);
+  if (!lo)
+    die("out of memory", NULL);
+  for (k = 0; k < ms[i].nimp; k++)
+    lo[k] = name_lower(ms, n, ms[i].imp[k]);
   tfull = calloc(G->nt ? G->nt : 1, 1);
   if (!tfull)
     die("out of memory", NULL);
@@ -8770,17 +8770,17 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
     if (G->gpk[t]) {
       size_t j;
       for (j = G->glo[t]; j < G->ghi[t]; j++)
-        PUSH(nm, nnm, cnm, byt[j]);
+        mk[byt[j]] = 1;
     } else {
       tfull[t] = 1;
       if (G->gmin1[t] != self)
-        PUSH(nm, nnm, cnm, G->gmin1[t]);
+        mk[G->gmin1[t]] = 1;
       else if (G->gmin2[t] != SIZE_MAX)
-        PUSH(nm, nnm, cnm, G->gmin2[t]);
+        mk[G->gmin2[t]] = 1;
     }
   }
   for (k = 0; k < ms[i].nimp; k++) {
-    size_t j = name_lower(ms, n, ms[i].imp[k]);
+    size_t j = lo[k];
     if (j >= n || strcmp(mod_name(&ms[j]), ms[i].imp[k])) {
       /* a functor is not in ms: its instances are, and importing it is how a file names it */
       size_t f;
@@ -8793,15 +8793,9 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
                 ms[i].imp[k]);
       continue;
     }
-    PUSH(nm, nnm, cnm, j);
+    mk[j] = 1;
   }
-  {
-    size_t *sl, nsl, q;
-    sl = sees_build(ms, n, uses, &ms[i], &nsl);
-    for (q = 0; q < nsl; q++)
-      PUSH(nm, nnm, cnm, sl[q]);
-    free(sl);
-  }
+  sees_mark(ms, n, uses, &ms[i], lo, mk);
   {
     const char **vis;
     size_t nv, q;
@@ -8809,42 +8803,40 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
     for (q = 0; q < nv; q++) {
       size_t j = name_lower(ms, n, vis[q]);
       if (j < n && !strcmp(mod_name(&ms[j]), vis[q]))
-        PUSH(nm, nnm, cnm, j);
+        mk[j] = 1;
     }
     free(vis);
   }
-  qsort(nm, nnm, sizeof *nm, uint_cmp);
-  for (k = 0, w = 0; k < nnm; k++)
-    if (w == 0 || nm[w - 1] != nm[k])
-      nm[w++] = nm[k];
-  nnm = w;
   tc = calloc(G->nt ? G->nt : 1, sizeof *tc);
   pc = calloc(G->np ? G->np : 1, sizeof *pc);
   tdone = calloc(G->nt ? G->nt : 1, 1);
   pdone = calloc(G->np ? G->np : 1, 1);
   if (!tc || !pc || !tdone || !pdone)
     die("out of memory", NULL);
-  for (k = 0; k < nnm; k++) {
-    size_t x = nm[k], q;
-    int dup = 0;
+  /* the modules of one name are next to each other in ms, so a package member counts once per name: the first
+   * marked module of a name with a package counts, and the rest of that name's marked modules don't */
+  for (k = 0; k < n; k++) {
+    size_t x = k;
+    int dup;
+    if (!mk[x])
+      continue;
+    if (!run || strcmp(run, mod_name(&ms[x]))) {
+      run = mod_name(&ms[x]);
+      runpkg = 0;
+    }
     if (G->tg[x] >= 0)
       tc[G->tg[x]]++;
-    /* the modules of one name are next to each other in ms, and nm is in ms order, so the earlier entries with x's name
-     * are the ones just before x: the scan stops at the first other name, not at the start of the list */
-    for (q = k; q-- > 0 && G->pg[x] >= 0 && !dup;) {
-      if (strcmp(mod_name(&ms[nm[q]]), mod_name(&ms[x])))
-        break;
-      if (G->pg[nm[q]] >= 0)
-        dup = 1;
-    }
+    dup = runpkg;
     if (G->pg[x] >= 0 && !dup)
       pc[G->pg[x]]++;
+    if (G->pg[x] >= 0)
+      runpkg = 1;
   }
-  for (k = 0; k < nnm; k++) {
-    size_t x = nm[k];
+  for (k = 0; k < n; k++) {
+    size_t x = k;
     long p, t;
     char *key;
-    if (x == self)
+    if (!mk[x] || x == self)
       continue; /* the module's own file: the caller depends on it */
     p = G->pg[x];
     t = G->tg[x];
@@ -8867,7 +8859,8 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
     } else
       PUSH(d->v, d->n, d->c, dep_file(dir, ms[x].modname));
   }
-  free(nm);
+  free(mk);
+  free(lo);
   free(tc);
   free(pc);
   free(tdone);
