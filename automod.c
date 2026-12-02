@@ -16979,12 +16979,13 @@ static int synth_instance(const char *tmpl, char **args, size_t nargs) {
     bputs(&fb, d->name + strlen(tmpl));
     bputc(&fb, 0);
     inst_decl(d, args, fb.p, &decl, &tys, &ptrs, &ntys);
+    /* a candidate is one whose function is declared: a call to an undeclared one is unresolved, not selected */
     if (decl.p) {
       bputs(&g_synth, decl.p);
       free(decl.p);
+      if (ntys == d->ndpos)
+        dtab_add_synth(d->name, fb.p, d, tys, ptrs);
     }
-    if (ntys == d->ndpos)
-      dtab_add_synth(d->name, fb.p, d, tys, ptrs);
     free(fb.p);
   }
   free(inst.p);
