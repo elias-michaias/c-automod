@@ -3575,6 +3575,17 @@ static void find_uses(const Mod *m, const Mod *ms, size_t n, Use **uv, size_t *n
         ti = (long)tl[q];
         break;
       }
+    if (ti < 0 && !m->is_inst && !m->npar) {
+      /* NAME(args)(params), a template's explicit function whose type arguments are its owner's: the call
+       * makes the instance, as NAME(args) does, even when the caller names no type of the template */
+      for (q = 0; q < ntl && ti < 0; q++)
+        for (x = 0; x < ms[tl[q]].nxit && ti < 0; x++) {
+          const XItem *xi = &ms[tl[q]].xit[x];
+          if (!xi->manual && xi->nxpar == ms[tl[q]].npar && strlen(xi->name) == k->len &&
+              !memcmp(xi->name, k->s, k->len))
+            ti = (long)tl[q];
+        }
+    }
     if (ti < 0)
       continue;
     for (j = i + 1; j < ntk; j++) {
@@ -6421,6 +6432,40 @@ static long tuple_instance(const Mod *ms, size_t n, const char *tmpl, const Op *
   return (long)k;
 }
 
+/* The declaration of an instance's function fname, written to h as a prototype for the dispatch cascades, which
+ * name every candidate, and for a template body that calls one before its code is written. stat says whether the
+ * instance's functions are static inline, as they are in the header. Returns 0 if the instance has no such
+ * function. */
+static int dispatch_proto(const Mod *k, const char *fname, Buf *h, int stat) {
+  size_t f;
+  for (f = 0; f < k->nit; f++) {
+    const Item *it = &k->it[f];
+    size_t cnt = 0, i, first = (size_t)-1;
+    Tok *t;
+    if (it->priv || it->is_type || !it->name || strcmp(it->name, fname) || !it->text || !*it->text)
+      continue;
+    t = lex(it->text, strlen(it->text), &cnt);
+    for (i = 0; i < cnt; i++) {
+      if (t[i].kind == T_PP)
+        continue;
+      if (first == (size_t)-1)
+        first = i;
+      if (tp(&t[i], '{') || tp(&t[i], ';'))
+        break;
+    }
+    if (first != (size_t)-1 && i < cnt) {
+      if (stat)
+        bputs(h, "static inline ");
+      bput(h, it->text + t[first].off, t[i].off - t[first].off);
+      bputs(h, ";\n");
+      free(t);
+      return 1;
+    }
+    free(t);
+  }
+  return 0;
+}
+
 /* The explicit arguments an instance was made with, at the op's undischarged positions: its key, int_parse_err_t */
 static char *undis_key(const Mod *k, const Op *op) {
   Buf b = {0};
@@ -6483,10 +6528,13 @@ static void emit_prefix(Buf *h, const Mod *ms, const Op *op, const DInst *di, co
   free(args.p);
 }
 
+static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t first, const char *name,
+                    int depth);
+
 /* the types pass's forwarders, written after its declarations: a forwarder would expand int NAME_(); */
 static Buf g_fwd;
 
-static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
+static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, size_t first) {
   size_t i, j, k;
   /* the types pass's header has the configuration's macros, but no dispatch symbols: the types are read from calls */
   if (g_dispatch == DISP_OFF)
@@ -6584,6 +6632,24 @@ static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
               ok = 0;
           if (ok)
             PUSH(kset, nk, ck, k);
+        }
+      }
+      /* a candidate is named through CMOD_D_<fn>, which is the function where the candidate's module is
+       * visible, and automod_no_instance where it isn't: a cascade names every instance, so each one must
+       * be declared, or be an error only at a call that selects it */
+      if (!op->manual) {
+        size_t c2;
+        for (c2 = 0; c2 < nk; c2++) {
+          size_t kk = kset[c2];
+          Buf gate = {0};
+          char *fn = di[kk].fn;
+          gate_of(&gate, ms, uses, n, first, ms[kk].modname, 0);
+          bfmt(h, "#if %s\n", gate.p);
+          dispatch_proto(&ms[kk], fn, h, g_templates == TPL_INLINE);
+          bfmt(h, "#define CMOD_D_%s %s\n#else\n#define CMOD_D_%s automod_no_instance\n#endif\n", fn, fn, fn);
+          free(gate.p);
+          di[kk].fn = join3p("CMOD_D_", fn);
+          free(fn);
         }
       }
       if (op->nundis == 0)
@@ -16025,6 +16091,8 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
         free(fp.p);
         free(frag.p);
       }
+      /* the dispatch symbols come before the code: a template's instance is code, and its body may call one */
+      emit_dispatch(&h, ms, uses, n, first);
       for (g = 0; g < no; g++) {
         const char *M = ms[GL[g]].modname;
         Buf fp = {0}, frag = {0}, gate = {0};
@@ -16076,7 +16144,6 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   /* a functor's own file reads its parameters' names from the header (see emit_param_names) */
   for (k = 0; k < g_nfs; k++)
     emit_param_names(&h, g_fshadow[k], ms, n);
-  emit_dispatch(&h, ms, n, first);
   if (g_nvendor)
     bputs(&h, "#undef package\n");
   bfmt(&h,
