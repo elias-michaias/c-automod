@@ -1,6 +1,9 @@
 #define module option
 #include "mod.h"
 
+// -- private
+#define T int
+
 enum option_tag { OPTION_SOME, OPTION_NONE };
 
 struct option(T) {
