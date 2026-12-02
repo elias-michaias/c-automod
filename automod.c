@@ -7366,15 +7366,15 @@ static Buf dispatch_expr(const Op *op, const DInst *di, const size_t *kset, size
       bfmt(&e, "%s: %s, ", ents[q].ty, ents[q].body);
     bputs(&e, "default: automod_no_instance)");
   } else {
+    /* the chain is written from the outside in, so each branch is copied once: wrapping the text so far at each
+     * level copied it again every time, which is quadratic in the candidates. A conditional decays a function
+     * designator to its pointer, as _Generic does. */
+    for (q = 0; q < nent; q++)
+      bfmt(&e, "__builtin_choose_expr(__builtin_types_compatible_p(__typeof__(1 ? (a%d) : (a%d)), %s), %s, ",
+           op->dpos[level] + 1, op->dpos[level] + 1, ents[q].ty, ents[q].body);
     bputs(&e, "automod_no_instance");
-    for (q = nent; q-- > 0;) {
-      Buf n = {0};
-      /* a conditional decays a function designator to its pointer, as _Generic does */
-      bfmt(&n, "__builtin_choose_expr(__builtin_types_compatible_p(__typeof__(1 ? (a%d) : (a%d)), %s), %s, %s)",
-           op->dpos[level] + 1, op->dpos[level] + 1, ents[q].ty, ents[q].body, e.p);
-      free(e.p);
-      e = n;
-    }
+    for (q = 0; q < nent; q++)
+      bputs(&e, ")");
   }
   for (q = 0; q < nent; q++) {
     free(ents[q].ty);
