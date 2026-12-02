@@ -313,6 +313,8 @@ int IntOrd_compare(const IntOrd_t *x, const IntOrd_t *y) { return *x < *y ? -1 :
 
 The hub checks the assertion. The module must define `IntOrd_t` and `IntOrd_compare`, with types that match the signature after its names are mapped. Parameter names don't matter. A mismatch is reported on the assertion line, with the two declarations. The [editor](editor.md#what-the-editor-shows) shows the same error.
 
+A signature can require a template too. In `container.c`, `typedef struct Container_box(T) Container_box(T);` says that a module asserting `Container` declares a template with one type parameter, named by the same suffix rule as the signature's other names: `vec_box(T)`. The hub checks the template's parameter count, not its parameter names, and a missing template is reported at the assertion, as `vec does not define the template 'vec_box' (required by Container)`.
+
 A signature isn't imported. `#define import (Ordered)` is an error.
 
 ### Functors

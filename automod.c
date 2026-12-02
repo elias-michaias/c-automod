@@ -724,6 +724,11 @@ typedef struct {
   int mem_line;    /* the first member's: mems[0] */
   size_t mem_off, mem_len;
   char *mem_text;
+  struct SigT {
+    char *name; /* the template's name in the signature, Ordered_t: the module's is its suffix, t */
+    size_t npar;
+  } *sigt;         /* a signature's templates: each one its module must declare */
+  size_t nsigt, csigt;
   MemDir *mems;    /* every template member, in the file's order */
   size_t nmems, cmems;
   char *owner;     /* a template: the module it comes with, which is what an import names. NULL: its own name */
@@ -3797,6 +3802,7 @@ static size_t g_uninst;   /* the requests of the round that have no text to type
 static int g_gaps;        /* the bodies the round's last pass skipped: a skipped body may ask for an instance it lacks */
 
 static const Mod *find_sig(const Mod *ms, size_t n, const char *name);
+static void check_sig_templates(const Mod *ms, size_t n);
 
 /* A template whose parameters are signatures: a functor, which takes modules. */
 static int is_functor(const Mod *m) {
@@ -4324,7 +4330,7 @@ static int head_list(const Tok *t, size_t n, size_t open, size_t *close, size_t 
 static void detect_template(Mod *m) {
   const Tok *t = m->tok;
   size_t n = m->ntok, i;
-  if (!t || !m->modname || m->nmems || m->signame)
+  if (!t || m->nmems || (!m->modname && !m->signame))
     return;
   for (i = 0; i < n; i++) {
     size_t close = 0, first = 0, nid = 0, pos = 0, j, q;
@@ -4390,6 +4396,20 @@ static void detect_template(Mod *m) {
       }
       bputs(&b, ")");
       key = xstrndup(name, nlen);
+      if (m->signame) {
+        /* a signature's template: its module must declare one with the same name suffix and parameter count */
+        for (d = 0; d < m->nsigt && !dup; d++)
+          dup = strlen(m->sigt[d].name) == nlen && !memcmp(m->sigt[d].name, name, nlen);
+        if (!dup) {
+          struct SigT st;
+          st.name = xstrndup(name, nlen);
+          st.npar = cnt;
+          PUSH(m->sigt, m->nsigt, m->csigt, st);
+        }
+        free(b.p);
+        free(key);
+        goto next;
+      }
       for (d = 0; d < m->nmems && !dup; d++) {
         const char *x = m->mems[d].text;
         const char *nm = strstr(x, "template") + 8;
@@ -5535,6 +5555,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
     }
   }
 
+  check_sig_templates(*msp, *np);
   check_exports(*msp, *np);
   /* an instance whose text names another instance, as pair_swap's copy returns pair(int, float), imports it:
    * its struct is defined in that module, and a struct must be complete where a body uses it */
@@ -7550,6 +7571,45 @@ static int has_type(const Mod *m, const char *name) {
   return 0;
 }
 
+/* A module that asserts a signature declares each of its templates: the template Ordered_t(T) is the module's
+ * IntOrd_t(T), a template of the module with one parameter per the signature's. Runs where the templates are, in
+ * the expansion, before they are dropped. */
+static void check_sig_templates(const Mod *ms, size_t n) {
+  size_t i, a, st;
+  for (i = 0; i < n; i++) {
+    const Mod *m = &ms[i];
+    if (m->npar || m->is_inst || !m->modname || m->signame)
+      continue;
+    for (a = 0; a < m->nsigs; a++) {
+      const Mod *sg = find_sig(ms, n, m->sigs[a]);
+      if (!sg)
+        continue;
+      for (st = 0; st < sg->nsigt; st++) {
+        const char *nm = sg->sigt[st].name;
+        size_t sl = strlen(sg->signame), x;
+        Buf req = {0};
+        int found = 0;
+        if (strncmp(nm, sg->signame, sl) || nm[sl] != '_') {
+          char msg[512];
+          snprintf(msg, sizeof msg, "a signature's template is named with the signature's name: %s_...", sg->signame);
+          fail_path(sg->path, 0, msg);
+        }
+        bfmt(&req, "%s_%s", m->modname, nm + sl + 1);
+        for (x = 0; x < n && !found; x++)
+          found = ms[x].npar && ms[x].modname && !strcmp(ms[x].modname, req.p) &&
+                  !strcmp(tmpl_owner(&ms[x]), m->modname) && ms[x].npar == sg->sigt[st].npar;
+        if (!found) {
+          char msg[512];
+          snprintf(msg, sizeof msg, "%s does not define the template '%s' (required by %s)", m->modname, req.p,
+                   sg->signame);
+          fail_path(m->path, m->sigline, msg);
+        }
+        free(req.p);
+      }
+    }
+  }
+}
+
 /* Module m meets signature sg: it defines, under its own name for the same suffix,
  * each type and function sg declares. A missing one is reported at epath:eline (the
  * assertion, or the call that applies a functor); a mismatch at the definition itself. */
@@ -7560,6 +7620,14 @@ static void meet_sig(const Mod *m, const Mod *sg, const char *epath, int eline) 
     const char *sn = it->is_type ? (it->def2 ? it->def2 : it->def1) : it->name;
     Buf req = {0};
     char msg[1024];
+    size_t st;
+    int is_tmpl = 0;
+    /* a signature's template is checked where the templates are, by check_sig_templates */
+    for (st = 0; sn && st < sg->nsigt; st++)
+      if (!strcmp(sg->sigt[st].name, sn))
+        is_tmpl = 1;
+    if (is_tmpl || !sn)
+      continue;
     bfmt(&req, "%s_%s", m->modname, sn + strlen(sg->signame) + 1);
     if (it->is_type) {
       if (!has_type(m, req.p)) {
