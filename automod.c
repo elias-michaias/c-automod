@@ -554,10 +554,11 @@ static size_t g_ndn, g_cdn;
 
 #if !defined(_WIN32)
 static const char *g_tuples_path; /* the types pass's tuples, read as explicit tuples */
+static size_t g_asked_before; /* the instance requests of the types pass's last round */
 /* A template instance that a dispatch call needs, found from the call's argument types: the types pass writes it,
  * and the parent makes it as if the calling file had named it. */
 typedef struct {
-  char *tmpl, *file;
+  char *tmpl, *file, *owner; /* the calling file, or the instance whose body asked, the other is "" */
   char **args;
   size_t nargs, cargs;
   int line;
@@ -3669,7 +3670,8 @@ static void add_inst_uses(const Mod *m, const Mod *ms, size_t n, Use **uv, size_
   for (r = 0; r < g_nireq; r++) {
     Use u;
     Buf nb = {0};
-    if (strcmp(g_ireq[r].file, m->path))
+    if (g_ireq[r].owner[0] ? !(m->is_inst && m->ispec && !strcmp(m->ispec, g_ireq[r].owner))
+                           : (m->is_inst || strcmp(g_ireq[r].file, m->path)))
       continue;
     for (t = 0; t < n; t++)
       if (ms[t].npar && ms[t].modname && !strcmp(ms[t].modname, g_ireq[r].tmpl))
@@ -3884,11 +3886,12 @@ static void load_tuples(const char *path, const Mod *ms, size_t n) {
       *tab = 0;
       f[k++] = tab + 1;
     }
-    if (k == 5 && !strcmp(f[0], "@inst")) {
+    if (k == 6 && !strcmp(f[0], "@inst")) {
       InstReq rq;
       char *q = f[2];
       rq.tmpl = xstrdup(f[1]);
       rq.file = xstrdup(f[3]);
+      rq.owner = xstrdup(f[5]);
       rq.args = NULL;
       rq.nargs = rq.cargs = 0;
       rq.line = atoi(f[4]);
@@ -3900,7 +3903,7 @@ static void load_tuples(const char *path, const Mod *ms, size_t n) {
       }
       PUSH(g_ireq, g_nireq, g_cireq, rq);
     }
-    if (k == 6) {
+    if (k == 6 && strcmp(f[0], "@inst")) {
       char **args = NULL;
       size_t nargs = 0, cargs = 0, x, i;
       char *list[2];
@@ -6623,6 +6626,13 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
     return;
   if (g_infer != 2)
     bputs(h, "extern int automod_no_instance;\n");
+  else {
+    /* the types pass declares every dispatch name before the code: an instance's body calls them, and a call
+     * to a name that isn't declared yet is untyped */
+    size_t d;
+    for (d = 0; d < g_ndfn; d++)
+      bfmt(h, "int %s_();\n", g_dfn[d].name);
+  }
   for (i = first; i < n; i++) {
     if (!ms[i].is_inst || !first_of_tmpl(ms, first, i))
       continue;
@@ -8150,26 +8160,51 @@ static void emit_config(Buf *h, const char *out) {
 }
 
 #if !defined(_WIN32)
+/* The number of instance requests in the tuples file: a round that finds no new one is the last. */
+static size_t count_inst_lines(const char *path) {
+  size_t len = 0, n = 0, i;
+  char *text = slurp(path, &len);
+  if (!text)
+    return 0;
+  for (i = 0; i < len; i++)
+    if ((i == 0 || text[i - 1] == '\n') && len - i >= 5 && !memcmp(text + i, "@inst", 5))
+      n++;
+  free(text);
+  return n;
+}
+
 /* The types pass, before the build: a child process goes on with the build up to the header, and types the
- * calls there, writing the tuples; the parent waits, and reads them. Only the child's own run types. */
+ * calls there, writing the tuples and the instances the calls need. Each round starts from the same state, and
+ * reads the instances the last round asked for, as uses, so an instance's body can need another: the rounds
+ * go on until one asks for nothing new. The parent waits, and reads the last round's tuples. */
 static void types_pass(const char *ad) {
   Buf tp = {0};
-  pid_t pid;
-  int st = 0;
+  int round;
   if (g_dispatch == DISP_OFF || g_infer)
     return;
   bfmt(&tp, "%s/types/tuples.txt", ad);
-  pid = fork();
-  if (pid < 0)
-    die("cannot start the types pass", NULL);
-  if (pid == 0) {
-    g_infer = 1;
-    g_tuples_out = tp.p;
-    return;
+  for (round = 0;; round++) {
+    size_t asked;
+    pid_t pid;
+    int st = 0;
+    if (round == 8)
+      die("the instances of the dispatch calls don't settle: a body keeps needing another", tp.p);
+    pid = fork();
+    if (pid < 0)
+      die("cannot start the types pass", NULL);
+    if (pid == 0) {
+      g_infer = 1;
+      g_tuples_out = tp.p;
+      return;
+    }
+    if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+      exit(1);
+    asked = count_inst_lines(tp.p);
+    g_tuples_path = tp.p;
+    if (round > 0 && asked == g_asked_before)
+      break;
+    g_asked_before = asked;
   }
-  if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
-    exit(1);
-  g_tuples_path = tp.p;
 }
 #endif
 
@@ -10964,8 +10999,8 @@ static void ta_call_arg_row(ta_Tok *where, const char *callee, int idx, ta_Type 
   if (!where || ta_quiet || !ta_c_types) /* for the hub's types pass only: clang has no such rows */
     return;
   c = ta_c_types ? ta_cspell(t) : ta_spell(t);
-  snprintf(line, sizeof line, "%s\t%d\t%d\tCallArg\t%s#%d\t", ta_basename_of(ta_files[where->file]), where->line,
-           where->col, callee, idx);
+  snprintf(line, sizeof line, "%s\t%d\t%d\tCallArg\t%s#%d%s%s\t", ta_basename_of(ta_files[where->file]), where->line,
+           where->col, callee, idx, ta_cur_fn_name ? "@" : "", ta_cur_fn_name ? ta_cur_fn_name : "");
   ta_put(b, line);
   ta_put(b, c);
   ta_put(b, "\n");
@@ -10978,8 +11013,8 @@ static void ta_call_none_row(ta_Tok *where, const char *callee) {
   char line[256];
   if (!where || ta_quiet || !ta_c_types)
     return;
-  snprintf(line, sizeof line, "%s\t%d\t%d\tCallNone\t%s#0\tvoid\n", ta_basename_of(ta_files[where->file]),
-           where->line, where->col, callee);
+  snprintf(line, sizeof line, "%s\t%d\t%d\tCallNone\t%s#0%s%s\tvoid\n", ta_basename_of(ta_files[where->file]),
+           where->line, where->col, callee, ta_cur_fn_name ? "@" : "", ta_cur_fn_name ? ta_cur_fn_name : "");
   ta_put(b, line);
 }
 
@@ -15352,7 +15387,7 @@ static PMap *g_pm;
 static size_t g_npm, g_cpm;
 
 typedef struct {
-  char *callee, *file, *type;
+  char *callee, *file, *type, *fn; /* fn: the function whose body holds the call, or NULL */
   int line, idx;
 } CRow;
 
@@ -15576,6 +15611,7 @@ static PFn *probe_find(PFn *f, size_t nf, size_t id) {
 }
 
 /* the calls to the dispatch symbols in the file base, in order: each argument's type as the analyzer reads it */
+/* The call rows of the file base, or with base NULL the rows of calls in a function body, from any file */
 static CRow *call_rows(const char *rows_path, const char *base, size_t *nout) {
   size_t n = 0, i, c = 0, nr = 0;
   char **rows = lines_of(rows_path, &n);
@@ -15585,10 +15621,13 @@ static CRow *call_rows(const char *rows_path, const char *base, size_t *nout) {
     int line;
     CRow x;
     if (!row_split(rows[i], &file, &nm, &ty, &line, &kind) ||
-        (strcmp(kind, "CallArg") && strcmp(kind, "CallNone")) || strcmp(file, base))
+        (strcmp(kind, "CallArg") && strcmp(kind, "CallNone")) || (base && strcmp(file, base)))
       continue;
     hash = strrchr(nm, '#');
     if (!hash)
+      continue;
+    x.fn = strchr(hash, '@') ? xstrdup(strchr(hash, '@') + 1) : NULL;
+    if (!base && !x.fn)
       continue;
     x.file = xstrdup(file);
     x.line = line;
@@ -15753,7 +15792,7 @@ static int instance_exists(const Mod *ms, size_t n, const char *tmpl, char **arg
  * parameter that names it: a value of type T gives T's type, and a parameter of another template's instance,
  * struct vec(T), gives the arguments of the instance the argument's type is. */
 static void request_instance(const Mod *ms, size_t n, const char *callee, char **args, size_t na,
-                             const char *file, int line) {
+                             const char *file, int line, const char *owner) {
   size_t t;
   for (t = 0; t < g_ndfn; t++) {
     const DFn *it = &g_dfn[t];
@@ -15867,15 +15906,16 @@ static void request_instance(const Mod *ms, size_t n, const char *callee, char *
         int dup = 0;
         for (r = 0; r < g_nireq && !dup; r++) {
           size_t x2;
-          dup = !strcmp(g_ireq[r].tmpl, it->tmpl) && !strcmp(g_ireq[r].file, file) &&
-                g_ireq[r].nargs == own_n;
+          dup = !strcmp(g_ireq[r].tmpl, it->tmpl) && !strcmp(g_ireq[r].file, file ? file : "") &&
+                !strcmp(g_ireq[r].owner, owner ? owner : "") && g_ireq[r].nargs == own_n;
           for (x2 = 0; dup && x2 < own_n; x2++)
             dup = !strcmp(g_ireq[r].args[x2], own[x2]);
         }
         if (!dup) {
           InstReq rq;
           rq.tmpl = xstrdup(it->tmpl);
-          rq.file = xstrdup(file);
+          rq.file = xstrdup(file ? file : "");
+          rq.owner = xstrdup(owner ? owner : "");
           rq.args = own;
           rq.nargs = rq.cargs = own_n;
           rq.line = line;
@@ -15903,9 +15943,72 @@ static void write_inst_requests(const char *path) {
     fprintf(f, "@inst\t%s\t", g_ireq[r].tmpl);
     for (a = 0; a < g_ireq[r].nargs; a++)
       fprintf(f, "%s%s", a ? "," : "", g_ireq[r].args[a]);
-    fprintf(f, "\t%s\t%d\n", g_ireq[r].file, g_ireq[r].line);
+    fprintf(f, "\t%s\t%d\t%s\n", g_ireq[r].file, g_ireq[r].line, g_ireq[r].owner);
   }
   fclose(f);
+}
+
+/* The instance bodies: the header's functions, typed like a caller. A dispatch call in an instance's body needs
+ * the instances its argument types name, as a call in a file does, and the body's instance is the owner. */
+static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
+  Buf cp = {0}, ip = {0}, rp = {0}, sb = {0};
+  CRow *cr;
+  size_t nr = 0, x = 0;
+  size_t nimp = 0, k2;
+  if (!g_ndn)
+    return;
+  /* the instance code is in the header under its template's import, so the file imports every module that
+   * isn't an instance; a file that would name more than CMOD_IMPORT_MAX can't, and its bodies aren't typed */
+  for (k2 = 0; k2 < n; k2++)
+    if (!ms[k2].is_inst && ms[k2].modname)
+      nimp++;
+  if (nimp == 0 || nimp > CMOD_IMPORT_MAX)
+    return;
+  bfmt(&cp, "%s/bodies.c", dir);
+  bputs(&sb, "#define module automod_bodies\n#define import (");
+  for (k2 = 0, nimp = 0; k2 < n; k2++)
+    if (!ms[k2].is_inst && ms[k2].modname) {
+      bfmt(&sb, "%s%s", nimp ? ", " : "", ms[k2].modname);
+      nimp++;
+    }
+  bputs(&sb, ")\n#include \"mod.h\"\n");
+  write_str(cp.p, &sb);
+  free(sb.p);
+  bfmt(&ip, "%s/bodies.i", dir);
+  bfmt(&rp, "%s/bodies.rows", dir);
+  if (preprocess_for_types(cp.p, ip.p, dir, dir) != 0)
+    die("the system preprocessor failed on the instance bodies", dir);
+  if (run_decls(ip.p, rp.p) != 0)
+    die("the type analyzer failed on the instance bodies", dir);
+  cr = call_rows(rp.p, NULL, &nr);
+  while (x < nr) {
+    size_t y, na, j, k, owner = n;
+    int disp = 0;
+    char **args;
+    for (y = x + 1; y < nr && cr[y].idx != 0; y++)
+      ;
+    na = y - x;
+    if (cr[x].idx == 0) {
+      for (k = 0; k < g_ndn && !disp; k++)
+        disp = !strcmp(g_dnames[k], cr[x].callee);
+      for (k = 0; k < n && owner == n; k++) {
+        size_t f;
+        if (!ms[k].is_inst)
+          continue;
+        for (f = 0; f < ms[k].nit && owner == n; f++)
+          if (ms[k].it[f].name && !strcmp(ms[k].it[f].name, cr[x].fn))
+            owner = k;
+      }
+      if (disp && owner < n) {
+        args = xrealloc(NULL, (na ? na : 1) * sizeof *args);
+        for (j = 0; j < na; j++)
+          args[j] = cr[x + j].type;
+        request_instance(ms, n, cr[x].callee, args, na, NULL, cr[x].line, ms[owner].ispec);
+        free(args);
+      }
+    }
+    x = y;
+  }
 }
 
 /* the types pass: runs in the child. Writes the tuples to tpath, or fails at a call it can't type */
@@ -15967,6 +16070,7 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
   npm = npf;
   free(body.p);
   memset(&body, 0, sizeof body);
+  infer_bodies(ms, n, dir);
   /* each caller's calls to the dispatch symbols, matched to the probes */
   for (k = 0; k < n; k++) {
     Buf cp = {0}, ip = {0}, rp = {0};
@@ -16036,7 +16140,7 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
           if (dispatch_is(g_mi[mx].name, cr[x].callee))
             isman = 1;
         if (!isman) {
-          request_instance(ms, n, cr[x].callee, args, na, ms[k].path, cr[x].line);
+          request_instance(ms, n, cr[x].callee, args, na, ms[k].path, cr[x].line, NULL);
           free(args);
           x = y;
           continue;

@@ -76,7 +76,7 @@ The hub forks before its own build. The child builds the project up to the heade
 3. Each call's argument types are matched to the probes: the owner's parameters pick the instance, and the placeholders take the own types, by unification.
 4. Every tuple, the explicit ones and the inferred, is probed again with its types spelled, so the dispatch table has the C type of each parameter.
 
-The child writes the tuples to `.automod/types/tuples.txt`. The parent reads them as explicit tuples, so their copies are made like any other, and the dispatch symbol selects among them. The types pass runs a second build of the project, which is why a dispatch project takes longer to build. A project with dispatch off doesn't run it. Only POSIX systems run the types pass.
+The child writes the tuples to `.automod/types/tuples.txt`, with the instances the dispatch calls need as `@inst` lines: the calling file's call names a type, and an instance body's call names the instance that owns the body. The header's bodies are typed too, and the types pass repeats: each round starts from the same modules, makes the instances the last round asked for, and asks again, until a round asks for nothing new. Each round's header declares the dispatch names before its code, so a body's calls are typed. The parent reads them as explicit tuples, so their copies are made like any other, and the dispatch symbol selects among them. The types pass runs a second build of the project, which is why a dispatch project takes longer to build. A project with dispatch off doesn't run it. Only POSIX systems run the types pass.
 
 ## Functors: composition by substitution
 
