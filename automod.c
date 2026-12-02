@@ -4014,23 +4014,73 @@ static int is_functor(const Mod *m) {
   return 0;
 }
 
-static int in_list_c(const char **v, size_t n, const char *s) {
+/* The modules f sees: its imports, then what those export, transitively. The first
+ * f->nimp are its imports, as written. */
+/* A set of names: open addressing over the strings' hashes, for the membership tests of the name lists */
+typedef struct {
+  const char **slot;
+  size_t cap, cnt;
+} NameSet;
+
+static uint64_t nameset_hash(const char *s) {
+  return fnv_add(1469598103934665603ULL, s, strlen(s));
+}
+
+static int nameset_has(const NameSet *ns, const char *s) {
   size_t i;
-  for (i = 0; i < n; i++)
-    if (!strcmp(v[i], s))
+  if (!ns->cap)
+    return 0;
+  i = (size_t)(nameset_hash(s) & (ns->cap - 1));
+  while (ns->slot[i]) {
+    if (!strcmp(ns->slot[i], s))
       return 1;
+    i = (i + 1) & (ns->cap - 1);
+  }
   return 0;
 }
 
-/* The modules f sees: its imports, then what those export, transitively. The first
- * f->nimp are its imports, as written. */
+static void nameset_add(NameSet *ns, const char *s) {
+  size_t i;
+  if (2 * (ns->cnt + 1) > ns->cap) {
+    NameSet nn;
+    size_t k;
+    nn.cap = ns->cap ? 2 * ns->cap : 64;
+    nn.slot = calloc(nn.cap, sizeof *nn.slot);
+    nn.cnt = 0;
+    if (!nn.slot)
+      die("out of memory", NULL);
+    for (k = 0; k < ns->cap; k++)
+      if (ns->slot[k]) {
+        i = (size_t)(nameset_hash(ns->slot[k]) & (nn.cap - 1));
+        while (nn.slot[i])
+          i = (i + 1) & (nn.cap - 1);
+        nn.slot[i] = ns->slot[k];
+        nn.cnt++;
+      }
+    free(ns->slot);
+    *ns = nn;
+  }
+  if (nameset_has(ns, s))
+    return;
+  i = (size_t)(nameset_hash(s) & (ns->cap - 1));
+  while (ns->slot[i])
+    i = (i + 1) & (ns->cap - 1);
+  ns->slot[i] = s;
+  ns->cnt++;
+}
+
 static const char **visible_names(const Mod *ms, size_t n, const Mod *f, size_t *cnt) {
   const char **v = NULL;
   size_t *ex = NULL, nex = 0, cex = 0;
   size_t c = 0, p, x, k;
+  NameSet seen = {NULL, 0, 0};
   *cnt = 0;
-  for (k = 0; k < f->nimp; k++)
-    PUSH(v, *cnt, c, f->imp[k]);
+  for (k = 0; k < f->nimp; k++) {
+    if (!nameset_has(&seen, f->imp[k])) {
+      PUSH(v, *cnt, c, f->imp[k]);
+      nameset_add(&seen, f->imp[k]);
+    }
+  }
   /* only the modules that export anything can add names: a template's instances can be
    * many, and each of them is a visible name, so this scan must not go over every module */
   for (x = 0; x < n; x++)
@@ -4042,10 +4092,14 @@ static const char **visible_names(const Mod *ms, size_t n, const Mod *f, size_t 
       size_t j;
       if (strcmp(e->modname, v[p]))
         continue;
-      for (j = 0; j < e->nexp; j++)
-        if (!in_list_c(v, *cnt, e->exp[j]))
+      for (j = 0; j < e->nexp; j++) {
+        if (!nameset_has(&seen, e->exp[j])) {
           PUSH(v, *cnt, c, e->exp[j]);
+          nameset_add(&seen, e->exp[j]);
+        }
+      }
     }
+  free(seen.slot);
   free(ex);
   return v;
 }
@@ -7020,18 +7074,6 @@ static void uses_add(Uses *u, size_t x) {
   PUSH(u->v, u->n, u->c, x);
 }
 
-static int uses_has(const Uses *u, size_t x) {
-  size_t lo = 0, hi = u->n;
-  while (lo < hi) {
-    size_t mid = lo + (hi - lo) / 2;
-    if (u->v[mid] < x)
-      lo = mid + 1;
-    else
-      hi = mid;
-  }
-  return lo < u->n && u->v[lo] == x;
-}
-
 typedef struct {
   const char *key;
   size_t idx;
@@ -7136,9 +7178,6 @@ static void uses_free(Uses *all, size_t n) {
   free(all);
 }
 
-/* The instances module i sees, in index order: those it imports by template or by
- * name, and those a module it imports has in its public API. Each module is looked up
- * directly, so the list costs the imports, not every instance. */
 /* The modules being sorted by template name, for inst_by_tmpl's comparison. */
 static const Mod *sort_mods;
 
@@ -7158,13 +7197,15 @@ static size_t *inst_by_tmpl(const Mod *ms, size_t n, size_t *nt) {
   return v;
 }
 
-static size_t *sees_build(const Mod *ms, size_t n, const Uses *uses, const size_t *byt,
-                          size_t nt, const Mod *i, size_t *cnt) {
+/* The instances that module i sees through the modules it imports: each imported module's
+ * uses that are instances, and an imported instance itself, in index order. A template's
+ * instances are not listed here: module_deps stands for their group by one entry. */
+static size_t *sees_build(const Mod *ms, size_t n, const Uses *uses, const Mod *i, size_t *cnt) {
   size_t *v = NULL, c = 0, k, j;
   *cnt = 0;
   for (k = 0; k < i->nimp; k++) {
     const char *imp = i->imp[k];
-    size_t x, lo = 0, hi = nt;
+    size_t x;
     for (x = name_lower(ms, n, imp); x < n && !strcmp(mod_name(&ms[x]), imp); x++) {
       for (j = 0; j < uses[x].n; j++)
         if (ms[uses[x].v[j]].is_inst)
@@ -7172,15 +7213,6 @@ static size_t *sees_build(const Mod *ms, size_t n, const Uses *uses, const size_
       if (ms[x].is_inst)
         PUSH(v, *cnt, c, x);
     }
-    while (lo < hi) {
-      size_t mid = lo + (hi - lo) / 2;
-      if (strcmp(ms[byt[mid]].tmpl, imp) < 0)
-        lo = mid + 1;
-      else
-        hi = mid;
-    }
-    for (j = lo; j < nt && !strcmp(ms[byt[j]].tmpl, imp); j++)
-      PUSH(v, *cnt, c, byt[j]);
   }
   qsort(v, *cnt, sizeof *v, uint_cmp);
   {
@@ -7480,8 +7512,10 @@ static void emit_prefix(Buf *h, const Mod *ms, const Op *op, const DInst *di, co
   free(args.p);
 }
 
-static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t first, const char *name,
-                    int depth);
+typedef struct GateCtx GateCtx;
+static void gate_of(Buf *g, const GateCtx *cx, const char *name, int depth);
+static GateCtx *gate_ctx_new(const Mod *ms, const Uses *uses, size_t n, size_t first);
+static void gate_ctx_free(GateCtx *cx);
 static void type_excl(Buf *g, const Mod *ms, size_t n, size_t gi);
 
 /* the types pass's forwarders, written after its declarations: a forwarder would expand int NAME_(); */
@@ -7518,6 +7552,7 @@ static void dtab_add(const Op *op, const DInst *di, size_t k) {
 }
 
 static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, size_t first) {
+  GateCtx *gcx = gate_ctx_new(ms, uses, n, first);
   size_t i, j, k;
   /* the types pass's header has the configuration's macros, but no dispatch symbols: the types are read from calls */
   if (g_dispatch == DISP_OFF)
@@ -7628,7 +7663,7 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
           size_t kk = kset[c2];
           Buf gate = {0};
           char *fn = di[kk].fn;
-          gate_of(&gate, ms, uses, n, first, ms[kk].modname, 0);
+          gate_of(&gate, gcx, ms[kk].modname, 0);
           type_excl(&gate, ms, n, kk);
           bfmt(h, "#if %s\n", gate.p);
           dispatch_proto(&ms[kk], fn, h, g_templates == TPL_INLINE);
@@ -7683,6 +7718,7 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
       free(args.p);
     }
   }
+  gate_ctx_free(gcx);
 }
 
 /* whether the first line of the file at path contains needle */
@@ -7893,67 +7929,191 @@ static void type_excl(Buf *g, const Mod *ms, size_t n, size_t gi) {
   *g = out;
 }
 
-static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t first,
-                    const char *name, int depth) {
-  size_t x, k;
+/* The indexes gate_of reads, built once for a header's sections: the modules of each name (ms is sorted by name), the
+ * modules that export each name, the instances that import each name, and the modules that use each module. Each list
+ * is in module order, so a gate names its modules in the order a scan of ms would find them. */
+typedef struct {
+  const char *key;
+  size_t v;
+} GateKV;
+typedef struct {
+  GateKV *e;
+  size_t n, c;
+} GateIdx;
+
+struct GateCtx {
+  const Mod *ms;
+  const Uses *uses;
+  size_t n, first;
+  GateIdx exporters; /* exported name -> the module (not an instance, with a name) that exports it */
+  GateIdx importers; /* imported name -> the instance that imports it */
+  size_t *uoff, *ulist; /* the users of module x: ulist[uoff[x] .. uoff[x + 1]) */
+};
+
+static int gate_kv_cmp(const void *a, const void *b) {
+  const GateKV *x = a, *y = b;
+  int c = strcmp(x->key, y->key);
+  if (c)
+    return c;
+  return x->v < y->v ? -1 : x->v > y->v;
+}
+
+static void gate_idx_sort(GateIdx *ix) {
+  size_t k, w = 0;
+  qsort(ix->e, ix->n, sizeof *ix->e, gate_kv_cmp);
+  for (k = 0; k < ix->n; k++)
+    if (w == 0 || strcmp(ix->e[w - 1].key, ix->e[k].key) || ix->e[w - 1].v != ix->e[k].v)
+      ix->e[w++] = ix->e[k];
+  ix->n = w;
+}
+
+static void gate_idx_add(GateIdx *ix, const char *key, size_t v) {
+  GateKV kv;
+  kv.key = key;
+  kv.v = v;
+  PUSH(ix->e, ix->n, ix->c, kv);
+}
+
+/* the range [lo, hi) of entries of ix whose key is name */
+static void gate_idx_range(const GateIdx *ix, const char *name, size_t *lo, size_t *hi) {
+  size_t a = 0, b = ix->n;
+  while (a < b) {
+    size_t mid = a + (b - a) / 2;
+    if (strcmp(ix->e[mid].key, name) < 0)
+      a = mid + 1;
+    else
+      b = mid;
+  }
+  *lo = a;
+  while (a < ix->n && !strcmp(ix->e[a].key, name))
+    a++;
+  *hi = a;
+}
+
+/* The range [lo, hi) of the modules in ms[first..n) named name: ms is sorted by name. */
+static void gate_name_range(const Mod *ms, size_t first, size_t n, const char *name, size_t *lo, size_t *hi) {
+  size_t a = first, b = n;
+  while (a < b) {
+    size_t mid = a + (b - a) / 2;
+    if (strcmp(ms[mid].modname ? ms[mid].modname : "", name) < 0)
+      a = mid + 1;
+    else
+      b = mid;
+  }
+  *lo = a;
+  while (a < n && ms[a].modname && !strcmp(ms[a].modname, name))
+    a++;
+  *hi = a;
+}
+
+static GateCtx *gate_ctx_new(const Mod *ms, const Uses *uses, size_t n, size_t first) {
+  GateCtx *cx = calloc(1, sizeof *cx);
+  size_t x, k, i, *cnt;
+  if (!cx)
+    die("out of memory", NULL);
+  cx->ms = ms;
+  cx->uses = uses;
+  cx->n = n;
+  cx->first = first;
+  for (k = first; k < n; k++) {
+    if (!ms[k].is_inst && ms[k].modname)
+      for (i = 0; i < ms[k].nexp; i++)
+        gate_idx_add(&cx->exporters, ms[k].exp[i], k);
+    if (ms[k].is_inst && ms[k].modname)
+      for (i = 0; i < ms[k].nimp; i++)
+        gate_idx_add(&cx->importers, ms[k].imp[i], k);
+  }
+  gate_idx_sort(&cx->exporters);
+  gate_idx_sort(&cx->importers);
+  /* the users: uses[k] lists the modules k uses, so each use puts k on its module's list, in k order */
+  cnt = calloc(n + 1, sizeof *cnt);
+  cx->uoff = calloc(n + 1, sizeof *cx->uoff);
+  if (!cnt || !cx->uoff)
+    die("out of memory", NULL);
+  for (k = first; k < n; k++)
+    for (i = 0; i < uses[k].n; i++)
+      cnt[uses[k].v[i]]++;
+  for (x = 0; x < n; x++)
+    cx->uoff[x + 1] = cx->uoff[x] + cnt[x];
+  cx->ulist = calloc(cx->uoff[n] ? cx->uoff[n] : 1, sizeof *cx->ulist);
+  if (!cx->ulist)
+    die("out of memory", NULL);
+  for (x = 0; x < n; x++)
+    cnt[x] = 0;
+  for (k = first; k < n; k++)
+    for (i = 0; i < uses[k].n; i++) {
+      size_t u = uses[k].v[i];
+      cx->ulist[cx->uoff[u] + cnt[u]++] = k;
+    }
+  free(cnt);
+  return cx;
+}
+
+static void gate_ctx_free(GateCtx *cx) {
+  if (!cx)
+    return;
+  free(cx->exporters.e);
+  free(cx->importers.e);
+  free(cx->uoff);
+  free(cx->ulist);
+  free(cx);
+}
+
+/* The gate of the module named name: the files that see it, as a condition on CMOD_THIS and import. The modules the
+ * gate names are the ones that import it, and the ones that export a template it instantiates, in module order. */
+static void gate_of(Buf *g, const GateCtx *cx, const char *name, int depth) {
+  const Mod *ms = cx->ms;
+  size_t n = cx->n, first = cx->first, x, k, hi, mlo, mhi;
+  gate_name_range(ms, first, n, name, &mlo, &mhi);
   bfmt(g, "CMOD_EQ(CMOD_THIS, %s) || CMOD_HAS(%s, %s)", name, name, g_iname);
-  for (x = first; x < n; x++)
-    if (ms[x].pkg && ms[x].modname && !strcmp(ms[x].modname, name)) {
+  for (x = mlo; x < mhi; x++)
+    if (ms[x].pkg) {
       bfmt(g, " || CMOD_HAS(CMOD_PKG_%s, %s)", ms[x].pkg, g_iname);
       break;
     }
-  for (x = first; x < n; x++) {
-    if (!ms[x].is_inst || !ms[x].modname || strcmp(ms[x].modname, name))
+  for (x = mlo; x < mhi; x++) {
+    if (!ms[x].is_inst)
       continue;
     bfmt(g, " || CMOD_HAS(%s, %s)", ms[x].towner ? ms[x].towner : ms[x].tmpl, g_iname);
-    for (k = first; k < n; k++)
-      if (k != x && uses_has(&uses[k], x))
-        bfmt(g, " || CMOD_HAS(%s, %s)", ms[k].modname, g_iname);
+    for (k = cx->uoff[x]; k < cx->uoff[x + 1]; k++)
+      if (cx->ulist[k] != x)
+        bfmt(g, " || CMOD_HAS(%s, %s)", ms[cx->ulist[k]].modname, g_iname);
   }
   if (depth >= 8)
     return;
-  for (x = first; x < n; x++) {
-    if (!ms[x].is_inst || !ms[x].modname || strcmp(ms[x].modname, name))
+  for (x = mlo; x < mhi; x++) {
+    size_t e, elo, ehi;
+    if (!ms[x].is_inst)
       continue;
-    for (k = first; k < n; k++) {
-      size_t i;
-      if (ms[k].is_inst || !ms[k].modname)
-        continue;
-      for (i = 0; i < ms[k].nexp; i++)
-        if (!strcmp(ms[k].exp[i], ms[x].tmpl)) {
-          Buf sub = {0};
-          gate_of(&sub, ms, uses, n, first, ms[k].modname, depth + 1);
-          bfmt(g, " || (%s)", sub.p);
-          free(sub.p);
-          break;
-        }
+    gate_idx_range(&cx->exporters, ms[x].tmpl, &elo, &ehi);
+    for (e = elo; e < ehi; e++) {
+      Buf sub = {0};
+      gate_of(&sub, cx, ms[cx->exporters.e[e].v].modname, depth + 1);
+      bfmt(g, " || (%s)", sub.p);
+      free(sub.p);
     }
   }
-  for (x = first; x < n; x++) {
-    size_t i;
-    if (!ms[x].is_inst || !ms[x].modname || !strcmp(ms[x].modname, name))
+  /* the instances that import name, other than name's own */
+  gate_idx_range(&cx->importers, name, &k, &hi);
+  for (; k < hi; k++) {
+    size_t v = cx->importers.e[k].v;
+    Buf sub = {0};
+    if (!ms[v].modname || !strcmp(ms[v].modname, name))
       continue;
-    for (i = 0; i < ms[x].nimp; i++)
-      if (!strcmp(ms[x].imp[i], name)) {
-        Buf sub = {0};
-        gate_of(&sub, ms, uses, n, first, ms[x].modname, depth + 1);
-        bfmt(g, " || (%s)", sub.p);
-        free(sub.p);
-        break;
-      }
+    gate_of(&sub, cx, ms[v].modname, depth + 1);
+    bfmt(g, " || (%s)", sub.p);
+    free(sub.p);
   }
-  for (x = first; x < n; x++) {
-    size_t i;
-    if (ms[x].is_inst || !ms[x].modname || !strcmp(ms[x].modname, name))
+  /* the modules that export name, other than name's own */
+  gate_idx_range(&cx->exporters, name, &k, &hi);
+  for (; k < hi; k++) {
+    size_t v = cx->exporters.e[k].v;
+    Buf sub = {0};
+    if (!ms[v].modname || !strcmp(ms[v].modname, name))
       continue;
-    for (i = 0; i < ms[x].nexp; i++)
-      if (!strcmp(ms[x].exp[i], name)) {
-        Buf sub = {0};
-        gate_of(&sub, ms, uses, n, first, ms[x].modname, depth + 1);
-        bfmt(g, " || (%s)", sub.p);
-        free(sub.p);
-        break;
-      }
+    gate_of(&sub, cx, ms[v].modname, depth + 1);
+    bfmt(g, " || (%s)", sub.p);
+    free(sub.p);
   }
 }
 
@@ -8388,15 +8548,23 @@ typedef struct {
   size_t *tsz, *psz;       /* each group's members, by name */
   size_t nt, np;
   char *tuse, *puse;       /* 1 for a group a dependency names by its stamp */
+  size_t *glo, *ghi;       /* each template group's members, as a range of byt */
+  size_t *gmin1, *gmin2;   /* each template group's two lowest members (SIZE_MAX when there are none) */
+  char *gpk;               /* 1 for a template group with a member in a package: its members are counted one by one */
 } Grp;
 
 /* the first entry of ms named as entry x is: a module and its template share a name, and count as one */
 static size_t first_of_name(const Mod *ms, size_t n, size_t x) {
-  size_t y;
-  for (y = 0; y < x && y < n; y++)
-    if (ms[y].modname && !strcmp(ms[y].modname, ms[x].modname))
-      return y;
-  return x;
+  size_t a = 0, b = x < n ? x : n;
+  const char *nm = ms[x].modname ? ms[x].modname : "";
+  while (a < b) {
+    size_t mid = a + (b - a) / 2;
+    if (strcmp(ms[mid].modname ? ms[mid].modname : "", nm) < 0)
+      a = mid + 1;
+    else
+      b = mid;
+  }
+  return a < x && ms[a].modname && !strcmp(ms[a].modname, nm) ? a : x;
 }
 
 static void group_build(Grp *G, const Mod *ms, size_t n, const size_t *byt, size_t nbyt) {
@@ -8416,15 +8584,31 @@ static void group_build(Grp *G, const Mod *ms, size_t n, const size_t *byt, size
     G->tg[x] = -1;
     G->pg[x] = -1;
   }
+  G->glo = calloc(nbyt ? nbyt : 1, sizeof *G->glo);
+  G->ghi = calloc(nbyt ? nbyt : 1, sizeof *G->ghi);
+  G->gmin1 = calloc(nbyt ? nbyt : 1, sizeof *G->gmin1);
+  G->gmin2 = calloc(nbyt ? nbyt : 1, sizeof *G->gmin2);
+  G->gpk = calloc(nbyt ? nbyt : 1, 1);
+  if (!G->glo || !G->ghi || !G->gmin1 || !G->gmin2 || !G->gpk)
+    die("out of memory", NULL);
   for (j = 0; j < nbyt; j++) {
     x = byt[j];
     if (j == 0 || strcmp(ms[byt[j - 1]].tmpl, ms[x].tmpl)) {
       G->tnm[G->nt] = ms[x].tmpl;
       G->tsz[G->nt] = 0;
+      G->glo[G->nt] = j;
+      G->gmin1[G->nt] = SIZE_MAX;
+      G->gmin2[G->nt] = SIZE_MAX;
       G->nt++;
     }
     G->tg[x] = (long)(G->nt - 1);
     G->tsz[G->nt - 1]++;
+    G->ghi[G->nt - 1] = j + 1;
+    if (x < G->gmin1[G->nt - 1]) {
+      G->gmin2[G->nt - 1] = G->gmin1[G->nt - 1];
+      G->gmin1[G->nt - 1] = x;
+    } else if (x < G->gmin2[G->nt - 1])
+      G->gmin2[G->nt - 1] = x;
   }
   for (x = 0; x < n; x++) {
     size_t p;
@@ -8441,9 +8625,17 @@ static void group_build(Grp *G, const Mod *ms, size_t n, const size_t *byt, size
     if (first_of_name(ms, n, x) == x)
       G->psz[p]++;
   }
+  for (x = 0; x < n; x++)
+    if (G->tg[x] >= 0 && G->pg[x] >= 0)
+      G->gpk[G->tg[x]] = 1;
 }
 
 static void group_free(Grp *G) {
+  free(G->glo);
+  free(G->ghi);
+  free(G->gmin1);
+  free(G->gmin2);
+  free(G->gpk);
   free(G->tg);
   free(G->pg);
   free(G->pnm);
@@ -8540,18 +8732,53 @@ static void write_stamps(const char *dir, const Mod *ms, size_t n, const Grp *G,
   free(sdir);
 }
 
+/* The template group named name, or -1: the groups are sorted by template name. */
+static long tgroup_of(const Grp *G, const char *name) {
+  size_t a = 0, b = G->nt;
+  while (a < b) {
+    size_t mid = a + (b - a) / 2;
+    int c = strcmp(G->tnm[mid], name);
+    if (c < 0)
+      a = mid + 1;
+    else if (c > 0)
+      b = mid;
+    else
+      return (long)mid;
+  }
+  return -1;
+}
+
 /* The dependencies of module i, pushed onto d: the signature or fragment of each module it
  * imports, sees, or has exported to it, and of itself. Where every member of a group (an
  * instance of a template, or a module of a package) is among them, the group's stamp
  * stands for all of them. warn reports an import no module has. The modules are kept as
  * indices in ms, one per name, so the work is in numbers, not in name comparisons. */
 static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const Uses *uses,
-                        const size_t *byt, size_t nbyt, Grp *G, size_t i, int warn) {
+                        const size_t *byt, Grp *G, size_t i, int warn) {
   size_t *nm = NULL, nnm = 0, cnm = 0, k, w, self;
   size_t *tc, *pc;
-  char *tdone, *pdone;
+  char *tdone, *pdone, *tfull;
   self = name_lower(ms, n, ms[i].modname);
   PUSH(nm, nnm, cnm, self);
+  tfull = calloc(G->nt ? G->nt : 1, 1);
+  if (!tfull)
+    die("out of memory", NULL);
+  for (k = 0; k < ms[i].nimp; k++) {
+    long t = tgroup_of(G, ms[i].imp[k]);
+    if (t < 0)
+      continue;
+    if (G->gpk[t]) {
+      size_t j;
+      for (j = G->glo[t]; j < G->ghi[t]; j++)
+        PUSH(nm, nnm, cnm, byt[j]);
+    } else {
+      tfull[t] = 1;
+      if (G->gmin1[t] != self)
+        PUSH(nm, nnm, cnm, G->gmin1[t]);
+      else if (G->gmin2[t] != SIZE_MAX)
+        PUSH(nm, nnm, cnm, G->gmin2[t]);
+    }
+  }
   for (k = 0; k < ms[i].nimp; k++) {
     size_t j = name_lower(ms, n, ms[i].imp[k]);
     if (j >= n || strcmp(mod_name(&ms[j]), ms[i].imp[k])) {
@@ -8570,7 +8797,7 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
   }
   {
     size_t *sl, nsl, q;
-    sl = sees_build(ms, n, uses, byt, nbyt, &ms[i], &nsl);
+    sl = sees_build(ms, n, uses, &ms[i], &nsl);
     for (q = 0; q < nsl; q++)
       PUSH(nm, nnm, cnm, sl[q]);
     free(sl);
@@ -8602,9 +8829,14 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
     int dup = 0;
     if (G->tg[x] >= 0)
       tc[G->tg[x]]++;
-    for (q = 0; q < k && G->pg[x] >= 0 && !dup; q++)
-      if (G->pg[nm[q]] >= 0 && !strcmp(mod_name(&ms[nm[q]]), mod_name(&ms[x])))
+    /* the modules of one name are next to each other in ms, and nm is in ms order, so the earlier entries with x's name
+     * are the ones just before x: the scan stops at the first other name, not at the start of the list */
+    for (q = k; q-- > 0 && G->pg[x] >= 0 && !dup;) {
+      if (strcmp(mod_name(&ms[nm[q]]), mod_name(&ms[x])))
+        break;
+      if (G->pg[nm[q]] >= 0)
         dup = 1;
+    }
     if (G->pg[x] >= 0 && !dup)
       pc[G->pg[x]]++;
   }
@@ -8624,7 +8856,7 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
         PUSH(d->v, d->n, d->c, stamp_file(dir, key));
         free(key);
       }
-    } else if (t >= 0 && tc[t] == G->tsz[t]) {
+    } else if (t >= 0 && (tfull[t] || tc[t] == G->tsz[t])) {
       if (!tdone[t]) {
         tdone[t] = 1;
         G->tuse[t] = 1;
@@ -8640,6 +8872,7 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
   free(pc);
   free(tdone);
   free(pdone);
+  free(tfull);
 }
 
 /* ---------- build files ---------- */
@@ -18832,6 +19065,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   char *dir = xstrdup(autodir);
   size_t first, lo, hi, i, k, p;
   Uses *uses;
+  GateCtx *gcx;
   size_t *byt, nbyt;
   uint64_t *mh; /* per ms index of a module's first entry: the hash of its signature */
   qsort(ms, n, sizeof *ms, cmp_mod);
@@ -18852,6 +19086,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
     if (!ms[first].signame)
       fprintf(stderr, "automod: warning: %s defines no '%s'; skipped\n", ms[first].path,
               g_mname);
+  gcx = gate_ctx_new(ms, uses, n, first);
   long *ug = xrealloc(NULL, (n ? n : 1) * sizeof *ug);
   size_t *useq = NULL, nuseq = 0;
   size_t ng_unity = unity_plan(ms, n, first, ug, &useq, &nuseq);
@@ -19024,7 +19259,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
         Buf fp = {0}, frag = {0}, sp = {0};
         Buf gate = {0};
         bfmt(&h, "/* ===== module %s types ===== */\n", M);
-        gate_of(&gate, ms, uses, n, first, M, 0);
+        gate_of(&gate, gcx, M, 0);
         type_excl(&gate, ms, n, GL[g]);
         bfmt(&h, "#if %s\n#ifndef CMOD_PUB_%s\n#define CMOD_PUB_%s\n", gate.p, M, M);
         free(gate.p);
@@ -19058,7 +19293,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
         const char *M = ms[GL[g]].modname;
         Buf fp = {0}, frag = {0}, gate = {0};
         bfmt(&h, "/* ===== module %s code ===== */\n", M);
-        gate_of(&gate, ms, uses, n, first, M, 0);
+        gate_of(&gate, gcx, M, 0);
         type_excl(&gate, ms, n, GL[g]);
         bfmt(&h, "#if %s\n#ifndef CMOD_CODE_%s\n#define CMOD_CODE_%s\n", gate.p, M, M);
         free(gate.p);
@@ -19079,7 +19314,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
       for (g = 0; g < no; g++)
         if (AB[g].n) {
           Buf gate = {0};
-          gate_of(&gate, ms, uses, n, first, ms[GL[g]].modname, 0);
+          gate_of(&gate, gcx, ms[GL[g]].modname, 0);
           bfmt(&h, "#if %s\n", gate.p);
           bput(&h, AB[g].p, AB[g].n);
           bputs(&h, "#endif\n");
@@ -19147,7 +19382,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
       e.out = ob.p;
       e.src = member_src(&ms[i], gd);
       PUSH(deps.v, deps.n, deps.c, dep_file(dir, ms[i].modname));
-      module_deps(&deps, dir, ms, n, uses, byt, nbyt, &G, i, 1);
+      module_deps(&deps, dir, ms, n, uses, byt, &G, i, 1);
       e.dep = deps.v;
       e.ndep = deps.n;
       PUSH(E.v, E.n, E.c, e);
@@ -19171,7 +19406,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
         PUSH(e.member, e.nmember, e.cmember, xstrdup(src));
         PUSH(deps.v, deps.n, deps.c, src);
         PUSH(deps.v, deps.n, deps.c, dep_file(dir, ms[i].modname));
-        module_deps(&deps, dir, ms, n, uses, byt, nbyt, &G, i, 1);
+        module_deps(&deps, dir, ms, n, uses, byt, &G, i, 1);
       }
       e.dep = deps.v;
       e.ndep = deps.n;
@@ -19194,6 +19429,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
     free(E.v);
     free(gd);
   }
+  gate_ctx_free(gcx);
   uses_free(uses, n);
   free(byt);
   free(ug);
