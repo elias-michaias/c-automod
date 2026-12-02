@@ -28,6 +28,8 @@ MODES = [('off', 'out=mod.h\ndispatch=off\n', MODULES),
 
 
 def run(p):
+    if not harness.TYPES_PASS:
+        raise harness.Skip("needs the types pass, which runs on POSIX systems only")
     for mode, conf, order in MODES:
         q = harness.Project(harness.case('chains'), 'chains-' + mode)
         q.write('automod.conf', conf)

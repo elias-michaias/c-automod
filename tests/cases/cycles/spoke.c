@@ -1,7 +1,7 @@
 #define module spoke
 #define import (ring)
 #include "mod.h"
-#define template spoke, (T: type)
+// -- private
 #define T int
 // -- private end
 struct spoke(T) { T w; struct ring(T) *back; };

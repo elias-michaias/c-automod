@@ -14,6 +14,8 @@ MODES = [
 
 
 def run(p):
+    if not harness.TYPES_PASS:
+        raise harness.Skip("needs the types pass, which runs on POSIX systems only")
     for mode, extra, sources in MODES:
         name = f'cascade-{mode}' + ('-source' if sources else '')
         std = '-std=gnu99' if mode == 'builtin' else '-std=c11'

@@ -24,6 +24,8 @@ MODES = [('off', '-std=c11'), ('c11', '-std=c11'), ('builtin', '-std=gnu99')]
 
 
 def run(p):
+    if not harness.TYPES_PASS:
+        raise harness.Skip("needs the types pass, which runs on POSIX systems only")
     for mode, std in MODES:
         q = harness.Project(harness.case('showcase'), 'showcase-' + mode)
         q.write('automod.conf', f'out=mod.h\ndispatch={mode}\n')

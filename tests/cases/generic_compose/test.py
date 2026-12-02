@@ -53,6 +53,8 @@ int main(void) {
 
 
 def run(p):
+    if not harness.TYPES_PASS:
+        raise harness.Skip("needs the types pass, which runs on POSIX systems only")
     orders = [MODULES + ['app.c', 'run.c'], ['run.c', 'app.c'] + list(reversed(MODULES))]
     for mode, conf in MODES:
         std = '-std=gnu99' if mode == 'builtin' else '-std=gnu11'

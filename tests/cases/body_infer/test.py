@@ -14,6 +14,8 @@ MODES = [('c11', 'out=mod.h\ndispatch=c11\n', 'gnu11'),
 
 
 def run(p):
+    if not harness.TYPES_PASS:
+        raise harness.Skip("needs the types pass, which runs on POSIX systems only")
     for mode, conf, std in MODES:
         p.write('automod.conf', conf)
         for f in MODULES + ['app.c', 'run.c']:

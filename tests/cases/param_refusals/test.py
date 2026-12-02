@@ -1,5 +1,7 @@
 """Templates that must be rejected: each file below breaks one rule of templates,
-and each must fail the hub. The gen command doesn't build templates at all."""
+and each must fail the hub. The gen command doesn't build templates at all. Most of
+these rules are for the `#define template` form, which still declares a template with
+its parameter kinds; the rules for a template declared by its head are in head_refusals."""
 import harness
 
 REJECTED = [

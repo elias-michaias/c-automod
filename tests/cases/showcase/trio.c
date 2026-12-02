@@ -1,8 +1,10 @@
 #define module trio
 #include "mod.h"
-#define template trio, (T: type, U: type, V: type)
+// -- private
 #define T int
+// -- private
 #define U float
+// -- private
 #define V long
 // -- private end
 

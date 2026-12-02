@@ -2,7 +2,7 @@
 #define import (vec, option, wrap)
 #include "mod.h"
 #include "types.h" // IWYU pragma: keep
-#define template wrapped, (T: type)
+// -- private
 #define T int
 // -- private end
 

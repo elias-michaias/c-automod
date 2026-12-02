@@ -28,6 +28,8 @@ def build(p, mode):
 
 
 def run(p):
+    if not harness.TYPES_PASS:
+        raise harness.Skip("needs the types pass, which runs on POSIX systems only")
     for f in MODULES:
         p.write(f, harness.case('source_types', f).read_text())
     inline = build(p, 'inline')

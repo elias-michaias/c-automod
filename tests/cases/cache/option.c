@@ -9,7 +9,6 @@
 
 enum option_tag { OPTION_SOME, OPTION_NONE };
 
-#define template option, (T : type)
 struct option(T) {
   enum option_tag tag;
   union {

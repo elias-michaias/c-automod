@@ -1,7 +1,8 @@
 #define module pair
 #include "mod.h"
-#define template pair, (T: type, U: type)
+// -- private
 #define T int
+// -- private
 #define U float
 // -- private end
 

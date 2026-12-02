@@ -14,6 +14,10 @@ CC = os.environ.get('CC', 'cc')
 CLANG = os.environ.get('CLANG', 'clang')
 SUFFIX = '.exe' if os.name == 'nt' else ''
 
+# The types pass (which types the calls to manual functions, and the own type arguments) forks, so it runs on POSIX
+# systems only. AUTOMOD_NO_TYPES_PASS=1 turns it off here too, as Windows has it, to check the tests that need it.
+TYPES_PASS = os.name != 'nt' and not os.environ.get('AUTOMOD_NO_TYPES_PASS')
+
 # written by the hub or by a test run; a scratch copy leaves these out
 GENERATED = {'mod.h', 'mod.h.symbols', '.automod', '__pycache__'}
 

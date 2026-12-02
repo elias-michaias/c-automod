@@ -5,7 +5,6 @@
 
 // -- private
 typedef int T;   /* for the editor only: every instance replaces T */
-#define template vec, (T: type)
 
 struct vec(T) { T *items; int len, cap; };
 

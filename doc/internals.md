@@ -24,11 +24,11 @@ The trick is that it gets most of its work from C's own preprocessor, and from C
 
 ## Generics without a parser
 
-A template is a type constructor, declared inside a module as `#define template vec, (T: type)` in the file of module `vec`. It isn't a unit of its own: the module is the only unit that's imported as a namespace, and the template is a type inside it. automod doesn't parse its body. A call such as `vec(int)` makes an instance, and the instance is the template's tokens, copied, with three rewrites:
+A template is a type constructor, declared inside a module by its head, `struct vec(T)`, in the file of module `vec`. It isn't a unit of its own: the module is the only unit that's imported as a namespace, and the template is a type inside it. automod doesn't parse its body. A call such as `vec(int)` makes an instance, and the instance is the template's tokens, copied, with three rewrites:
 
 - a parameter, such as `T`, becomes its argument, `int`;
 - a name the template declares is renamed with the instance's prefix, so `vec_push` becomes `vec_int_push`, and `struct vec(T)` becomes `struct vec_int`;
-- the template's own `#define template` line, and its private defaults, are dropped. A module's other declarations go to the module's own unit, which the build compiles.
+- the template's own `#define template` line, if it has one, and its private defaults, are dropped. A module's other declarations go to the module's own unit, which the build compiles.
 
 A declaration goes to the template when it uses the template's parameter, or a name that a template declaration uses. A `#define` whose body uses the parameter, such as `#define For vec(T)`, is one of those names: when a file has one, all its declarations go to the template, since automod can't see what a macro expands to.
 

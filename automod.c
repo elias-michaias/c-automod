@@ -3195,6 +3195,12 @@ static long head_inst(Buf *o, const Inst *in, const Tok *t, size_t cnt, size_t i
 /* Writes s[0..n) with the instance's substitutions. Each token is copied with the
  * text before it, except a default line ("#define T int" for editing), which is
  * dropped and leaves only its newlines. Member names after '.' or '->' are kept. */
+static int private_marker_line(const char *s, size_t a, size_t b) {
+  while (a < b && (s[a] == ' ' || s[a] == '\t'))
+    a++;
+  return b - a == 13 && !memcmp(s + a, "// -- private", 13);
+}
+
 static void inst_text(Buf *o, const char *s, size_t n, const Inst *in) {
   size_t cnt = 0, i, pos = 0, wl;
   Tok *t = lex(s, n, &cnt);
@@ -3207,7 +3213,17 @@ static void inst_text(Buf *o, const char *s, size_t n, const Inst *in) {
     /* the template's own macro says what a call means; an instance doesn't need it */
     if (w && (name_index(in->tmpl->par, in->tmpl->npar, w, wl) >= 0 ||
               (wl == strlen(in->tmpl->modname) && !memcmp(w, in->tmpl->modname, wl)))) {
-      bput(o, s + pos, k->off - pos);
+      size_t e = k->off, ls;
+      /* the "// -- private" line above the removed define goes with it: left in, it would mark the next declaration */
+      while (e > pos && isspace((unsigned char)s[e - 1]))
+        e--;
+      for (ls = e; ls > pos && s[ls - 1] != '\n'; )
+        ls--;
+      if (e > ls && private_marker_line(s, ls, e)) {
+        bput(o, s + pos, ls - pos);
+        bput(o, s + e, k->off - e);
+      } else
+        bput(o, s + pos, k->off - pos);
       put_newlines(o, k->s, k->len);
       pos = end;
       continue;
@@ -8837,7 +8853,8 @@ static size_t count_prefix_lines(const char *path, const char *prefix) {
 static void types_pass(const char *ad) {
   Buf tp = {0};
   int round;
-  if (g_dispatch == DISP_OFF || g_infer)
+  /* the types pass is POSIX-only; AUTOMOD_NO_TYPES_PASS=1 runs without it, as Windows does, so the tests can check that */
+  if (g_dispatch == DISP_OFF || g_infer || getenv("AUTOMOD_NO_TYPES_PASS"))
     return;
   bfmt(&tp, "%s/types/tuples.txt", ad);
   for (round = 0;; round++) {

@@ -1,6 +1,5 @@
 #define module stack
 #include "mod.h" // IWYU pragma: keep
-#define template stack, (T: type)
 
 // -- private
 #define T int

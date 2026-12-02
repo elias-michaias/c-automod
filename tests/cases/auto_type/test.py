@@ -8,6 +8,8 @@ MODULES = ['option.c', 'vec.c', 'stats.c', 'data.c', 'app.c', 'run.c']
 
 
 def run(p):
+    if not harness.TYPES_PASS:
+        raise harness.Skip("needs the types pass, which runs on POSIX systems only")
     for mode, conf in [('c11', 'out=mod.h\ndispatch=c11\n'), ('builtin', 'out=mod.h\ndispatch=builtin\n')]:
         std = '-std=gnu99' if mode == 'builtin' else '-std=gnu11'
         p.write('automod.conf', conf)

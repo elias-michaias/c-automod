@@ -1,7 +1,7 @@
 #define module vec
 #include "mod.h"
 #include <stdlib.h>
-#define template vec, (T: type)
+// -- private
 #define T int
 // -- private end
 

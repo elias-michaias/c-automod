@@ -2,8 +2,9 @@
 #define import (option)
 #include "mod.h"
 #include "types.h" // IWYU pragma: keep
-#define template result, (T: type, E: type)
+// -- private
 #define T int
+// -- private
 #define E int
 // -- private end
 

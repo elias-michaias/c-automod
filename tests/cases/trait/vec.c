@@ -1,6 +1,5 @@
 #define module vec
 #include "mod.h" // IWYU pragma: keep
-#define template vec, (T: type)
 #include "trait.h" // IWYU pragma: keep
 #include "measurable.h" // IWYU pragma: keep
 

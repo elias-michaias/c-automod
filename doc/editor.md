@@ -60,7 +60,7 @@ Diagnostics come from the same build that writes the header, so they update on e
 
 clangd reads each file on its own, so a file has to be readable without the build's settings.
 
-- **Put the parameter list after a comma**, `#define template vec, (T: type)`, inside the module `vec`, as every template does. An editor's preprocessor reads that form inside the header's `#if` gates.
+- **Declare the template by its head**, `struct vec(T) {...}`, inside the module `vec`, as every template does. The header defines the head's macro, so an editor reads the file as C.
 - **Give a template's parameters a default in a private region**, as `vec` does with `#define T int`. Every instance replaces it, so the default is only for the editor. A private default can also describe any struct or union with the fields a function needs, such as `x` and `y`.
 - **A functor's parameter names are declared for its own file.** The body of `Set` reads `O_t` and `O_compare` with no placeholders.
 

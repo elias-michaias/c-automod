@@ -1,6 +1,5 @@
 #define module option
 #include "mod.h"
-#define template option, (T: type)
 
 // -- private
 #define T int

@@ -21,6 +21,8 @@ def build(p, name):
 
 
 def run(p):
+    if not harness.TYPES_PASS:
+        raise harness.Skip("needs the types pass, which runs on POSIX systems only")
     p.write('automod.conf', 'out=mod.h\ndispatch=c11\n')
     for f in MODULES:
         p.write(f, harness.case('cache', f).read_text())

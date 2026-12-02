@@ -3,7 +3,7 @@
 #include "mod.h"
 #include "types.h" // IWYU pragma: keep
 #include <stdlib.h>
-#define template stack, (T: type)
+// -- private
 #define T int
 // -- private end
 

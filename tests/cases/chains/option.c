@@ -1,7 +1,7 @@
 #define module option
 #include "mod.h"
 #include "types.h" // IWYU pragma: keep
-#define template option, (T: type)
+// -- private
 #define T int
 // -- private end
 

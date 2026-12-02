@@ -1,6 +1,5 @@
 #define module vec
 #include "mod.h" // IWYU pragma: keep
-#define template vec, (t: type)
 // -- private begin
 #define t int   /* for the editor only: every instance replaces t */
 // -- private end

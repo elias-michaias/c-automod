@@ -2,7 +2,7 @@
 #define import (option)
 #include "mod.h"
 #include <stdlib.h>
-#define template list, (T: type)
+// -- private
 #define T int
 // -- private end
 

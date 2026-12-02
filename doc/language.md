@@ -91,7 +91,7 @@ Redefining a typedef with a different type is an error in every mode, reported b
 
 ## Templates
 
-A template is a type constructor, and it lives inside a module: in the file of module `vec`, the declaration `struct vec(T) {...}` declares the template `vec(T)`. The parameters come from the declaration, so no `#define template` line is needed. Importing `vec` gives the importing file `vec(int)` and `vec(cstr)`. Importing `vec` gives the importing file `vec(int)` and `vec(cstr)`. `vec` alone is not a type. `vec(int)` is a type, with its own functions, and `vec(cstr)` is another. One definition gives you a family of fully typed instances: `vec(int)` and `vec(cstr)` are separate types with their own functions, all generated into `mod.h`.
+A template is a type constructor, and it lives inside a module: in the file of module `vec`, the declaration `struct vec(T) {...}` declares the template `vec(T)`. The parameters come from the declaration, so no `#define template` line is needed. Importing `vec` gives the importing file `vec(int)` and `vec(cstr)`. `vec` alone is not a type. `vec(int)` is a type, with its own functions, and `vec(cstr)` is another. One definition gives you a family of fully typed instances: `vec(int)` and `vec(cstr)` are separate types with their own functions, all generated into `mod.h`.
 
 ### Defining one
 
@@ -103,7 +103,6 @@ A template is a type constructor, and it lives inside a module: in the file of m
 
 // -- private
 typedef int T;   /* for the editor only: every instance replaces T */
-#define template vec, (T: type)
 
 struct vec(T) { T *items; int len, cap; };
 
@@ -189,17 +188,16 @@ A type no argument names is written first, in the call's explicit list, and the 
 
 ### Several parameters
 
-`#define template box, (T: type, U: type)` takes two arguments: `box(int, float)` is `box_int_float`. Names that would collide, such as `box(a_b, c)` and `box(a, b_c)`, are an error.
+`struct box(T, U)` takes two arguments: `box(int, float)` is `box_int_float`. Names that would collide, such as `box(a_b, c)` and `box(a, b_c)`, are an error.
 
 ### Higher-kinded parameters
 
-A parameter can be a template, so one module works with any type constructor. In `#define template user, (f: type)`, the body applies the parameter to a type: `f(int)` is the constructor's instance for `int`. `user(option)` then holds `option_int`, and `user(result)` holds `result_int`:
+A parameter can be a template, so one module works with any type constructor. In `struct user(f)`, the body applies the parameter to a type: `f(int)` is the constructor's instance for `int`. `user(option)` then holds `option_int`, and `user(result)` holds `result_int`:
 
 ```c
 /* user.c */
 #define module user
 #include "mod.h"
-#define template user, (f: type)
 
 struct user(f) { int filled; f(int) value; };
 void user_fill(f)(struct user(f) *s, f(int) v) { s->filled = 1; s->value = v; }
@@ -227,7 +225,6 @@ A function whose head uses one of the template's parameters names the parameters
 #include "mod.h"
 // -- private
 typedef int T;
-#define template vec, (T: type)
 struct vec(T) { T items[8]; int len; };
 struct vec(T) vec_new(T)(void) { vec(T) v = {{0}, 0}; return v; }
 int vec_push(T)(vec(T) *v, T x) { /* ... */ return 1; }
@@ -275,7 +272,6 @@ A template can be a member of a module, declared in the module's file. Importing
 #include "mod.h"
 // -- private
 typedef int T;                       /* the editor's default for T */
-#define template vec, (T: type)
 struct vec(T) { T items[8]; int len; };
 int vec_push(vec(T) *v, T x) { /* ... */ return 1; }
 int vec_banner(void) { return 42; }  /* an ordinary member of the module */

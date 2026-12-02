@@ -2,7 +2,7 @@
 #include "mod.h"
 #include <stdlib.h>
 #include "types.h" // IWYU pragma: keep
-#define template node, (T: type)
+// -- private
 #define T int
 // -- private end
 

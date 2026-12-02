@@ -72,7 +72,7 @@ The order doesn't matter, either way. The hub takes the files in any order, and 
 
 ### Generic modules
 
-`vec` is a module, and it holds a template, `vec(T)`: one definition that becomes a vector of any type. `vec(int)` and `vec(double)` are two instances with their own code, and each call names its type: `vec_push(int)` is the instance for `int`. The `// -- private` line gives the editor a placeholder type, which every instance replaces.
+`vec` is a module, and it holds a template, `vec(T)`: one definition that becomes a vector of any type. automod finds the template from its head, `struct vec(T)`, so no declaration is needed. `vec(int)` and `vec(double)` are two instances with their own code, and each call names its type: `vec_push(int)` is the instance for `int`. The `// -- private` line gives the editor a placeholder type, which every instance replaces.
 
 ```c
 /* vec.c */
@@ -82,7 +82,6 @@ The order doesn't matter, either way. The hub takes the files in any order, and 
 
 // -- private
 typedef int T;   /* for the editor only: every instance replaces T */
-#define template vec, (T: type)
 
 struct vec(T) { T *items; int len, cap; };
 

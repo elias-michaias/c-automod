@@ -7,7 +7,6 @@ typedef int T;
 // -- private
 typedef int U;
 
-#define template option, (T : type)
 struct option(T) {
   int has;
   T value;
