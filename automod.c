@@ -533,6 +533,7 @@ typedef struct {
   char **args;
   size_t nargs;
   size_t file; /* the module that writes the tuple, and the line */
+  char *path;  /* the module's path: the index moves when the modules are sorted */
   int line;
   char **canon; /* the C type of each parameter of the copy's function, as the analyzer types it */
   size_t ncanon, ccanon;
@@ -577,6 +578,7 @@ static size_t g_npend, g_cpend;
 static char **g_pend_paths; /* the callers the last round left a call pending in */
 static size_t g_npend_paths, g_cpend_paths;
 static size_t g_loaded_ireq; /* the instance requests the round started with */
+static size_t g_newtup;      /* the tuples this round matched that the tuples file didn't already name */
 /* a template's function that dispatches, as the types pass needs it: the templates are dropped after the
  * expansion, so their functions are kept here */
 typedef struct {
@@ -3838,7 +3840,7 @@ static Buf g_xmacro; /* NAME(T) macros of the templates, written at the top of t
  * project's files before the templates are expanded: each tuple makes one copy of the function
  * in every owner instance. */
 
-static void xtup_add(const char *name, char **args, size_t nargs, size_t file, int line) {
+static void xtup_add(const char *name, char **args, size_t nargs, size_t file, const char *path, int line) {
   size_t k, v;
   for (k = 0; k < g_nxtup; k++) {
     int same = !strcmp(g_xtup[k].name, name) && g_xtup[k].nargs == nargs;
@@ -3851,6 +3853,7 @@ static void xtup_add(const char *name, char **args, size_t nargs, size_t file, i
     XTup x;
     x.name = xstrdup(name);
     x.file = file;
+    x.path = xstrdup(path ? path : "");
     x.line = line;
     x.nargs = nargs;
     x.canon = NULL;
@@ -3935,7 +3938,7 @@ static void load_tuples(const char *path, const Mod *ms, size_t n) {
       for (i = 0; i < n; i++)
         if (!strcmp(ms[i].path, f[4]))
           file = i;
-      xtup_add(f[0], args, nargs, file, atoi(f[5]));
+      xtup_add(f[0], args, nargs, file, f[4], atoi(f[5]));
       for (x = g_nxtup; x-- > 0;)
         if (!strcmp(g_xtup[x].name, f[0]) && g_xtup[x].nargs == nargs) {
           int same = 1;
@@ -4005,7 +4008,7 @@ static void collect_xtuples(const Mod *ms, size_t n) {
       }
       if (ok && na && q + 1 < m->ntok && tp(&m->tok[q], ')') && tp(&m->tok[q + 1], '(')) {
         char *name = xstrndup(m->tok[j].s, m->tok[j].len);
-        xtup_add(name, args, na, i, m->tok[j].line);
+        xtup_add(name, args, na, i, m->path, m->tok[j].line);
         free(name);
       }
       for (v = 0; v < na; v++)
@@ -6632,6 +6635,36 @@ static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t fi
 /* the types pass's forwarders, written after its declarations: a forwarder would expand int NAME_(); */
 static Buf g_fwd;
 
+/* The candidates of the dispatch symbols, for the types pass: each one's function, and the parameter types that
+ * select it. The analyzer types a call to a dispatch symbol as the return type of the candidate its arguments
+ * select, so a value from one has the instance's type. */
+typedef struct {
+  char *name, *fn;
+  size_t ndpos;
+  size_t *dpos;
+  char **ty;
+  int *ptr;
+} DTEntry;
+static DTEntry *g_dtab;
+static size_t g_ndtab, g_cdtab;
+
+static void dtab_add(const Op *op, const DInst *di, size_t k) {
+  DTEntry en;
+  size_t x;
+  en.name = join3p(op->name, "_");
+  en.fn = xstrdup(di[k].fn);
+  en.ndpos = op->ndpos;
+  en.dpos = xrealloc(NULL, (op->ndpos ? op->ndpos : 1) * sizeof *en.dpos);
+  en.ty = xrealloc(NULL, (op->ndpos ? op->ndpos : 1) * sizeof *en.ty);
+  en.ptr = xrealloc(NULL, (op->ndpos ? op->ndpos : 1) * sizeof *en.ptr);
+  for (x = 0; x < op->ndpos; x++) {
+    en.dpos[x] = (size_t)op->dpos[x];
+    en.ty[x] = xstrdup(di[k].ty[x]);
+    en.ptr[x] = di[k].ptr[x];
+  }
+  PUSH(g_dtab, g_ndtab, g_cdtab, en);
+}
+
 static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, size_t first) {
   size_t i, j, k;
   /* the types pass's header has the configuration's macros, but no dispatch symbols: the types are read from calls */
@@ -6658,18 +6691,6 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
       Buf e = {0}, params = {0}, args = {0};
       /* the types pass's header: an op with explicit arguments first writes NAME_ without them, so the
        * analyzer types the call by its values, as a call of NAME_ */
-      if (g_infer == 2) {
-        if (op->nundis) {
-          Buf ps = {0};
-          size_t u;
-          for (u = 0; u < op->nundis; u++)
-            bfmt(&ps, "%sA%lu", u ? ", " : "", (unsigned long)u + 1);
-          bfmt(&g_fwd, "#if !CMOD_EQ(CMOD_THIS, %s)\n#define %s_(%s) %s_\n#endif\n", ms[i].tmpl, op->name, ps.p,
-               op->name);
-          free(ps.p);
-        }
-        continue;
-      }
       if (op->nundis == 0 && (ar == 0 || op->ndpos == 0))
         continue;
       ndi = op->manual ? g_nxtup : n;
@@ -6739,6 +6760,11 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
             PUSH(kset, nk, ck, k);
         }
       }
+      if (g_infer == 2) {
+        size_t c2;
+        for (c2 = 0; c2 < nk; c2++)
+          dtab_add(op, di, kset[c2]);
+      }
       /* a candidate is named through CMOD_D_<fn>, which is the function where the candidate's module is
        * visible, and automod_no_instance where it isn't: a cascade names every instance, so each one must
        * be declared, or be an error only at a call that selects it */
@@ -6757,6 +6783,20 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
           free(fn);
         }
       }
+      if (g_infer == 2) {
+        /* the types pass's header: the table types the calls, and an op with explicit arguments first is
+         * NAME_ without them, so the analyzer types the call by its values */
+        if (op->nundis) {
+          Buf ps = {0};
+          size_t u;
+          for (u = 0; u < op->nundis; u++)
+            bfmt(&ps, "%sA%lu", u ? ", " : "", (unsigned long)u + 1);
+          bfmt(&g_fwd, "#if !CMOD_EQ(CMOD_THIS, %s)\n#define %s_(%s) %s_\n#endif\n", ms[i].tmpl, op->name, ps.p,
+               op->name);
+          free(ps.p);
+        }
+        goto next_op;
+      }
       if (op->nundis == 0)
         e = dispatch_expr(op, di, kset, nk, 0, g_dispatch == DISP_C11);
       for (a = 1; a <= ar; a++) {
@@ -6771,6 +6811,7 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
       else
         bfmt(h, "#define %s_(%s) (%s)(%s)\n", op->name, params.p, e.p, args.p);
       bfmt(h, "#endif\n");
+    next_op:
       for (k = 0; k < ndi; k++)
         if (di[k].fn) {
           size_t x;
@@ -8968,6 +9009,59 @@ static ta_Type *ta_var_find(const char *name) {
     if (!strcmp(e->name, name))
       return e->type;
   return NULL;
+}
+
+static char *ta_cspell(ta_Type *t);
+static ta_Type *ta_adjust(ta_Type *t);
+static ta_Type *ta_unq(ta_Type *t);
+
+/* A C type spelling without its spaces and its const qualifiers, into out: the candidates' types and the
+ * analyzer's types compare by it. The spellings are short, so out is a fixed buffer. */
+static void ta_norm_ctype(const char *s, char *out, size_t cap) {
+  size_t i = 0, n = strlen(s), o = 0;
+  while (i < n && o + 1 < cap) {
+    if (s[i] == ' ') {
+      i++;
+      continue;
+    }
+    if (!strncmp(s + i, "const", 5) && (i == 0 || !idchar((unsigned char)s[i - 1])) &&
+        (i + 5 == n || !idchar((unsigned char)s[i + 5]))) {
+      i += 5;
+      continue;
+    }
+    out[o++] = s[i++];
+  }
+  out[o] = 0;
+}
+
+/* The return type of the dispatch candidate that the arguments select: the first whose dispatch types are the
+ * arguments' types, and whose function the analysis has declared. The call's own type when none does. */
+static ta_Type *ta_dispatch_result(const char *name, ta_Type **raws, size_t nraws, ta_Type *fallback) {
+  size_t e, d;
+  for (e = 0; e < g_ndtab; e++) {
+    const DTEntry *en = &g_dtab[e];
+    int ok = 1;
+    if (strcmp(en->name, name))
+      continue;
+    for (d = 0; d < en->ndpos && ok; d++) {
+      char got[512], want[512];
+      char *gs;
+      if (en->dpos[d] >= nraws) {
+        ok = 0;
+        break;
+      }
+      gs = ta_cspell(ta_adjust(raws[en->dpos[d]]));
+      ta_norm_ctype(gs, got, sizeof got);
+      ta_norm_ctype(en->ty[d], want, sizeof want);
+      ok = !strcmp(got, want);
+    }
+    if (ok) {
+      ta_Type *f = ta_var_find(en->fn);
+      if (f && ta_unq(f)->kind == ta_K_FN)
+        return ta_unq(f)->inner;
+    }
+  }
+  return fallback;
 }
 
 static ta_Type *ta_typedef_find(const char *name) {
@@ -11786,7 +11880,9 @@ static ta_Ex *ta_ex_postfix_rest(ta_P *p, ta_Ex *e) {
     }
     if (ta_is(k, "(")) {
       ta_Ex *callee, *fnp;
-      ta_Type *fn;
+      ta_Type *fn, *rt;
+      ta_Type **raws = NULL;
+      size_t nraws = 0, craws = 0;
       int i = 0;
       ta_Tok *named = NULL;
       ta_adv(p);
@@ -11805,6 +11901,11 @@ static ta_Ex *ta_ex_postfix_rest(ta_P *p, ta_Ex *e) {
         /* the argument's own type: a call to a function without a prototype promotes it, and the call rows
          * read the type before that, as the hub's dispatch symbols take it */
         ta_Type *raw = a->t;
+        if (nraws == craws) {
+          craws = craws ? craws * 2 : 8;
+          raws = ta_realloc(raws, craws * sizeof *raws);
+        }
+        raws[nraws++] = raw;
         if (i < fn->np && fn->proto) {
           ta_Type *pt = ta_unq(fn->params[i]);
           if (pt->kind == ta_K_ARR)
@@ -11828,7 +11929,10 @@ static ta_Ex *ta_ex_postfix_rest(ta_P *p, ta_Ex *e) {
           ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , or ) in a call", NULL);
       }
       ta_adv(p);
-      e = ta_emit_node("CallExpr", callee->pos, fn->inner, 0);
+      rt = fn->inner;
+      if (named)
+        rt = ta_dispatch_result(named->text, raws, nraws, rt);
+      e = ta_emit_node("CallExpr", callee->pos, rt, 0);
       continue;
     }
     if (ta_is(k, ".") || ta_is(k, "->")) {
@@ -16010,6 +16114,14 @@ static void load_pending_paths(const char *path) {
 
 /* The instance bodies: the header's functions, typed like a caller. A dispatch call in an instance's body needs
  * the instances its argument types name, as a call in a file does, and the body's instance is the owner. */
+static int xtup_args_same(const XTup *x, const TupT *t) {
+  size_t v;
+  for (v = 0; v < t->nargs; v++)
+    if (strcmp(x->args[v], t->args[v]))
+      return 0;
+  return 1;
+}
+
 static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
   Buf cp = {0}, ip = {0}, rp = {0}, sb = {0};
   CRow *cr;
@@ -16131,21 +16243,13 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
   free(body.p);
   memset(&body, 0, sizeof body);
   g_loaded_ireq = g_nireq;
+  g_newtup = 0;
   load_pending_paths(g_tuples_path);
   infer_bodies(ms, n, dir);
-  /* each caller's calls to the dispatch symbols, matched to the probes. The callers' own calls don't change
-   * with the instances a later round adds, and the tuples and requests they found are in the tuples file the
-   * round reads, so only round 0 types them */
+  /* each caller's calls to the dispatch symbols, matched to the probes. Every round types them again: a
+   * dispatch call's result has the type of the instance it selects, and a round adds instances */
   for (k = 0; k < n; k++) {
     Buf cp = {0}, ip = {0}, rp = {0};
-    if (g_types_round) {
-      size_t q2;
-      int pending = 0;
-      for (q2 = 0; q2 < g_npend_paths && !pending; q2++)
-        pending = !strcmp(g_pend_paths[q2], ms[k].path);
-      if (!pending)
-        continue;
-    }
     size_t nr = 0, j, occ = 0, g, x = 0;
     CRow *cr;
     char *base;
@@ -16248,11 +16352,16 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
             t.args[g_pm[e].nowner + r] = own[r];
           {
             int dup = 0;
-            size_t d;
+            size_t d, xd;
             for (d = 0; d < g_ntup && !dup; d++)
               dup = tup_same(&g_tup[d], &t);
-            if (!dup)
+            for (xd = 0; xd < g_nxtup && !dup; xd++)
+              dup = !strcmp(g_xtup[xd].name, mi->name) && g_xtup[xd].nargs == t.nargs &&
+                    xtup_args_same(&g_xtup[xd], &t);
+            if (!dup) {
               PUSH(g_tup, g_ntup, g_ctup, t);
+              g_newtup++;
+            }
           }
           goto matched;
         }
@@ -16276,7 +16385,7 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
     free(rp.p);
   }
   /* a round that asked for nothing new can't match a pending call either: that's the call's error */
-  if (g_npend && g_types_round && g_nireq == g_loaded_ireq) {
+  if (g_npend && g_types_round && g_nireq == g_loaded_ireq && g_newtup == 0) {
     Buf msg = {0};
     bfmt(&msg, "no instance of %s takes these argument types", g_pend[0].callee);
     fail_at(&ms[g_pend[0].k], g_pend[0].line, msg.p);
@@ -16294,7 +16403,7 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
           continue;
         t.mi = mi;
         /* the tuple keeps the file and line that asked for it, so a later round's file still names them */
-        t.file = ms[g_xtup[gi].file].path;
+        t.file = g_xtup[gi].path;
         t.line = g_xtup[gi].line;
         t.nargs = g_xtup[gi].nargs;
         t.args = xrealloc(NULL, (t.nargs ? t.nargs : 1) * sizeof *t.args);

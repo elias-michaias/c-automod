@@ -41,3 +41,12 @@ struct vec(U) vec_map(T, U)(const struct vec(T) *v, U (*f)(T)) {
         vec_push(U)(&r, f(v->items[i]));
     return r;
 }
+
+/* a vector from a C array: T comes from the array's element type, through the dispatch symbol */
+struct vec(T) vec_from(T)(const T *items, int n) {
+    struct vec(T) v = {0, 0, 0};
+    int i;
+    for (i = 0; i < n; i++)
+        vec_push(T)(&v, items[i]);
+    return v;
+}

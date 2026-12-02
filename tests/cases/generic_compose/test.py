@@ -1,13 +1,14 @@
-"""Generic functions composed, with the dispatch symbols inferring types at each call.
+"""Generic functions composed, with no explicit type arguments in the program.
 
-vec(T) has vec_first and vec_sum, and each reads its element through a dispatch symbol (option_some_,
-vec_get_), so the generic body infers T from the data. stats(T) imports vec and option, and calls their dispatch
-symbols (vec_sum_, option_unwrap_or_, vec_first_) from its own body, so a call of a stats function composes three
-generic functions across two modules.
+vec(T) has vec_from, vec_first, vec_sum, and vec_map, and each reads its element through a dispatch symbol
+(option_some_, vec_get_, the element's type), so the generic body infers T from the data. stats(T) imports vec and
+option, and calls their dispatch symbols from its own body, so a stats function composes three generic functions
+across two modules.
 
-The program names only the vec and option types. stats(int) is never named: the dispatch calls to stats_first_or_
-and stats_mean_ make it, from the argument types the types pass reads. One call names stats_first_or(int) to show
-the same instance. The results must agree, and must equal the values worked out by hand.
+The program in app.c names no type: vec_from_ builds a vector from a C array, and its result is __auto_type, so the
+type comes from the call's return type. Every later call is a dispatch symbol, and the analysis makes each
+instance the calls need: vec(int) and vec(float) from the maps' callbacks, option(int) from the map of an option,
+and stats(int) from stats_mean_. The results must equal the values worked out by hand.
 
 The dispatch mode is c11 or builtin: with dispatch=off the program's dispatch calls don't exist.
 """
@@ -15,15 +16,40 @@ import harness
 
 PROJECT = None
 MODULES = ['option.c', 'vec.c', 'stats.c']
-# app_run, by hand for xs = {5, 2, 9, 4}: vec_sum 20; the first element 5 (through vec_first_ and
-# option_unwrap_or_, and through stats_first_or_); option_map to 10; vec_map doubled sums to 40; the mean 5.0
-# times 4 is 20 (explicit and dispatch); the halves 2.5, 1, 4.5, 2 sum to 10.0, times 2 is 20
-EXPECT = '20 5 5 10 40 20 20 5 20'
-INSTANCES = ['option_int_some', 'vec_int_sum', 'vec_double_sum', 'vec_int_first', 'stats_int_first_or',
+# app_run, by hand for xs = {5, 2, 9, 4}: the first element 5; the sum 20; the sum of the squares 25 + 4 + 81 + 16
+# is 126; the halves 2.5, 1, 4.5, 2 sum to 10, times 2 is 20; the first element squared is 25; the mean 5 times 4
+# is 20; the first element through stats_first_or_ is 5
+EXPECT = '5 20 126 20 25 20 5'
+INSTANCES = ['option_int_some', 'option_int_map_int', 'vec_int_from', 'vec_int_first', 'vec_int_sum',
+             'vec_int_map_int', 'vec_int_map_float', 'vec_float_sum', 'vec_float_first', 'stats_int_first_or',
              'stats_int_mean']
 MODES = [('c11', 'out=mod.h\ndispatch=c11\n'),
          ('builtin', 'out=mod.h\ndispatch=builtin\n'),
          ('c11 with fragments', 'out=mod.h\ndispatch=c11\nfragments=on\n')]
+
+# A program with no type named at all: vec_from_ makes the vector, and every other call is a dispatch symbol
+ONLY = '''#define module only
+#define import (vec, stats)
+#include "mod.h"
+int only_run(int *out) {
+    int xs[4] = {5, 2, 9, 4};
+    __auto_type v = vec_from_(xs, 4);
+    out[0] = stats_first_or_(&v, -1);
+    out[1] = (int)(stats_mean_(&v) * 4);
+    return 2;
+}
+'''
+ONLY_RUN = '''#define module only_main
+#define import (only)
+#include "mod.h"
+#include <stdio.h>
+int main(void) {
+    int out[2];
+    only_run(out);
+    printf("%d %d\\n", out[0], out[1]);
+    return 0;
+}
+'''
 
 
 def run(p):
@@ -45,33 +71,7 @@ def run(p):
             p.check(got == EXPECT, f'{mode} in the order {" ".join(order[:3])} ...: the program should print '
                     f'"{EXPECT}", got "{got}"')
             p.note(f'{mode} in the order {" ".join(order[:3])} ...: {EXPECT}')
-
-
-# A program that names only vec(int): stats(int) and option(int) come from the dispatch calls' argument types
-ONLY = '''#define module only
-#define import (vec, stats)
-#include "mod.h"
-int only_run(int *out) {
-    struct vec(int) v = {0, 0, 0};
-    int i, xs[4] = {5, 2, 9, 4};
-    for (i = 0; i < 4; i++)
-        vec_push_(&v, xs[i]);
-    out[0] = stats_first_or_(&v, -1);
-    out[1] = (int)(stats_mean_(&v) * 4);
-    return 2;
-}
-'''
-ONLY_RUN = '''#define module only_main
-#define import (only)
-#include "mod.h"
-#include <stdio.h>
-int main(void) {
-    int out[2];
-    only_run(out);
-    printf("%d %d\\n", out[0], out[1]);
-    return 0;
-}
-'''
+    run_only(p)
 
 
 def run_only(p):
@@ -87,10 +87,5 @@ def run_only(p):
     p.link('only_demo', ['only.o', 'only_main.o'])
     got = p.output('only_demo')
     p.check(got == '5 20', f'the dispatch-only program should print "5 20", got "{got}"')
-    p.note('dispatch-only: stats(int) made by the dispatch calls alone, prints 5 20')
+    p.note('dispatch-only, no type named: prints 5 20')
 
-
-_run_all = run
-def run(p):
-    _run_all(p)
-    run_only(p)

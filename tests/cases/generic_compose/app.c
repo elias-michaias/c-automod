@@ -1,31 +1,23 @@
 #define module app
 #define import (vec, option, stats)
 #include "mod.h"
-#include <stdio.h>
 
-static int twice(int x) { return 2 * x; }
-static double half_d(int x) { return x / 2.0; }
+static int square(int x) { return x * x; }
+static float to_float(int x) { return x / 2.0f; }
 
 int app_run(int *out) {
-  struct vec(int) v = {0, 0, 0};
-  struct option(int) f, d;
-  struct vec(int) doubled;
-  struct vec(double) halves;
-  int i, xs[4] = {5, 2, 9, 4};
-  for (i = 0; i < 4; i++)
-    vec_push(int)(&v, xs[i]);
-  out[0] = vec_sum_(&v); /* 20 */
-  f = vec_first_(&v);
-  out[1] = option_unwrap_or_(&f, -1);   /* 5 */
-  out[2] = stats_first_or_(&v, -1);     /* 5: dispatch alone makes stats(int) */
-  out[7] = stats_first_or(int)(&v, -1); /* 5: the same instance, named */
-  d = option_map_(&f, twice);
-  out[3] = option_unwrap_or_(&d, -1); /* 10 */
-  doubled = vec_map(int, int)(&v, twice);
-  out[4] = vec_sum_(&doubled); /* 40 */
-  halves = vec_map(int, double)(&v, half_d);
-  out[5] = (int)(stats_mean_(&v) * 4);   /* mean 5.0, times 4: 20 */
-  out[8] = (int)(stats_mean_(&v) * 4);   /* 20 */
-  out[6] = (int)(vec_sum_(&halves) * 2); /* 20 halved to 10.0, times 2: 20 */
-  return 9;
+    int xs[4] = {5, 2, 9, 4};
+    __auto_type v = vec_from_(xs, 4);
+    __auto_type f = vec_first_(&v);
+    __auto_type sq = vec_map_(&v, square);
+    __auto_type h = vec_map_(&v, to_float);
+    __auto_type g = option_map_(&f, square);
+    out[0] = option_unwrap_or_(&f, -1);
+    out[1] = vec_sum_(&v);
+    out[2] = vec_sum_(&sq);
+    out[3] = (int)(vec_sum_(&h) * 2);
+    out[4] = option_unwrap_or_(&g, -1);
+    out[5] = (int)(stats_mean_(&v) * 4);
+    out[6] = stats_first_or_(&v, -1);
+    return 7;
 }
