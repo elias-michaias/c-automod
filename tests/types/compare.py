@@ -1,11 +1,11 @@
-"""Compares the C declaration analyzer (decls.c) with clang's declarations, through canon.py.
+"""Compares the C declaration analyzer (the analyzer in automod.c) with clang's declarations, through canon.py.
 
 For a translation unit, the analyzer reads `clang -E` output and prints a row per declaration; the oracle reads
 clang's AST and prints the same rows. A row is (file basename, line, column, kind, name, canonical type).
 
 The rows are compared as multisets, in these steps:
   1. exact: the same row, column included. The analyzer's column is known when its line was lexed to the source's
-     own tokens (see assign_columns in decls.c); the oracle's comes from clang.
+     own tokens (see assign_columns in automod.c); the oracle's comes from clang.
   2. unknown column: the analyzer couldn't tell the column (a macro touched the line), so the row is matched
      without it.
   3. the rest, which are real differences, except two kinds that are macro spelling, not types: a row that differs
@@ -33,12 +33,10 @@ SKIP_FILES = {None, '<built-in>', '<command line>'}
 
 
 def analyzer():
-    exe = Path(tempfile.gettempdir()) / 'automod-decls'
-    src = HERE.parent.parent / 'types' / 'decls.c'
-    inputs = [src, HERE.parent.parent / 'types' / 'builtins.inc']
-    if not exe.exists() or exe.stat().st_mtime < max(f.stat().st_mtime for f in inputs):
-        subprocess.run(['cc', '-std=c99', '-Wpedantic', '-Wall', '-Wextra', '-Werror', '-O2', '-o', str(exe),
-                        str(src)], check=True)
+    """The hub's own analyzer: automod types FILE prints the rows the comparison reads."""
+    exe = HERE.parent.parent / 'automod'
+    if not exe.exists():
+        subprocess.run(['make', '-C', str(HERE.parent.parent), 'automod'], check=True)
     return exe
 
 
@@ -50,7 +48,7 @@ def analyzer_rows(args, source):
         f.write(pre.stdout)
         name = f.name
     try:
-        out = subprocess.run([str(analyzer()), name], capture_output=True, text=True, check=False)
+        out = subprocess.run([str(analyzer()), 'types', name], capture_output=True, text=True, check=False)
     finally:
         os.unlink(name)
     if out.returncode != 0:

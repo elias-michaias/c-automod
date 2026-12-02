@@ -7649,10 +7649,7145 @@ static void types_pass(const char *ad) {
 
 static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir);
 
+/* ---- the type analyzer (C declarations and expressions, typed as clang types them) ---- */
+/* ---- the type analyzer: its code is the next section, renamed with a ta_ prefix. Its allocations go through
+ * ta_malloc, ta_realloc and ta_free, which keep every block in one list, so a run's memory is freed with
+ * ta_free_all. The analyzer runs in this process, and each run resets its state (ta_reset). ---- */
+typedef struct TaBlk {
+  struct TaBlk *prev, *next;
+} TaBlk;
+#define TA_HDR ((sizeof(TaBlk) + 15) & ~(size_t)15)
+static TaBlk *ta_blocks;
+
+static void ta_unlink(TaBlk *b) {
+  if (b->prev)
+    b->prev->next = b->next;
+  else
+    ta_blocks = b->next;
+  if (b->next)
+    b->next->prev = b->prev;
+}
+
+static void *ta_malloc(size_t n) {
+  TaBlk *b = malloc(TA_HDR + n);
+  if (!b)
+    die("out of memory", NULL);
+  b->prev = NULL;
+  b->next = ta_blocks;
+  if (ta_blocks)
+    ta_blocks->prev = b;
+  ta_blocks = b;
+  return (char *)b + TA_HDR;
+}
+
+static void *ta_realloc(void *p, size_t n) {
+  TaBlk *b;
+  if (!p)
+    return ta_malloc(n);
+  b = (TaBlk *)((char *)p - TA_HDR);
+  b = realloc(b, TA_HDR + n);
+  if (!b)
+    die("out of memory", NULL);
+  if (b->prev)
+    b->prev->next = b;
+  else
+    ta_blocks = b;
+  if (b->next)
+    b->next->prev = b;
+  return (char *)b + TA_HDR;
+}
+
+static void ta_free(void *p) {
+  TaBlk *b;
+  if (!p)
+    return;
+  b = (TaBlk *)((char *)p - TA_HDR);
+  ta_unlink(b);
+  free(b);
+}
+
+static void ta_free_all(void) {
+  while (ta_blocks) {
+    TaBlk *n = ta_blocks->next;
+    free(ta_blocks);
+    ta_blocks = n;
+  }
+}
+
+#define malloc(n) ta_malloc(n)
+#define realloc(p, n) ta_realloc(p, n)
+#define free(p) ta_free(p)
+
+/* The file-scope declarations of a preprocessed C translation unit, each with its canonical type, in the form
+ * tests/types/canon.py prints: one row per declaration, tab separated:
+ *
+ *     basename  line  kind  name  canonical-type
+ *
+ * The input is `clang -E` output with its line markers, read from a file. Function bodies and initializers are
+ * skipped; a declaration's type is built from its declarators, with typedefs resolved as they're declared.
+ * Anything the parser doesn't understand stops it with the file and line, so a gap is never silent. */
+
+typedef struct ta_Type ta_Type;
+typedef struct ta_Tok ta_Tok;
+typedef struct ta_TagDef ta_TagDef;
+typedef struct ta_Member ta_Member;
+enum { ta_K_BUILTIN, ta_K_TAG, ta_K_QUAL, ta_K_PTR, ta_K_ARR, ta_K_FN, ta_K_VEC };
+enum { ta_Q_ATOMIC = 1, ta_Q_CONST = 2, ta_Q_RESTRICT = 4, ta_Q_VOLATILE = 8 };
+
+struct ta_Type {
+  int kind;
+  char *name;     /* K_BUILTIN: the canonical spelling; K_TAG: "struct X" or "struct @file:line" */
+  unsigned quals; /* K_QUAL */
+  ta_Type *inner;    /* K_QUAL, K_PTR, K_ARR: the element; K_FN: the return type */
+  long n;         /* K_ARR */
+  int hasn;       /* K_ARR: the size is a number */
+  ta_TagDef *def;    /* K_TAG: the definition, when this spelling is the one that defines it */
+  ta_Type **params;  /* K_FN */
+  char **pnames;
+  ta_Tok **ptok;     /* K_FN: each parameter's name token, or its first token when unnamed */
+  int np, variadic, proto;
+  char *rtxt;  /* K_FN: the return type as written (typedef names kept), or NULL */
+  char **ptxt; /* K_FN: each parameter's type as written, arrays as pointers, or NULL */
+  int generic; /* K_FN: a type-generic builtin (isnan, say), whose arguments take no default promotions */
+  int vastart; /* K_FN: __builtin_va_start, whose second argument is not read */
+};
+
+struct ta_Tok {
+  int kind; /* TK_* */
+  char *text;
+  int line, file;
+  int col; /* the 1-based byte column in the original source, or 0 when it can't be told (see assign_columns) */
+};
+enum { ta_TK_ID = 1, ta_TK_NUM, ta_TK_STR, ta_TK_PUNCT, ta_TK_EOF };
+
+typedef struct {
+  ta_Tok *t;
+  int i, end;
+} ta_P;
+
+static ta_Type *ta_typedef_find(const char *name);
+static ta_Type *ta_local_typedef_find(const char *name, int *found);
+static int ta_proto_seen(const char *name);
+static void ta_proto_mark(const char *name);
+static ta_Type *ta_var_find(const char *name);
+static void ta_var_add(const char *name, ta_Type *t);
+static long ta_enum_value(const char *name, int *known);
+static ta_Member *ta_find_member(ta_Type *t, const char *name, long *off);
+static void ta_name_anonymous_tag(ta_Type *t, const char *name);
+static void ta_enumerator_rows(ta_P *sub);
+static unsigned ta_quals_of(ta_Type *t);
+static ta_Type *ta_apply_vector(ta_Type *t, long bytes);
+static long ta_body_sizeof(ta_P *p, size_t from, size_t to, int *bad);
+static char **ta_files;
+static int ta_nfiles;
+static jmp_buf ta_body_jb;
+static int ta_body_active;
+static const char *ta_body_why;
+static jmp_buf ta_try_jb;
+static int ta_trying; /* a speculative parse is running: a die returns to it rather than skipping the body */
+
+static void ta_die(const char *file, int line, const char *msg, const char *near) {
+  if (ta_trying)
+    longjmp(ta_try_jb, 1);
+  if (ta_body_active) {
+    static char why[256];
+    snprintf(why, sizeof why, "%s:%d: %s%s%s", file, line, msg, near ? " near " : "", near ? near : "");
+    ta_body_why = why;
+    longjmp(ta_body_jb, 1);
+  }
+  fprintf(stderr, "decls: %s:%d: %s%s%s\n", file, line, msg, near ? " near " : "", near ? near : "");
+  exit(2);
+}
+
+static void *ta_xmalloc(size_t n) {
+  void *p = malloc(n ? n : 1);
+  if (!p) {
+    fprintf(stderr, "decls: out of memory\n");
+    exit(3);
+  }
+  return p;
+}
+
+static char *ta_xdup(const char *s) {
+  size_t n = strlen(s) + 1;
+  char *p = ta_xmalloc(n);
+  memcpy(p, s, n);
+  return p;
+}
+
+static ta_Type *ta_mk(int kind) {
+  ta_Type *t = ta_xmalloc(sizeof *t);
+  memset(t, 0, sizeof *t);
+  t->kind = kind;
+  return t;
+}
+
+static char *ta_basename_of(const char *path) {
+  const char *s = strrchr(path, '/');
+  return s ? (char *)s + 1 : (char *)path;
+}
+
+/* ---- tokens ---- */
+
+static ta_Tok *ta_toks;
+static int ta_ntoks, ta_captoks;
+
+static void ta_push_tok(int kind, const char *text, size_t len, int line, int file) {
+  if (ta_ntoks == ta_captoks) {
+    ta_captoks = ta_captoks ? ta_captoks * 2 : 4096;
+    ta_toks = realloc(ta_toks, (size_t)ta_captoks * sizeof *ta_toks);
+    if (!ta_toks) {
+      fprintf(stderr, "decls: out of memory\n");
+      exit(3);
+    }
+  }
+  ta_toks[ta_ntoks].kind = kind;
+  ta_toks[ta_ntoks].text = ta_xmalloc(len + 1);
+  memcpy(ta_toks[ta_ntoks].text, text, len);
+  ta_toks[ta_ntoks].text[len] = '\0';
+  ta_toks[ta_ntoks].line = line;
+  ta_toks[ta_ntoks].file = file;
+  ta_toks[ta_ntoks].col = 0;
+  ta_ntoks++;
+}
+
+static int ta_file_index(const char *name, size_t len) {
+  int i;
+  char *s = ta_xmalloc(len + 1);
+  memcpy(s, name, len);
+  s[len] = '\0';
+  for (i = 0; i < ta_nfiles; i++)
+    if (!strcmp(ta_files[i], s)) {
+      free(s);
+      return i;
+    }
+  ta_files = realloc(ta_files, (size_t)(ta_nfiles + 1) * sizeof *ta_files);
+  ta_files[ta_nfiles] = s;
+  return ta_nfiles++;
+}
+
+static void ta_tokenize(const char *src, size_t n) {
+  size_t p = 0;
+  int line = 0, file = 0;
+  if (!ta_nfiles)
+    ta_file_index("<input>", 7);
+  while (p < n) {
+    char c = src[p];
+    if (c == '\n') {
+      line++;
+      p++;
+      continue;
+    }
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') {
+      p++;
+      continue;
+    }
+    if (c == '#' && (p == 0 || src[p - 1] == '\n')) {
+      /* a line marker: # N "file" flags, or a directive (#pragma), which has no declarations */
+      size_t q = p + 1;
+      while (q < n && (src[q] == ' ' || src[q] == '\t'))
+        q++;
+      if (q < n && isdigit((unsigned char)src[q])) {
+        int num = 0;
+        while (q < n && isdigit((unsigned char)src[q]))
+          num = num * 10 + (src[q++] - '0');
+        while (q < n && src[q] == ' ')
+          q++;
+        if (q < n && src[q] == '"') {
+          size_t s = ++q;
+          while (q < n && src[q] != '"')
+            q++;
+          file = ta_file_index(src + s, q - s);
+        }
+        line = num - 1; /* the next line is num */
+      }
+      while (p < n && src[p] != '\n')
+        p++;
+      continue;
+    }
+    if (c == '/' && p + 1 < n && src[p + 1] == '*') {
+      p += 2;
+      while (p + 1 < n && !(src[p] == '*' && src[p + 1] == '/')) {
+        if (src[p] == '\n')
+          line++;
+        p++;
+      }
+      p += 2;
+      continue;
+    }
+    if (c == '/' && p + 1 < n && src[p + 1] == '/') {
+      while (p < n && src[p] != '\n')
+        p++;
+      continue;
+    }
+    if (isalpha((unsigned char)c) || c == '_') {
+      size_t s = p;
+      while (p < n && (isalnum((unsigned char)src[p]) || src[p] == '_'))
+        p++;
+      ta_push_tok(ta_TK_ID, src + s, p - s, line, file);
+      continue;
+    }
+    if (isdigit((unsigned char)c) || (c == '.' && p + 1 < n && isdigit((unsigned char)src[p + 1]))) {
+      size_t s = p;
+      while (p < n) {
+        char d = src[p];
+        if ((d == '+' || d == '-') && p > s && strchr("eEpP", src[p - 1]))
+          p++;
+        else if (isalnum((unsigned char)d) || d == '.' || d == '_')
+          p++;
+        else
+          break;
+      }
+      ta_push_tok(ta_TK_NUM, src + s, p - s, line, file);
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      size_t s = p++;
+      while (p < n && src[p] != c) {
+        if (src[p] == '\\')
+          p++;
+        if (src[p] == '\n')
+          line++;
+        p++;
+      }
+      p++;
+      ta_push_tok(ta_TK_STR, src + s, p - s, line, file);
+      continue;
+    }
+    if (p + 2 < n && ((c == '<' && src[p + 1] == '<' && src[p + 2] == '=') ||
+                      (c == '>' && src[p + 1] == '>' && src[p + 2] == '='))) {
+      ta_push_tok(ta_TK_PUNCT, src + p, 3, line, file);
+      p += 3;
+      continue;
+    }
+    if (p + 1 < n && strchr("+-*/%&|^", c) && src[p + 1] == '=') {
+      ta_push_tok(ta_TK_PUNCT, src + p, 2, line, file);
+      p += 2;
+      continue;
+    }
+    if (p + 1 < n && ((c == '<' && src[p + 1] == '<') || (c == '>' && src[p + 1] == '>') ||
+                      (c == '<' && src[p + 1] == '=') || (c == '>' && src[p + 1] == '=') ||
+                      (c == '=' && src[p + 1] == '=') || (c == '!' && src[p + 1] == '=') ||
+                      (c == '&' && src[p + 1] == '&') || (c == '|' && src[p + 1] == '|') ||
+                      (c == '-' && src[p + 1] == '>') || (c == '+' && src[p + 1] == '+') ||
+                      (c == '-' && src[p + 1] == '-'))) {
+      ta_push_tok(ta_TK_PUNCT, src + p, 2, line, file);
+      p += 2;
+      continue;
+    }
+    if (c == '.' && p + 2 < n && src[p + 1] == '.' && src[p + 2] == '.') {
+      ta_push_tok(ta_TK_PUNCT, "...", 3, line, file);
+      p += 3;
+      continue;
+    }
+    ta_push_tok(ta_TK_PUNCT, src + p, 1, line, file);
+    p++;
+  }
+  ta_push_tok(ta_TK_EOF, "", 0, line, file);
+}
+
+static ta_Tok ta_eof_tok = {ta_TK_EOF, "", 0, 0, 0};
+
+/* Each token's column in its original line. clang -E keeps a line's indentation but not the spacing between its
+ * tokens, so the columns come from the source: the preprocessed tokens of one source line, when they're exactly the
+ * line's own tokens in order (no macro put anything there), take their columns from a lexing of that line. A line a
+ * macro touched keeps column 0, and a comparison leaves those columns out. */
+typedef struct {
+  char *text;
+  size_t n;
+  char **lines;   /* the file split into lines, lazily */
+  size_t *lens;
+  int nlines;
+  int loaded;
+} ta_SrcFile;
+static ta_SrcFile *ta_srcs;
+static int ta_nsrcs;
+
+static ta_SrcFile *ta_src_of(int file) {
+  ta_SrcFile *f;
+  FILE *fp;
+  long n;
+  if (file < 0 || file >= ta_nfiles)
+    return NULL;
+  if (ta_nsrcs < ta_nfiles) {
+    ta_srcs = realloc(ta_srcs, (size_t)ta_nfiles * sizeof *ta_srcs);
+    memset(ta_srcs + ta_nsrcs, 0, (size_t)(ta_nfiles - ta_nsrcs) * sizeof *ta_srcs);
+    ta_nsrcs = ta_nfiles;
+  }
+  f = &ta_srcs[file];
+  if (f->loaded)
+    return f->text ? f : NULL;
+  f->loaded = 1;
+  fp = fopen(ta_files[file], "rb");
+  if (!fp)
+    return NULL;
+  fseek(fp, 0, SEEK_END);
+  n = ftell(fp);
+  fseek(fp, 0, SEEK_SET);
+  f->text = ta_xmalloc((size_t)n + 1);
+  if (fread(f->text, 1, (size_t)n, fp) != (size_t)n) {
+    fclose(fp);
+    return NULL;
+  }
+  fclose(fp);
+  f->text[n] = '\0';
+  f->n = (size_t)n;
+  {
+    size_t i, start = 0, cap = 64;
+    f->lines = ta_xmalloc(cap * sizeof *f->lines);
+    f->lens = ta_xmalloc(cap * sizeof *f->lens);
+    f->nlines = 0;
+    for (i = 0; i <= f->n; i++)
+      if (i == f->n || f->text[i] == '\n') {
+        if (f->nlines == (int)cap) {
+          cap *= 2;
+          f->lines = realloc(f->lines, cap * sizeof *f->lines);
+          f->lens = realloc(f->lens, cap * sizeof *f->lens);
+        }
+        f->lines[f->nlines] = f->text + start;
+        f->lens[f->nlines] = i - start;
+        f->nlines++;
+        start = i + 1;
+      }
+  }
+  return f;
+}
+
+/* The two-character punctuators tokenize() joins, and no others. */
+static int ta_pair_at(const char *s, size_t p) {
+  static const char *const pairs[] = {"<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "->", "++", "--",
+                                      "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", NULL};
+  int i;
+  for (i = 0; pairs[i]; i++)
+    if (s[p] == pairs[i][0] && s[p + 1] == pairs[i][1])
+      return 1;
+  return 0;
+}
+
+/* One token of a line, as the lexer reads it: its kind-free text and where it starts, or -1 at the end. */
+static int ta_line_token(const char *s, size_t n, size_t *pos, size_t *start, size_t *len) {
+  size_t p = *pos;
+  while (p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r'))
+    p++;
+  if (p >= n)
+    return 0;
+  *start = p;
+  if (isalpha((unsigned char)s[p]) || s[p] == '_') {
+    while (p < n && (isalnum((unsigned char)s[p]) || s[p] == '_'))
+      p++;
+  } else if (isdigit((unsigned char)s[p]) || (s[p] == '.' && p + 1 < n && isdigit((unsigned char)s[p + 1]))) {
+    while (p < n && (isalnum((unsigned char)s[p]) || s[p] == '.' || s[p] == '_'))
+      p++;
+  } else if (s[p] == '"' || s[p] == '\'') {
+    char q = s[p++];
+    while (p < n && s[p] != q) {
+      if (s[p] == '\\')
+        p++;
+      p++;
+    }
+    p++;
+    if (p > n)
+      p = n;
+  } else if (p + 2 < n && s[p + 2] == '=' && ((s[p] == '<' && s[p + 1] == '<') || (s[p] == '>' && s[p + 1] == '>'))) {
+    p += 3;
+  } else if (p + 1 < n && ta_pair_at(s, p)) {
+    p += 2;
+  } else
+    p++;
+  *len = p - *start;
+  *pos = p;
+  return 1;
+}
+
+static void ta_assign_columns(void) {
+  int i = 0;
+  while (i < ta_ntoks) {
+    int j = i, k, ok = 1;
+    ta_SrcFile *f;
+    size_t pos = 0, start, len;
+    while (j < ta_ntoks && ta_toks[j].kind != ta_TK_EOF && ta_toks[j].file == ta_toks[i].file && ta_toks[j].line == ta_toks[i].line)
+      j++;
+    f = ta_src_of(ta_toks[i].file);
+    if (f && ta_toks[i].line >= 1 && ta_toks[i].line <= f->nlines) {
+      const char *s = f->lines[ta_toks[i].line - 1];
+      size_t n = f->lens[ta_toks[i].line - 1];
+      for (k = i; k < j && ok; k++) {
+        if (!ta_line_token(s, n, &pos, &start, &len)) {
+          ok = 0;
+          break;
+        }
+        if (strlen(ta_toks[k].text) != len || memcmp(ta_toks[k].text, s + start, len))
+          ok = 0;
+      }
+      if (ok) {
+        pos = 0;
+        for (k = i; k < j; k++) {
+          ta_line_token(s, n, &pos, &start, &len);
+          ta_toks[k].col = (int)start + 1;
+        }
+        if (ta_line_token(s, n, &pos, &start, &len))
+          ok = 0; /* the source line has tokens the preprocessed line doesn't */
+      }
+    }
+    if (!ok)
+      for (k = i; k < j; k++)
+        ta_toks[k].col = 0;
+    i = j > i ? j : i + 1;
+  }
+}
+
+static ta_Tok *ta_pk(ta_P *p) {
+  return p->i < p->end ? &p->t[p->i] : &ta_eof_tok;
+}
+
+static ta_Tok *ta_pk_at(ta_P *p, int k) {
+  return p->i + k < p->end ? &p->t[p->i + k] : &ta_eof_tok;
+}
+
+static int ta_is(ta_Tok *k, const char *s) {
+  return (k->kind == ta_TK_PUNCT || k->kind == ta_TK_ID) && !strcmp(k->text, s);
+}
+
+static int ta_isp(ta_P *p, const char *s) {
+  return ta_is(ta_pk(p), s);
+}
+
+static void ta_adv(ta_P *p) {
+  if (p->i < p->end)
+    p->i++;
+}
+
+static void ta_expect(ta_P *p, const char *s) {
+  if (!ta_isp(p, s))
+    ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected", s);
+  ta_adv(p);
+}
+
+/* From an opening bracket, to just past its closing bracket. */
+static void ta_skip_balanced(ta_P *p) {
+  int depth = 0;
+  do {
+    ta_Tok *k = ta_pk(p);
+    if (k->kind == ta_TK_EOF)
+      ta_die(ta_files[k->file], k->line, "unclosed bracket", NULL);
+    if (k->kind == ta_TK_PUNCT && (!strcmp(k->text, "(") || !strcmp(k->text, "[") || !strcmp(k->text, "{")))
+      depth++;
+    else if (k->kind == ta_TK_PUNCT && (!strcmp(k->text, ")") || !strcmp(k->text, "]") || !strcmp(k->text, "}")))
+      depth--;
+    ta_adv(p);
+  } while (depth > 0);
+}
+
+/* ---- keywords ---- */
+
+static int ta_storage_word(const char *s) {
+  static const char *const w[] = {"extern", "static", "auto", "register", "inline", "__inline", "__inline__",
+                                  "_Noreturn", "__noreturn__", "_Thread_local", "__thread", "__extension__",
+                                  "_Pragma", NULL};
+  int i;
+  for (i = 0; w[i]; i++)
+    if (!strcmp(s, w[i]))
+      return 1;
+  return 0;
+}
+
+static unsigned ta_qual_bit(const char *s) {
+  if (!strcmp(s, "const") || !strcmp(s, "__const"))
+    return ta_Q_CONST;
+  if (!strcmp(s, "volatile") || !strcmp(s, "__volatile") || !strcmp(s, "__volatile__"))
+    return ta_Q_VOLATILE;
+  if (!strcmp(s, "restrict") || !strcmp(s, "__restrict") || !strcmp(s, "__restrict__"))
+    return ta_Q_RESTRICT;
+  if (!strcmp(s, "_Atomic"))
+    return ta_Q_ATOMIC;
+  return 0;
+}
+
+static int ta_nullability(const char *s) {
+  return !strcmp(s, "_Nonnull") || !strcmp(s, "_Nullable") || !strcmp(s, "_Null_unspecified") ||
+         !strcmp(s, "__nonnull") || !strcmp(s, "__nullable");
+}
+
+static int ta_builtin_word(const char *s) {
+  static const char *const w[] = {"void", "char", "short", "int", "long", "float", "double", "signed",
+                                  "unsigned", "_Bool", "_Complex", "_Imaginary", "__int128", "__float128",
+                                  "__bf16", "_Float16", "__fp16", "_Decimal32", "_Decimal64", "_Decimal128", NULL};
+  int i;
+  if (!strcmp(s, "__signed__") || !strcmp(s, "__signed"))
+    return 1;
+  for (i = 0; w[i]; i++)
+    if (!strcmp(s, w[i]))
+      return 1;
+  return 0;
+}
+
+/* the mode named by a __mode__ attribute that's been skipped, which changes a builtin's type */
+static char *ta_pending_mode;
+/* packed and aligned(N), as the last attributes skipped set them; they're read by the struct or member they belong to */
+static int ta_pending_packed;
+static int ta_pending_transparent; /* a transparent_union attribute was read */
+static long ta_pending_vector; /* bytes, from __vector_size__, or 0 */
+static long ta_ev_cond_at(ta_P *p, int *bad);
+static long ta_pending_aligned;
+
+/* attributes and asm labels: skipped, as they don't change a type's identity, except __mode__, which
+ * is recorded for the declarator it belongs to */
+static int ta_skip_attr(ta_P *p) {
+  ta_Tok *k = ta_pk(p);
+  if (k->kind != ta_TK_ID)
+    return 0;
+  if (!strcmp(k->text, "__asm__") || !strcmp(k->text, "__asm") || !strcmp(k->text, "asm")) {
+    /* an assembler name for a symbol, after its declarator: __REDIRECT's, for one */
+    ta_adv(p);
+    if (ta_isp(p, "("))
+      ta_skip_balanced(p);
+    return 1;
+  }
+  if (!strcmp(k->text, "__attribute__") || !strcmp(k->text, "__attribute")) {
+    ta_Tok *m1, *m2, *m3, *m4;
+    int i, depth = 0;
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      return 1;
+    /* scan the attribute's text for __mode__(NAME), packed and aligned(N) */
+    for (i = p->i; i + 3 < p->end; i++) {
+      m1 = &p->t[i];
+      if (ta_is(m1, "("))
+        depth++;
+      if (ta_is(m1, ")") && --depth == 0)
+        break;
+      m2 = &p->t[i + 1];
+      m3 = &p->t[i + 2];
+      m4 = &p->t[i + 3];
+      if (m1->kind == ta_TK_ID && (!strcmp(m1->text, "packed") || !strcmp(m1->text, "__packed__")))
+        ta_pending_packed = 1;
+      if (m1->kind == ta_TK_ID && (!strcmp(m1->text, "transparent_union") || !strcmp(m1->text, "__transparent_union__")))
+        ta_pending_transparent = 1;
+      if (m1->kind == ta_TK_ID && (!strcmp(m1->text, "__vector_size__") || !strcmp(m1->text, "vector_size")) &&
+          ta_is(m2, "(")) {
+        /* the byte count is a constant expression */
+        ta_P sub;
+        int j, depth = 0, bad = 0;
+        for (j = i + 1; j < p->end; j++) {
+          if (ta_is(&p->t[j], "("))
+            depth++;
+          else if (ta_is(&p->t[j], ")") && --depth == 0)
+            break;
+        }
+        sub.t = p->t;
+        sub.i = i + 2;
+        sub.end = j;
+        ta_pending_vector = ta_ev_cond_at(&sub, &bad);
+        if (bad || sub.i != sub.end)
+          ta_pending_vector = -1;
+      }
+      if (m1->kind == ta_TK_ID && (!strcmp(m1->text, "aligned") || !strcmp(m1->text, "__aligned__"))) {
+        if (ta_is(m2, "(") && m3->kind == ta_TK_NUM && ta_is(m4, ")"))
+          ta_pending_aligned = strtol(m3->text, NULL, 0);
+        else
+          ta_pending_aligned = 16; /* aligned with no size: the largest alignment on x86-64 */
+      }
+      if (m1->kind == ta_TK_ID && (!strcmp(m1->text, "__mode__") || !strcmp(m1->text, "mode")) && ta_is(m2, "(") &&
+          m3->kind == ta_TK_ID && ta_is(m4, ")"))
+        ta_pending_mode = m3->text;
+    }
+    ta_skip_balanced(p);
+    return 1;
+  }
+  if (!strcmp(k->text, "__attribute__") || !strcmp(k->text, "__attribute") || !strcmp(k->text, "__declspec") ||
+      !strcmp(k->text, "__asm__") || !strcmp(k->text, "__asm") || !strcmp(k->text, "asm") ||
+      !strcmp(k->text, "_Alignas") || !strcmp(k->text, "__alignof__")) {
+    ta_adv(p);
+    if (ta_isp(p, "("))
+      ta_skip_balanced(p);
+    return 1;
+  }
+  return 0;
+}
+
+static int ta_starts_type(ta_P *p) {
+  ta_Tok *k = ta_pk(p);
+  return k->kind == ta_TK_ID && (ta_builtin_word(k->text) || ta_qual_bit(k->text) || ta_typedef_find(k->text) ||
+                              !strcmp(k->text, "struct") || !strcmp(k->text, "union") ||
+                              !strcmp(k->text, "enum") || !strcmp(k->text, "const"));
+}
+
+static void ta_skip_attrs(ta_P *p) {
+  while (ta_skip_attr(p))
+    ;
+}
+
+static void ta_skip_ext(ta_P *p) {
+  while (ta_pk(p)->kind == ta_TK_ID && !strcmp(ta_pk(p)->text, "__extension__"))
+    ta_adv(p);
+}
+
+/* __extension__ before a declaration: clang's dump has no node for it. Before an expression it has one. */
+static int ta_ext_decl(ta_P *p) {
+  int k = 0;
+  while (ta_pk_at(p, k)->kind == ta_TK_ID && !strcmp(ta_pk_at(p, k)->text, "__extension__"))
+    k++;
+  if (!k)
+    return 0;
+  return ta_starts_type(&(ta_P){p->t, p->i + k, p->end}) || ta_is(ta_pk_at(p, k), "typedef") ||
+         ta_is(ta_pk_at(p, k), "static") || ta_is(ta_pk_at(p, k), "extern");
+}
+
+/* ---- typedef and tag tables ---- */
+
+typedef struct ta_Entry {
+  char *name;
+  ta_Type *type;
+  struct ta_Entry *next;
+} ta_Entry;
+#define ta_NBUCKET 8192
+static ta_Entry *ta_typedefs[ta_NBUCKET];
+
+static unsigned ta_hash(const char *s) {
+  unsigned h = 2166136261u;
+  while (*s)
+    h = (h ^ (unsigned char)*s++) * 16777619u;
+  return h % ta_NBUCKET;
+}
+
+/* Functions named by a prototype so far. A definition with an empty parameter list takes the prototype of an
+ * earlier declaration of its name, as C's composite type does; with none, it stays unprototyped. */
+static ta_Entry *ta_protos[ta_NBUCKET];
+
+static void ta_proto_mark(const char *name) {
+  ta_Entry *e = ta_xmalloc(sizeof *e);
+  unsigned h = ta_hash(name);
+  if (ta_proto_seen(name))
+    return;
+  e->name = ta_xdup(name);
+  e->type = NULL;
+  e->next = ta_protos[h];
+  ta_protos[h] = e;
+}
+
+static int ta_proto_seen(const char *name) {
+  ta_Entry *e;
+  for (e = ta_protos[ta_hash(name)]; e; e = e->next)
+    if (!strcmp(e->name, name))
+      return 1;
+  return 0;
+}
+
+/* File-scope variables and functions by name, for sizeof of a name. */
+static ta_Entry *ta_vars[ta_NBUCKET];
+
+static void ta_var_add(const char *name, ta_Type *t) {
+  ta_Entry *e = ta_xmalloc(sizeof *e);
+  unsigned h = ta_hash(name);
+  e->name = ta_xdup(name);
+  e->type = t;
+  e->next = ta_vars[h];
+  ta_vars[h] = e;
+}
+
+static ta_Type *ta_var_find(const char *name) {
+  ta_Entry *e;
+  for (e = ta_vars[ta_hash(name)]; e; e = e->next)
+    if (!strcmp(e->name, name))
+      return e->type;
+  return NULL;
+}
+
+static ta_Type *ta_typedef_find(const char *name) {
+  ta_Entry *e;
+  int found;
+  ta_Type *lt = ta_local_typedef_find(name, &found);
+  if (found)
+    return lt;
+  for (e = ta_typedefs[ta_hash(name)]; e; e = e->next)
+    if (!strcmp(e->name, name))
+      return e->type;
+  return NULL;
+}
+
+static void ta_typedef_add(const char *name, ta_Type *t) {
+  ta_Entry *e = ta_xmalloc(sizeof *e);
+  unsigned h = ta_hash(name);
+  e->name = ta_xdup(name);
+  e->type = t;
+  e->next = ta_typedefs[h];
+  ta_typedefs[h] = e;
+}
+
+static ta_Type *ta_builtin_type(const char *spelling) {
+  ta_Type *t = ta_mk(ta_K_BUILTIN);
+  t->name = ta_xdup(spelling);
+  return t;
+}
+
+static ta_Type *ta_fn_of(ta_Type *ret, int np, ta_Type **params) {
+  ta_Type *f = ta_mk(ta_K_FN);
+  int i;
+  f->inner = ret;
+  f->np = np;
+  f->proto = 1;
+  f->params = ta_xmalloc((size_t)np * sizeof *f->params);
+  f->pnames = ta_xmalloc((size_t)np * sizeof *f->pnames);
+  f->ptok = ta_xmalloc((size_t)np * sizeof *f->ptok);
+  for (i = 0; i < np; i++) {
+    f->params[i] = params[i];
+    f->pnames[i] = ta_xdup("");
+    f->ptok[i] = NULL;
+  }
+  return f;
+}
+
+static void ta_builtin_fns(void) {
+  ta_Type *tg = ta_fn_of(ta_builtin_type("int"), 0, NULL);
+  int i;
+  static const char *const generic[] = {
+      "__builtin_isnan", "__builtin_isinf", "__builtin_isinf_sign", "__builtin_isfinite", "__builtin_isnormal",
+      "__builtin_signbit", "__builtin_isgreater", "__builtin_isgreaterequal", "__builtin_isless",
+      "__builtin_islessequal", "__builtin_islessgreater", "__builtin_isunordered", NULL};
+  ta_Type *cstr = ta_mk(ta_K_PTR), *cc = ta_mk(ta_K_QUAL);
+  cc->quals = ta_Q_CONST;
+  cc->inner = ta_builtin_type("char");
+  cstr->inner = cc;
+  ta_var_add("__builtin_nanf", ta_fn_of(ta_builtin_type("float"), 1, &cstr));
+  ta_var_add("__builtin_nan", ta_fn_of(ta_builtin_type("double"), 1, &cstr));
+  ta_var_add("__builtin_inff", ta_fn_of(ta_builtin_type("float"), 0, NULL));
+  ta_var_add("__builtin_inf", ta_fn_of(ta_builtin_type("double"), 0, NULL));
+  ta_var_add("__builtin_huge_valf", ta_fn_of(ta_builtin_type("float"), 0, NULL));
+  ta_var_add("__builtin_huge_val", ta_fn_of(ta_builtin_type("double"), 0, NULL));
+  tg->proto = 0;
+  tg->generic = 1;
+  for (i = 0; generic[i]; i++)
+    ta_var_add(generic[i], tg);
+  {
+    ta_Type *ll[2];
+    ll[0] = ta_builtin_type("long");
+    ll[1] = ta_builtin_type("long");
+    ta_var_add("__builtin_expect", ta_fn_of(ta_builtin_type("long"), 2, ll));
+  }
+  ta_var_add("__builtin_unreachable", ta_fn_of(ta_builtin_type("void"), 0, NULL));
+  {
+    /* the lock-freedom queries take a size and a pointer, and clang declares them with those */
+    ta_Type *cv = ta_mk(ta_K_QUAL), *vp = ta_mk(ta_K_PTR), *ps[2];
+    cv->quals = ta_Q_CONST | ta_Q_VOLATILE;
+    cv->inner = ta_builtin_type("void");
+    vp->inner = cv;
+    ps[0] = ta_builtin_type("unsigned long");
+    ps[1] = vp;
+    ta_var_add("__atomic_is_lock_free", ta_fn_of(ta_builtin_type("_Bool"), 2, ps));
+    ta_var_add("__atomic_always_lock_free", ta_fn_of(ta_builtin_type("_Bool"), 2, ps));
+  }
+  {
+    ta_Type *cv = ta_mk(ta_K_QUAL), *cvp = ta_mk(ta_K_PTR), *pf;
+    cv->quals = ta_Q_CONST;
+    cv->inner = ta_builtin_type("void");
+    cvp->inner = cv;
+    pf = ta_fn_of(ta_builtin_type("void"), 1, &cvp);
+    pf->variadic = 1;
+    ta_var_add("__builtin_prefetch", pf);
+  }
+  {
+    static const char *const fixed[][3] = {
+        {"__builtin_bswap16", "unsigned short", "unsigned short"},
+        {"__builtin_bswap32", "unsigned int", "unsigned int"},
+        {"__builtin_bswap64", "unsigned long", "unsigned long"},
+        {"__builtin_clz", "int", "unsigned int"},
+        {"__builtin_clzl", "int", "unsigned long"},
+        {"__builtin_clzll", "int", "unsigned long long"},
+        {"__builtin_ctz", "int", "unsigned int"},
+        {"__builtin_ctzl", "int", "unsigned long"},
+        {"__builtin_ctzll", "int", "unsigned long long"},
+        {"__builtin_popcount", "int", "unsigned int"},
+        {"__builtin_popcountl", "int", "unsigned long"},
+        {"__builtin_popcountll", "int", "unsigned long long"},
+        {"__builtin_parity", "int", "unsigned int"},
+        {"__builtin_parityl", "int", "unsigned long"},
+        {"__builtin_parityll", "int", "unsigned long long"},
+        {"__builtin_assume", "void", "_Bool"},
+    };
+    size_t k;
+    for (k = 0; k < sizeof fixed / sizeof fixed[0]; k++) {
+      ta_Type *pt = ta_builtin_type(fixed[k][2]);
+      ta_var_add(fixed[k][0], ta_fn_of(ta_builtin_type(fixed[k][1]), 1, &pt));
+    }
+  }
+  {
+    ta_Type *tag = ta_mk(ta_K_TAG), *vp = ta_mk(ta_K_PTR), *vps[2], *start, *end, *copy;
+    tag->name = ta_xdup("struct __va_list_tag");
+    vp->inner = tag;
+    vps[0] = vp;
+    vps[1] = vp;
+    start = ta_fn_of(ta_builtin_type("void"), 1, vps);
+    start->variadic = 1;
+    start->vastart = 1;
+    ta_var_add("__builtin_va_start", start);
+    end = ta_fn_of(ta_builtin_type("void"), 1, vps);
+    ta_var_add("__builtin_va_end", end);
+    copy = ta_fn_of(ta_builtin_type("void"), 2, vps);
+    ta_var_add("__builtin_va_copy", copy);
+  }
+  ta_var_add("__builtin_trap", ta_fn_of(ta_builtin_type("void"), 0, NULL));
+}
+
+static void ta_typedef_builtins(void) {
+  ta_Type *va = ta_mk(ta_K_ARR), *tag = ta_mk(ta_K_TAG);
+  tag->name = ta_xdup("struct __va_list_tag");
+  va->hasn = 1;
+  va->n = 1;
+  va->inner = tag;
+  ta_typedef_add("__builtin_va_list", va);
+  ta_typedef_add("__int128_t", ta_builtin_type("__int128"));
+  ta_typedef_add("__uint128_t", ta_builtin_type("unsigned __int128"));
+}
+
+/* ---- struct, union and enum layout, for sizes and offsets. x86-64 System V: natural alignment, bitfields
+ * packed into units of their type, and a packed struct's members unaligned. ---- */
+
+struct ta_Member {
+  char *name;   /* "" for an unnamed bitfield or an anonymous struct or union */
+  ta_Type *t;
+  int anon, has_width, wunknown, packed;
+  long width, aligned, offset;
+};
+
+struct ta_TagDef {
+  char *key;
+  int is_union, packed, known, transparent;
+  long aligned, size, align;
+  ta_Member *m;
+  int nm, cm;
+  ta_TagDef *next;
+};
+
+static ta_TagDef *ta_tagtab[ta_NBUCKET];
+
+static ta_TagDef *ta_tag_find(const char *key) {
+  ta_TagDef *d;
+  for (d = ta_tagtab[ta_hash(key)]; d; d = d->next)
+    if (!strcmp(d->key, key))
+      return d;
+  return NULL;
+}
+
+static void ta_tag_add(ta_TagDef *d) {
+  unsigned h = ta_hash(d->key);
+  d->next = ta_tagtab[h];
+  ta_tagtab[h] = d;
+}
+
+static long ta_size_of(ta_Type *t, int *bad);
+static long ta_align_of(ta_Type *t, int *bad);
+
+/* The natural size or alignment of a builtin scalar on x86-64 LP64. */
+static int ta_builtin_scalar(const char *n, long *size, long *align) {
+  static const struct {
+    const char *n;
+    long size, align;
+  } tab[] = {
+      {"char", 1, 1},          {"signed char", 1, 1},   {"unsigned char", 1, 1},  {"_Bool", 1, 1},
+      {"short", 2, 2},         {"unsigned short", 2, 2}, {"int", 4, 4},           {"unsigned int", 4, 4},
+      {"float", 4, 4},         {"long", 8, 8},          {"unsigned long", 8, 8},  {"long long", 8, 8},
+      {"unsigned long long", 8, 8}, {"double", 8, 8},   {"long double", 16, 16},  {"__int128", 16, 16},
+      {"unsigned __int128", 16, 16}, {"__float128", 16, 16}, {"_Complex float", 8, 4},
+      {"_Complex double", 16, 8}, {"_Complex long double", 32, 16}, {"_Complex __float128", 32, 16},
+      {"_Float16", 2, 2},      {"__fp16", 2, 2},        {"__bf16", 2, 2},
+      {NULL, 0, 0}};
+  int i;
+  for (i = 0; tab[i].n; i++)
+    if (!strcmp(tab[i].n, n)) {
+      *size = tab[i].size;
+      *align = tab[i].align;
+      return 1;
+    }
+  return 0;
+}
+
+static long ta_round_up(long v, long a) {
+  return a ? (v + a - 1) / a * a : v;
+}
+
+/* The members' offsets and the tag's size and alignment. A member of unknown size makes the tag unknown. */
+static void ta_layout(ta_TagDef *d) {
+  long bits = 0, maxal = 1, union_size = 0;
+  int i;
+  d->known = 1;
+  for (i = 0; i < d->nm; i++) {
+    ta_Member *m = &d->m[i];
+    long sz, al;
+    int bad = 0;
+    ta_Type *t = m->t;
+    if (m->wunknown) {
+      d->known = 0;
+      return;
+    }
+    if (m->has_width && m->width == 0 && !m->name[0]) {
+      /* a zero-width bitfield starts the next unit */
+      long unit = 8 * (t ? ta_size_of(t, &bad) : 1);
+      if (!d->is_union && unit > 0)
+        bits = ta_round_up(bits, unit);
+      continue;
+    }
+    {
+      ta_Type *u = t;
+      while (u->kind == ta_K_QUAL)
+        u = u->inner;
+      if (u->kind == ta_K_ARR && !u->hasn) {
+        /* a flexible array member: no size of its own, aligned as its element */
+        sz = 0;
+        al = ta_align_of(u->inner, &bad);
+      } else {
+        sz = ta_size_of(t, &bad);
+        al = ta_align_of(t, &bad);
+      }
+    }
+    if (bad) {
+      d->known = 0;
+      return;
+    }
+    if (d->packed || m->packed)
+      al = 1;
+    if (m->aligned > al)
+      al = m->aligned;
+    if (!m->has_width) {
+      if (d->is_union) {
+        if (sz > union_size)
+          union_size = sz;
+        m->offset = 0;
+      } else {
+        bits = ta_round_up(bits, al * 8);
+        m->offset = bits / 8;
+        bits += sz * 8;
+      }
+      if (al > maxal)
+        maxal = al;
+    } else {
+      long unit = sz * 8, w = m->width;
+      if (d->is_union) {
+        if ((w + 7) / 8 > union_size)
+          union_size = (w + 7) / 8;
+        m->offset = 0;
+      } else {
+        long start = bits;
+        if (!d->packed && unit > 0 && start / unit != (start + w - 1) / unit)
+          start = ta_round_up(start, unit);
+        m->offset = start / 8;
+        bits = start + w;
+      }
+      if (m->name[0] && al > maxal && !d->packed)
+        maxal = al;
+    }
+  }
+  if (d->aligned > maxal)
+    maxal = d->aligned;
+  d->align = maxal;
+  d->size = d->is_union ? ta_round_up(union_size, maxal) : ta_round_up((bits + 7) / 8, maxal);
+}
+
+/* ---- canonical spelling, as canon.py prints it ---- */
+
+static char *ta_builtin_name(char **w, int n) {
+  int cplx = 0, unsig = 0, sig = 0, longs = 0, i, c_char = 0, c_short = 0, c_int128 = 0, c_double = 0,
+      c_float = 0, c_void = 0, c_bool = 0, only_int_words = 1, nonempty = 0;
+  char buf[64];
+  for (i = 0; i < n; i++) {
+    const char *x = w[i];
+    if (!strcmp(x, "_Complex")) {
+      cplx = 1;
+      continue;
+    }
+    if (!strcmp(x, "_Imaginary"))
+      return NULL;
+    nonempty = 1;
+    if (!strcmp(x, "unsigned"))
+      unsig = 1;
+    else if (!strcmp(x, "signed"))
+      sig = 1;
+    else if (!strcmp(x, "long"))
+      longs++;
+    else if (!strcmp(x, "char"))
+      c_char = 1;
+    else if (!strcmp(x, "short"))
+      c_short = 1;
+    else if (!strcmp(x, "__int128"))
+      c_int128 = 1;
+    else if (!strcmp(x, "double"))
+      c_double = 1;
+    else if (!strcmp(x, "float"))
+      c_float = 1;
+    else if (!strcmp(x, "void"))
+      c_void = 1;
+    else if (!strcmp(x, "_Bool"))
+      c_bool = 1;
+    if (strcmp(x, "int") && strcmp(x, "signed") && strcmp(x, "unsigned"))
+      only_int_words = 0;
+  }
+  if (c_int128)
+    snprintf(buf, sizeof buf, "%s", unsig ? "unsigned __int128" : "__int128");
+  else if (c_char)
+    snprintf(buf, sizeof buf, "%s", unsig ? "unsigned char" : (sig ? "signed char" : "char"));
+  else if (c_short)
+    snprintf(buf, sizeof buf, "%s", unsig ? "unsigned short" : "short");
+  else if (c_double)
+    snprintf(buf, sizeof buf, "%s", longs ? "long double" : "double");
+  else if (c_float)
+    snprintf(buf, sizeof buf, "float");
+  else if (c_void)
+    snprintf(buf, sizeof buf, "void");
+  else if (c_bool)
+    snprintf(buf, sizeof buf, "_Bool");
+  else if (longs == 2)
+    snprintf(buf, sizeof buf, "%s", unsig ? "unsigned long long" : "long long");
+  else if (longs == 1)
+    snprintf(buf, sizeof buf, "%s", unsig ? "unsigned long" : "long");
+  else if (nonempty && only_int_words)
+    snprintf(buf, sizeof buf, "%s", unsig ? "unsigned int" : "int");
+  else if (!nonempty && (unsig || sig))
+    snprintf(buf, sizeof buf, "%s", unsig ? "unsigned int" : "int");
+  else {
+    buf[0] = '\0';
+    for (i = 0; i < n; i++) {
+      if (!strcmp(w[i], "_Complex"))
+        continue;
+      if (buf[0])
+        strcat(buf, " ");
+      strcat(buf, w[i]);
+    }
+  }
+  if (cplx) {
+    char *s = ta_xmalloc(strlen(buf) + 10);
+    strcpy(s, "_Complex ");
+    strcat(s, buf);
+    return s;
+  }
+  return ta_xdup(buf);
+}
+
+typedef struct {
+  char *s;
+  size_t n, cap;
+} ta_Buf;
+
+static void ta_put(ta_Buf *b, const char *s) {
+  size_t l = strlen(s);
+  if (b->n + l + 1 > b->cap) {
+    b->cap = (b->n + l + 1) * 2;
+    b->s = realloc(b->s, b->cap);
+    if (!b->s) {
+      fprintf(stderr, "decls: out of memory\n");
+      exit(3);
+    }
+  }
+  memcpy(b->s + b->n, s, l);
+  b->n += l;
+  b->s[b->n] = '\0';
+}
+
+/* A parameter's type after C's adjustments: top-level qualifiers go, an array becomes a pointer, a function a
+ * pointer to one. */
+static ta_Type *ta_adjust(ta_Type *t) {
+  while (t->kind == ta_K_QUAL)
+    t = t->inner;
+  if (t->kind == ta_K_ARR) {
+    ta_Type *p = ta_mk(ta_K_PTR);
+    p->inner = t->inner;
+    return p;
+  }
+  if (t->kind == ta_K_FN) {
+    ta_Type *p = ta_mk(ta_K_PTR);
+    p->inner = t;
+    return p;
+  }
+  return t;
+}
+
+/* A declaration's tokens from `from` up to `to`, as clang prints a type: the storage class and the token at `skip`
+ * (a name) left out, and with `adj`, an array's dimensions turned into a pointer. A parenthesis means a type this
+ * doesn't spell, so NULL. */
+static char *ta_spell_tokens(ta_P *p, size_t from, size_t to, size_t skip, int adj) {
+  static const char *const storage[] = {"static", "extern", "inline", "__inline", "__inline__", "register", "auto",
+                                        NULL};
+  ta_Buf b;
+  const char *prev = NULL;
+  size_t i;
+  int skipping = 0, depth = 0;
+  memset(&b, 0, sizeof b);
+  for (i = from; i < to; i++) {
+    ta_Tok *k = &p->t[i];
+    const char *cur = k->text;
+    int j;
+    if (skipping) {
+      /* an attribute or an asm name, with its parenthesized operand, is not part of the type */
+      if (!strcmp(cur, "("))
+        depth++;
+      else if (!strcmp(cur, ")") && --depth == 0)
+        skipping = 0;
+      continue;
+    }
+    if (!strcmp(cur, "__attribute__") || !strcmp(cur, "__attribute") || !strcmp(cur, "__asm__") ||
+        !strcmp(cur, "__asm") || !strcmp(cur, "asm")) {
+      skipping = 1;
+      depth = 0;
+      continue;
+    }
+    if (i == skip)
+      continue;
+    /* clang prints the keyword a spelling stands for */
+    if (!strcmp(cur, "__restrict") || !strcmp(cur, "__restrict__"))
+      cur = "restrict";
+    else if (!strcmp(cur, "__volatile") || !strcmp(cur, "__volatile__"))
+      cur = "volatile";
+    else if (!strcmp(cur, "__const"))
+      cur = "const";
+    for (j = 0; storage[j]; j++)
+      if (!strcmp(cur, storage[j]))
+        break;
+    if (storage[j])
+      continue;
+    if (!strcmp(cur, "(")) {
+      free(b.s);
+      return NULL;
+    }
+    if (adj && !strcmp(cur, "[")) {
+      if (prev && strcmp(prev, "*"))
+        ta_put(&b, " ");
+      ta_put(&b, "*");
+      break;
+    }
+    if (prev && !(!strcmp(prev, "*") && (!strcmp(cur, "*") || !strcmp(cur, "const") ||
+                                         !strcmp(cur, "volatile") || !strcmp(cur, "restrict"))))
+      ta_put(&b, " ");
+    ta_put(&b, cur);
+    prev = cur;
+  }
+  if (!b.s)
+    return ta_xdup("");
+  return b.s;
+}
+
+static ta_Type *ta_cur_fn; /* the function whose body is being typed, and its name */
+static const char *ta_cur_fn_name;
+
+/* A type in C's spelling around a declarator, as clang prints a function's signature: `const char *`. */
+static char *ta_c_decl(ta_Type *t, const char *inner) {
+  char *out;
+  if (t->kind == ta_K_QUAL) {
+    static const char *const names[] = {"_Atomic", "const", "restrict", "volatile"};
+    static const unsigned bits[] = {ta_Q_ATOMIC, ta_Q_CONST, ta_Q_RESTRICT, ta_Q_VOLATILE};
+    char *base = NULL;
+    int i;
+    size_t n = 0;
+    for (i = 0; i < 4; i++)
+      if (t->quals & bits[i])
+        n += strlen(names[i]) + 1;
+    base = ta_xmalloc(n + 1);
+    base[0] = 0;
+    for (i = 0; i < 4; i++)
+      if (t->quals & bits[i]) {
+        strcat(base, names[i]);
+        strcat(base, " ");
+      }
+    out = ta_c_decl(t->inner, inner);
+    {
+      char *r = ta_xmalloc(strlen(base) + strlen(out) + 1);
+      strcpy(r, base);
+      strcat(r, out);
+      free(base);
+      free(out);
+      return r;
+    }
+  }
+  if (t->kind == ta_K_PTR) {
+    char *d = ta_xmalloc(strlen(inner) + 2);
+    d[0] = '*';
+    strcpy(d + 1, inner);
+    out = ta_c_decl(t->inner, d);
+    free(d);
+    return out;
+  }
+  {
+    const char *base = t->kind == ta_K_BUILTIN || t->kind == ta_K_TAG ? t->name : "?";
+    out = ta_xmalloc(strlen(base) + strlen(inner) + 2);
+    strcpy(out, base);
+    if (inner[0]) {
+      strcat(out, " ");
+      strcat(out, inner);
+    }
+    return out;
+  }
+}
+
+/* __PRETTY_FUNCTION__: the current function's signature, as clang spells it, with no parameter names. */
+static char *ta_pretty_signature(void) {
+  char *ret = ta_cur_fn->rtxt ? ta_xdup(ta_cur_fn->rtxt) : ta_c_decl(ta_cur_fn->inner, ""), *sig;
+  ta_Buf b;
+  int i;
+  memset(&b, 0, sizeof b);
+  ta_put(&b, ret);
+  if (ret[strlen(ret) - 1] != '*')
+    ta_put(&b, " ");
+  ta_put(&b, ta_cur_fn_name);
+  ta_put(&b, "(");
+  if (ta_cur_fn->np == 0 && ta_cur_fn->proto)
+    ta_put(&b, "void");
+  for (i = 0; i < ta_cur_fn->np; i++) {
+    char *pt = ta_cur_fn->ptxt && ta_cur_fn->ptxt[i] ? ta_xdup(ta_cur_fn->ptxt[i]) : ta_c_decl(ta_adjust(ta_cur_fn->params[i]), "");
+    if (i)
+      ta_put(&b, ", ");
+    ta_put(&b, pt);
+    free(pt);
+  }
+  if (ta_cur_fn->variadic)
+    ta_put(&b, ta_cur_fn->np ? ", ..." : "...");
+  ta_put(&b, ")");
+  sig = ta_xdup(b.s);
+  free(b.s);
+  free(ret);
+  return sig;
+}
+
+/* A parameter's own row keeps its qualifiers, such as restrict, and decays only an array or a function. */
+static ta_Type *ta_decay_param(ta_Type *t) {
+  ta_Type *inner = t;
+  ta_Type *p;
+  unsigned pq;
+  while (inner->kind == ta_K_QUAL)
+    inner = inner->inner;
+  if (inner->kind != ta_K_ARR && inner->kind != ta_K_FN)
+    return t;
+  p = ta_mk(ta_K_PTR);
+  p->inner = inner->kind == ta_K_ARR ? inner->inner : inner;
+  /* the qualifiers stay on the pointer: the declared ones, and those in the brackets */
+  pq = ta_quals_of(t) | (inner->kind == ta_K_ARR ? inner->quals : 0);
+  if (!pq)
+    return p;
+  {
+    ta_Type *out = ta_mk(ta_K_QUAL);
+    out->quals = pq;
+    out->inner = p;
+    return out;
+  }
+}
+
+static void ta_canon(ta_Buf *b, ta_Type *t) {
+  char num[32];
+  switch (t->kind) {
+  case ta_K_BUILTIN:
+  case ta_K_TAG:
+    ta_put(b, t->name);
+    break;
+  case ta_K_QUAL: {
+    static const char *const names[] = {"_Atomic", "const", "restrict", "volatile"};
+    static const unsigned bits[] = {ta_Q_ATOMIC, ta_Q_CONST, ta_Q_RESTRICT, ta_Q_VOLATILE};
+    int i, first = 1;
+    for (i = 0; i < 4; i++)
+      if (t->quals & bits[i]) {
+        if (!first)
+          ta_put(b, " ");
+        ta_put(b, names[i]);
+        first = 0;
+      }
+    ta_put(b, "(");
+    ta_canon(b, t->inner);
+    ta_put(b, ")");
+    break;
+  }
+  case ta_K_PTR:
+    ta_put(b, "ptr(");
+    ta_canon(b, t->inner);
+    ta_put(b, ")");
+    break;
+  case ta_K_VEC:
+    snprintf(num, sizeof num, "vector(%ld,", t->n);
+    ta_put(b, num);
+    ta_canon(b, t->inner);
+    ta_put(b, ")");
+    break;
+  case ta_K_ARR:
+    ta_put(b, "arr(");
+    if (t->hasn) {
+      snprintf(num, sizeof num, "%ld", t->n);
+      ta_put(b, num);
+    } else
+      ta_put(b, "?");
+    ta_put(b, ",");
+    ta_canon(b, t->inner);
+    ta_put(b, ")");
+    break;
+  case ta_K_FN: {
+    int i;
+    ta_put(b, t->proto ? "fn(" : "fnu(");
+    for (i = 0; i < t->np; i++) {
+      if (i)
+        ta_put(b, ",");
+      ta_canon(b, ta_adjust(t->params[i]));
+    }
+    if (t->variadic)
+      ta_put(b, t->np ? ",..." : "...");
+    ta_put(b, ")->");
+    ta_canon(b, t->inner);
+    break;
+  }
+  }
+}
+
+static char *ta_spell(ta_Type *t) {
+  ta_Buf b = {0};
+  ta_canon(&b, t);
+  return b.s ? b.s : ta_xdup("");
+}
+
+/* The same type as C spells it, as a type name: "const struct X *", "float (*)(int)". The hub compares and
+ * writes types this way; the canonical spelling is for the comparison with clang. */
+static ta_Type *ta_unq(ta_Type *t);
+
+static char *ta_join3(const char *a, const char *sep, const char *b) {
+  size_t la = strlen(a), ls = strlen(sep), lb = strlen(b);
+  char *r = ta_xmalloc(la + ls + lb + 1);
+  memcpy(r, a, la);
+  memcpy(r + la, sep, ls);
+  memcpy(r + la + ls, b, lb + 1);
+  return r;
+}
+
+static char *ta_cdecl_of(ta_Type *t, const char *d);
+
+/* the parameters of fn, as a list: "int, float", or "void" for a prototype with none */
+static char *ta_cdecl_params(ta_Type *fn) {
+  char *r = ta_xdup(fn->np || !fn->proto ? "" : "void");
+  int i;
+  for (i = 0; i < fn->np; i++) {
+    char *s = ta_cdecl_of(fn->params[i], ""), *n = ta_join3(r, i ? ", " : "", s);
+    free(r);
+    free(s);
+    r = n;
+  }
+  if (fn->variadic) {
+    char *n = ta_join3(r, fn->np ? ", " : "", "...");
+    free(r);
+    r = n;
+  }
+  return r;
+}
+
+static char *ta_cdecl_of(ta_Type *t, const char *d) {
+  char *r;
+  int ext = d && *d;
+  switch (t->kind) {
+  case ta_K_BUILTIN:
+  case ta_K_TAG:
+    return ext ? ta_join3(t->name, " ", d) : ta_xdup(t->name);
+  case ta_K_QUAL: {
+    static const char *const names[] = {"_Atomic", "const", "restrict", "volatile"};
+    static const unsigned bits[] = {ta_Q_ATOMIC, ta_Q_CONST, ta_Q_RESTRICT, ta_Q_VOLATILE};
+    char q[64] = "";
+    int i;
+    for (i = 0; i < 4; i++)
+      if (t->quals & bits[i]) {
+        if (q[0])
+          strcat(q, " ");
+        strcat(q, names[i]);
+      }
+    if (ta_unq(t->inner) == t->inner && t->inner->kind == ta_K_PTR) {
+      /* a qualified pointer: its qualifiers follow the star */
+      char *nd = ta_join3("* ", q, ext ? " " : "");
+      char *all = ext ? ta_join3(nd, "", d) : nd;
+      r = ta_cdecl_of(t->inner->inner, all);
+      if (ext)
+        free(all);
+      free(nd);
+      return r;
+    }
+    r = ta_cdecl_of(t->inner, d);
+    {
+      char *out = ta_join3(q, " ", r);
+      free(r);
+      return out;
+    }
+  }
+  case ta_K_PTR: {
+    int wrap = ta_unq(t->inner)->kind == ta_K_FN || ta_unq(t->inner)->kind == ta_K_ARR;
+    char *nd = ta_xdup("*");
+    char *x;
+    if (ext) {
+      x = ta_join3(nd, "", d);
+      free(nd);
+      nd = x;
+    }
+    if (wrap) {
+      x = ta_join3("(", nd, ")");
+      free(nd);
+      nd = x;
+    }
+    r = ta_cdecl_of(t->inner, nd);
+    free(nd);
+    return r;
+  }
+  case ta_K_ARR: {
+    char num[32], *nd, *x;
+    if (t->hasn)
+      snprintf(num, sizeof num, "%ld", t->n);
+    else
+      num[0] = 0;
+    nd = ta_join3("[", num, "]");
+    if (ext) {
+      x = ta_join3(d, "", nd);
+      free(nd);
+      nd = x;
+    }
+    r = ta_cdecl_of(t->inner, nd);
+    free(nd);
+    return r;
+  }
+  case ta_K_FN: {
+    char *ps = ta_cdecl_params(t), *nd, *x;
+    x = ta_join3("(", ps, ")");
+    free(ps);
+    nd = x;
+    if (ext) {
+      x = ta_join3(d, "", nd);
+      free(nd);
+      nd = x;
+    }
+    r = ta_cdecl_of(t->inner, nd);
+    free(nd);
+    return r;
+  }
+  default:
+    return ta_xdup("?");
+  }
+}
+
+static char *ta_cspell(ta_Type *t) {
+  return ta_cdecl_of(t, "");
+}
+
+/* ---- output ---- */
+
+static FILE *ta_decls_out; /* where the rows go */
+static int ta_quiet; /* parsing the builtins' prelude: its declarations are typed, but not printed */
+
+static int ta_c_types; /* the types print as C type names, for the hub */
+
+static void ta_row(ta_Tok *where, const char *kind, const char *name, ta_Type *t) {
+  char *c;
+  /* a declaration inside a function body is a local: its type is used, but its row is not printed */
+  if (ta_body_active || ta_quiet)
+    return;
+  c = ta_c_types ? ta_cspell(t) : ta_spell(t);
+  fprintf(ta_decls_out, "%s\t%d\t%d\t%s\t%s\t%s\n", ta_basename_of(ta_files[where->file]), where->line, where->col, kind, name, c);
+  free(c);
+}
+
+/* ---- constant expressions, for array sizes: integers, sizeof of a type, the usual operators. Anything else,
+ * such as an enumerator or a struct's size, is unknown, and the size prints as '?' ---- */
+
+static ta_Type *ta_type_name_at(ta_P *p);
+static long ta_size_of(ta_Type *t, int *bad);
+
+static int ta_op_level(ta_Tok *k) {
+  static const char *const lv[][3] = {{"||", NULL, NULL}, {"&&", NULL, NULL}, {"|", NULL, NULL},
+                                      {"^", NULL, NULL},  {"&", NULL, NULL},  {"==", "!=", NULL},
+                                      {"<", ">", "<=|>="}, {"<<", ">>", NULL}, {"+", "-", NULL},
+                                      {"*", "/", "%"}};
+  int level, j;
+  if (k->kind != ta_TK_PUNCT)
+    return -1;
+  for (level = 0; level < 10; level++)
+    for (j = 0; j < 3; j++) {
+      const char *o = lv[level][j];
+      if (!o)
+        continue;
+      if (!strcmp(o, "<=|>=")) {
+        if (!strcmp(k->text, "<=") || !strcmp(k->text, ">="))
+          return level;
+        continue;
+      }
+      if (!strcmp(o, k->text))
+        return level;
+    }
+  return -1;
+}
+
+static long ta_ev_cond(ta_P *p, int *bad);
+static void ta_soft_expect(ta_P *p, const char *s, int *bad);
+
+static long ta_literal_bytes(const char *text);
+
+static long ta_ev_unary(ta_P *p, int *bad) {
+  ta_Tok *k = ta_pk(p);
+  if (ta_is(k, "-") || ta_is(k, "+") || ta_is(k, "~") || ta_is(k, "!")) {
+    char op = k->text[0];
+    long v;
+    ta_adv(p);
+    v = ta_ev_unary(p, bad);
+    return op == '-' ? -v : op == '+' ? v : op == '~' ? ~v : !v;
+  }
+  if (ta_is(k, "(")) {
+    long v;
+    ta_adv(p);
+    if (ta_starts_type(p)) {
+      /* a cast: the value of the operand, which is what the sizes here need */
+      if (!ta_type_name_at(p))
+        *bad = 1;
+      ta_soft_expect(p, ")", bad);
+      return ta_ev_unary(p, bad);
+    }
+    v = ta_ev_cond(p, bad);
+    ta_soft_expect(p, ")", bad);
+    return v;
+  }
+  if (ta_is(k, "sizeof") && (ta_pk_at(p, 1)->kind == ta_TK_STR || (ta_is(ta_pk_at(p, 1), "(") && ta_pk_at(p, 2)->kind == ta_TK_STR))) {
+    /* sizeof of a string literal: its bytes and the terminator */
+    int paren = ta_is(ta_pk_at(p, 1), "(");
+    long n = 0;
+    ta_adv(p);
+    if (paren)
+      ta_adv(p);
+    while (ta_pk(p)->kind == ta_TK_STR) {
+      if (ta_pk(p)->text[0] != '"')
+        *bad = 1;
+      n += ta_literal_bytes(ta_pk(p)->text);
+      ta_adv(p);
+    }
+    if (paren)
+      ta_soft_expect(p, ")", bad);
+    return n + 1;
+  }
+  if (ta_is(k, "sizeof")) {
+    /* sizeof of a variable's name: its type is the file-scope declaration's */
+    ta_Tok *idt = NULL;
+    int paren = 0;
+    ta_Type *vt;
+    if (ta_is(ta_pk_at(p, 1), "(") && ta_pk_at(p, 2)->kind == ta_TK_ID && ta_is(ta_pk_at(p, 3), ")")) {
+      idt = ta_pk_at(p, 2);
+      paren = 1;
+    } else if (ta_pk_at(p, 1)->kind == ta_TK_ID)
+      idt = ta_pk_at(p, 1);
+    if (idt && (vt = ta_var_find(idt->text)) != NULL && !ta_typedef_find(idt->text)) {
+      ta_adv(p);
+      if (paren) {
+        ta_adv(p);
+        ta_adv(p);
+        ta_adv(p);
+      } else
+        ta_adv(p);
+      return ta_size_of(vt, bad);
+    }
+  }
+  if (ta_is(k, "sizeof")) {
+    ta_Type *t;
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      goto unknown;
+    ta_adv(p);
+    t = ta_type_name_at(p);
+    if (!t)
+      goto unknown;
+    ta_soft_expect(p, ")", bad);
+    return ta_size_of(t, bad);
+  }
+  if (ta_is(k, "__builtin_offsetof") || ta_is(k, "offsetof")) {
+    ta_Type *tt;
+    long off = 0;
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      goto unknown;
+    ta_adv(p);
+    tt = ta_type_name_at(p);
+    if (!tt)
+      goto unknown;
+    ta_soft_expect(p, ",", bad);
+    for (;;) {
+      ta_Tok *mn = ta_pk(p);
+      ta_Member *mem;
+      long o = 0;
+      if (mn->kind != ta_TK_ID) {
+        *bad = 1;
+        break;
+      }
+      ta_adv(p);
+      mem = ta_find_member(tt, mn->text, &o);
+      if (!mem) {
+        *bad = 1;
+        break;
+      }
+      off += o;
+      tt = mem->t;
+      if (ta_isp(p, ".")) {
+        ta_adv(p);
+        continue;
+      }
+      break;
+    }
+    ta_soft_expect(p, ")", bad);
+    return off;
+  }
+  if (ta_is(k, "__alignof__") || ta_is(k, "_Alignof") || ta_is(k, "__alignof") || ta_is(k, "alignof")) {
+    ta_Type *tt;
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      goto unknown;
+    ta_adv(p);
+    tt = ta_type_name_at(p);
+    if (!tt)
+      goto unknown;
+    ta_soft_expect(p, ")", bad);
+    return ta_align_of(tt, bad);
+  }
+  if (k->kind == ta_TK_ID) {
+    int known = 0;
+    long v = ta_enum_value(k->text, &known);
+    ta_adv(p);
+    if (!known)
+      *bad = 1;
+    return v;
+  }
+  if (k->kind == ta_TK_STR && k->text[0] == '\'') {
+    /* a character constant: the one byte it stands for, with the simple escapes */
+    const char *t = k->text + 1;
+    long v = 0;
+    ta_adv(p);
+    if (*t == '\\') {
+      static const char esc[] = "ntr0\\'\"abfv";
+      static const long val[] = {10, 9, 13, 0, '\\', '\'', '"', 7, 8, 12, 11};
+      const char *q = strchr(esc, t[1]);
+      if (!q || !t[1])
+        *bad = 1;
+      else
+        v = val[q - esc];
+    } else
+      v = (unsigned char)*t;
+    return v;
+  }
+  if (k->kind == ta_TK_NUM) {
+    char *end;
+    long v = strtol(k->text, &end, 0);
+    for (; *end; end++)
+      if (*end != 'u' && *end != 'U' && *end != 'l' && *end != 'L')
+        goto unknown;
+    ta_adv(p);
+    return v;
+  }
+unknown:
+  *bad = 1;
+  if (ta_pk(p)->kind != ta_TK_EOF)
+    ta_adv(p);
+  return 0;
+}
+
+static long ta_ev_bin(ta_P *p, int *bad, int level) {
+  long v;
+  if (level > 9)
+    return ta_ev_unary(p, bad);
+  v = ta_ev_bin(p, bad, level + 1);
+  while (ta_op_level(ta_pk(p)) == level) {
+    char *op = ta_xdup(ta_pk(p)->text);
+    long r;
+    ta_adv(p);
+    r = ta_ev_bin(p, bad, level + 1);
+    if (!strcmp(op, "||")) v = v || r;
+    else if (!strcmp(op, "&&")) v = v && r;
+    else if (!strcmp(op, "|")) v = v | r;
+    else if (!strcmp(op, "^")) v = v ^ r;
+    else if (!strcmp(op, "&")) v = v & r;
+    else if (!strcmp(op, "==")) v = v == r;
+    else if (!strcmp(op, "!=")) v = v != r;
+    else if (!strcmp(op, "<")) v = v < r;
+    else if (!strcmp(op, ">")) v = v > r;
+    else if (!strcmp(op, "<=")) v = v <= r;
+    else if (!strcmp(op, ">=")) v = v >= r;
+    else if (!strcmp(op, "<<")) v = v << r;
+    else if (!strcmp(op, ">>")) v = v >> r;
+    else if (!strcmp(op, "+")) v = v + r;
+    else if (!strcmp(op, "-")) v = v - r;
+    else if (!strcmp(op, "*")) v = v * r;
+    else if (!strcmp(op, "/") || !strcmp(op, "%")) {
+      if (!r) {
+        *bad = 1;
+        r = 1;
+      }
+      v = !strcmp(op, "/") ? v / r : v % r;
+    }
+    free(op);
+  }
+  return v;
+}
+
+typedef struct {
+  char *name;
+  long value;
+  int known;
+} ta_Enumerator;
+static ta_Enumerator *ta_enumerators;
+static int ta_nenum, ta_cenum;
+
+/* The enum tags with a negative enumerator: their compatible type is int, and otherwise unsigned int. */
+static char **ta_neg_enums;
+static int ta_nneg_enums, ta_cneg_enums;
+
+static void ta_enum_negative_mark(const char *tag) {
+  if (ta_nneg_enums == ta_cneg_enums) {
+    ta_cneg_enums = ta_cneg_enums ? ta_cneg_enums * 2 : 16;
+    ta_neg_enums = realloc(ta_neg_enums, (size_t)ta_cneg_enums * sizeof *ta_neg_enums);
+  }
+  ta_neg_enums[ta_nneg_enums++] = ta_xdup(tag);
+}
+
+static int ta_enum_negative(const char *tag) {
+  int i;
+  for (i = 0; i < ta_nneg_enums; i++)
+    if (!strcmp(ta_neg_enums[i], tag))
+      return 1;
+  return 0;
+}
+
+static void ta_enum_add(const char *name, long value, int known) {
+  if (ta_nenum == ta_cenum) {
+    ta_cenum = ta_cenum ? ta_cenum * 2 : 256;
+    ta_enumerators = realloc(ta_enumerators, (size_t)ta_cenum * sizeof *ta_enumerators);
+  }
+  ta_enumerators[ta_nenum].name = ta_xdup(name);
+  ta_enumerators[ta_nenum].value = value;
+  ta_enumerators[ta_nenum].known = known;
+  ta_nenum++;
+}
+
+/* The value of an enumerator: the last one of that name, as a later declaration shadows an earlier one. */
+static long ta_enum_value(const char *name, int *known) {
+  int i;
+  for (i = ta_nenum - 1; i >= 0; i--)
+    if (!strcmp(ta_enumerators[i].name, name)) {
+      *known = ta_enumerators[i].known;
+      return ta_enumerators[i].value;
+    }
+  *known = 0;
+  return 0;
+}
+
+static long ta_ev_cond_at(ta_P *p, int *bad) {
+  return ta_ev_cond(p, bad);
+}
+
+static void ta_soft_expect(ta_P *p, const char *s, int *bad) {
+  if (ta_isp(p, s))
+    ta_adv(p);
+  else
+    *bad = 1;
+}
+
+static long ta_ev_cond(ta_P *p, int *bad) {
+  long c = ta_ev_bin(p, bad, 0), a, b;
+  if (!ta_isp(p, "?"))
+    return c;
+  ta_adv(p);
+  a = ta_ev_cond(p, bad);
+  ta_soft_expect(p, ":", bad);
+  b = ta_ev_cond(p, bad);
+  return c ? a : b;
+}
+
+static ta_TagDef *ta_def_of(ta_Type *t) {
+  return t->def ? t->def : ta_tag_find(t->name);
+}
+
+/* The size of a type. A struct or union's comes from its layout; an enum is an int. Anything else unknown. */
+static long ta_size_of(ta_Type *t, int *bad) {
+  switch (t->kind) {
+  case ta_K_QUAL:
+    return ta_size_of(t->inner, bad);
+  case ta_K_PTR:
+    return 8;
+  case ta_K_FN:
+    break;
+  case ta_K_ARR:
+    if (!t->hasn) {
+      *bad = 1;
+      return 0;
+    }
+    return t->n * ta_size_of(t->inner, bad);
+  case ta_K_VEC:
+    return t->n * ta_size_of(t->inner, bad);
+  case ta_K_BUILTIN: {
+    long sz, al;
+    if (ta_builtin_scalar(t->name, &sz, &al))
+      return sz;
+    break;
+  }
+  case ta_K_TAG: {
+    ta_TagDef *d;
+    if (!strncmp(t->name, "enum ", 5))
+      return 4;
+    d = ta_def_of(t);
+    if (d && d->known)
+      return d->size;
+    break;
+  }
+  default:
+    break;
+  }
+  *bad = 1;
+  return 0;
+}
+
+static long ta_align_of(ta_Type *t, int *bad) {
+  switch (t->kind) {
+  case ta_K_QUAL:
+    return ta_align_of(t->inner, bad);
+  case ta_K_PTR:
+    return 8;
+  case ta_K_ARR:
+    return ta_align_of(t->inner, bad);
+  case ta_K_VEC:
+    return ta_size_of(t, bad);
+  case ta_K_BUILTIN: {
+    long sz, al;
+    if (ta_builtin_scalar(t->name, &sz, &al))
+      return al;
+    break;
+  }
+  case ta_K_TAG: {
+    ta_TagDef *d;
+    if (!strncmp(t->name, "enum ", 5))
+      return 4;
+    d = ta_def_of(t);
+    if (d && d->known)
+      return d->align;
+    break;
+  }
+  default:
+    break;
+  }
+  *bad = 1;
+  return 0;
+}
+
+/* The offset of member `name` in a struct or union, searching anonymous members too, and the member itself. */
+static ta_Member *ta_find_member(ta_Type *t, const char *name, long *off) {
+  ta_TagDef *d = ta_def_of(t);
+  int i;
+  if (!d || !d->known)
+    return NULL;
+  for (i = 0; i < d->nm; i++) {
+    ta_Member *m = &d->m[i];
+    if (!m->anon && m->name[0] && !strcmp(m->name, name)) {
+      *off += m->offset;
+      return m;
+    }
+    if (m->anon) {
+      long sub = 0;
+      ta_Member *r = ta_find_member(m->t, name, &sub);
+      if (r) {
+        *off += m->offset + sub;
+        return r;
+      }
+    }
+  }
+  return NULL;
+}
+
+/* ---- the grammar ---- */
+
+typedef struct {
+  int td;
+  unsigned quals;
+  int nwords;
+  char *words[32];
+  ta_Type *type;
+} ta_Spec;
+
+static ta_Type *ta_parse_tag(ta_P *p, ta_Spec *s);
+static int ta_starts_type(ta_P *p);
+static ta_Type *ta_declarator(ta_P *p, ta_Type *base, char **name, ta_Tok **at);
+static ta_Type *ta_suffixes(ta_P *p, ta_Type *t);
+
+static void ta_spec(ta_P *p, ta_Spec *s) {
+  memset(s, 0, sizeof *s);
+  for (;;) {
+    ta_Tok *k = ta_pk(p);
+    if (k->kind != ta_TK_ID) {
+      if (ta_skip_attr(p))
+        continue;
+      break;
+    }
+    if (!strcmp(k->text, "typedef")) {
+      s->td = 1;
+      ta_adv(p);
+    } else if (ta_storage_word(k->text) || ta_nullability(k->text)) {
+      ta_adv(p);
+    } else if (!strcmp(k->text, "_Atomic") && ta_is(ta_pk_at(p, 1), "(")) {
+      /* _Atomic(type) names a type, unlike the _Atomic qualifier */
+      ta_Type *inner;
+      ta_adv(p);
+      ta_adv(p);
+      inner = ta_type_name_at(p);
+      if (!inner)
+        ta_die(ta_files[k->file], k->line, "_Atomic of something that isn't a type", NULL);
+      ta_expect(p, ")");
+      s->type = inner;
+      s->quals |= ta_Q_ATOMIC;
+    } else if (ta_qual_bit(k->text)) {
+      s->quals |= ta_qual_bit(k->text);
+      ta_adv(p);
+    } else if (ta_skip_attr(p)) {
+      continue;
+    } else if (ta_builtin_word(k->text)) {
+      if (s->nwords == 32)
+        ta_die(ta_files[k->file], k->line, "too many type words", NULL);
+      s->words[s->nwords++] = !strcmp(k->text, "__signed__") || !strcmp(k->text, "__signed") ? "signed" : k->text;
+      ta_adv(p);
+    } else if (!strcmp(k->text, "struct") || !strcmp(k->text, "union") || !strcmp(k->text, "enum")) {
+      if (s->type || s->nwords)
+        break;
+      s->type = ta_parse_tag(p, s);
+    } else if (!s->type && !s->nwords && ta_typedef_find(k->text)) {
+      s->type = ta_typedef_find(k->text);
+      ta_adv(p);
+    } else
+      break;
+  }
+  if (!s->type) {
+    if (!s->nwords && !s->quals)
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "no type specifier", ta_pk(p)->text);
+    if (!s->nwords)
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "implicit int", NULL);
+    {
+      char *n = ta_builtin_name(s->words, s->nwords);
+      if (!n)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "unsupported type words", NULL);
+      s->type = ta_builtin_type(n);
+    }
+  }
+  if (s->quals) {
+    ta_Type *q = ta_mk(ta_K_QUAL);
+    q->quals = s->quals;
+    q->inner = s->type;
+    s->type = q;
+  }
+}
+
+/* A struct, union or enum: its key, and for a struct or union with a body, its members as FieldDecl rows. */
+static void ta_add_member(ta_TagDef *d, const char *name, ta_Type *t, int anon, int has_width, int wunknown,
+                       long width, long aligned) {
+  ta_Member *m;
+  if (d->nm == d->cm) {
+    d->cm = d->cm ? d->cm * 2 : 8;
+    d->m = realloc(d->m, (size_t)d->cm * sizeof *d->m);
+  }
+  m = &d->m[d->nm++];
+  m->name = ta_xdup(name);
+  m->t = t;
+  m->anon = anon;
+  m->has_width = has_width;
+  m->wunknown = wunknown;
+  m->width = width;
+  m->aligned = aligned;
+  m->packed = 0;
+  m->offset = 0;
+}
+
+static ta_Type *ta_parse_tag(ta_P *p, ta_Spec *s) {
+  ta_Tok *kw = ta_pk(p), *name = NULL;
+  ta_Type *t = ta_mk(ta_K_TAG);
+  char key[512];
+  int tpacked;
+  long talign;
+  ta_TagDef *d;
+  (void)s;
+  ta_adv(p);
+  ta_pending_packed = 0;
+  ta_pending_aligned = 0;
+  ta_skip_attrs(p);
+  if (ta_pk(p)->kind == ta_TK_ID && !ta_isp(p, "{")) {
+    name = ta_pk(p);
+    ta_adv(p);
+  }
+  if (name)
+    snprintf(key, sizeof key, "%s %s", kw->text, name->text);
+  else
+    snprintf(key, sizeof key, "%s @%s:%d", kw->text, ta_basename_of(ta_files[kw->file]), kw->line);
+  t->name = ta_xdup(key);
+  ta_skip_attrs(p);
+  tpacked = ta_pending_packed;
+  talign = ta_pending_aligned;
+  if (!ta_isp(p, "{"))
+    return t;
+  if (!strcmp(kw->text, "enum")) {
+    long next = 0;
+    int neg = 0;
+    ta_adv(p);
+    while (!ta_isp(p, "}")) {
+      ta_Tok *en = ta_pk(p);
+      int bad = 0;
+      long v = next;
+      if (en->kind != ta_TK_ID)
+        ta_die(ta_files[en->file], en->line, "enumerator", en->text);
+      ta_adv(p);
+      if (ta_isp(p, "=")) {
+        ta_P sub;
+        int depth = 0;
+        ta_adv(p);
+        sub.t = p->t;
+        sub.i = p->i;
+        while (p->i < p->end) {
+          ta_Tok *k = ta_pk(p);
+          if (ta_is(k, "(") || ta_is(k, "[") || ta_is(k, "{"))
+            depth++;
+          else if (ta_is(k, ")") || ta_is(k, "]") || ta_is(k, "}")) {
+            if (!depth)
+              break;
+            depth--;
+          } else if (ta_is(k, ",") && !depth)
+            break;
+          ta_adv(p);
+        }
+        sub.end = p->i;
+        {
+          ta_P whole = sub;
+          v = ta_ev_cond(&sub, &bad);
+          if (sub.i != sub.end)
+            bad = 1;
+          if (ta_body_active)
+            ta_enumerator_rows(&whole);
+        }
+      }
+      ta_enum_add(en->text, v, !bad);
+      if (v < 0)
+        neg = 1;
+      next = v + 1;
+      if (ta_isp(p, ","))
+        ta_adv(p);
+    }
+    if (neg)
+      ta_enum_negative_mark(t->name);
+    ta_adv(p);
+    return t;
+  }
+  d = ta_xmalloc(sizeof *d);
+  memset(d, 0, sizeof *d);
+  d->key = ta_xdup(t->name);
+  d->is_union = !strcmp(kw->text, "union");
+  ta_adv(p);
+  while (!ta_isp(p, "}")) {
+    ta_Spec m;
+    ta_Tok *mstart;
+    if (ta_pk(p)->kind == ta_TK_EOF)
+      ta_die(ta_files[kw->file], kw->line, "unclosed struct", NULL);
+    if (ta_isp(p, ";")) {
+      ta_adv(p);
+      continue;
+    }
+    mstart = ta_pk(p);
+    ta_spec(p, &m);
+    if (ta_isp(p, ";")) {
+      /* an anonymous struct or union member: clang's FieldDecl for it is implicit, so it's not listed */
+      if (m.type->kind == ta_K_TAG && strstr(m.type->name, " @"))
+        ta_add_member(d, "", m.type, 1, 0, 0, 0, 0);
+      ta_adv(p);
+      continue;
+    }
+    for (;;) {
+      char *name2 = NULL;
+      ta_Tok *at = NULL;
+      ta_Type *ty;
+      int has_width = 0, wunknown = 0;
+      long width = 0, aligned;
+      ta_pending_packed = 0;
+      ta_pending_aligned = 0;
+      ty = ta_declarator(p, m.type, &name2, &at);
+      if (ta_isp(p, ":")) {
+        /* a bitfield: its width is a constant expression */
+        ta_P sub;
+        int depth = 0, bad = 0;
+        ta_adv(p);
+        sub.t = p->t;
+        sub.i = p->i;
+        while (p->i < p->end) {
+          ta_Tok *k = ta_pk(p);
+          if (ta_is(k, "(") || ta_is(k, "[") || ta_is(k, "{"))
+            depth++;
+          else if (ta_is(k, ")") || ta_is(k, "]") || ta_is(k, "}")) {
+            if (!depth)
+              break;
+            depth--;
+          } else if ((ta_is(k, ",") || ta_is(k, ";")) && !depth)
+            break;
+          ta_adv(p);
+        }
+        sub.end = p->i;
+        width = ta_ev_cond(&sub, &bad);
+        if (sub.i != sub.end)
+          bad = 1;
+        has_width = !bad;
+        wunknown = bad;
+      }
+      ta_skip_attrs(p);
+      aligned = ta_pending_aligned;
+      if (!name2 && !has_width)
+        ta_die(ta_files[kw->file], kw->line, "member without a name", NULL);
+      if (name2)
+        ta_row(at, "FieldDecl", name2, ty);
+      else
+        /* an unnamed bit-field is a FieldDecl with no name, placed at its declaration's first token */
+        ta_row(mstart, "FieldDecl", "", ty);
+      ta_add_member(d, name2 ? name2 : "", ty, 0, has_width, wunknown, width, aligned);
+      if (ta_isp(p, ",")) {
+        ta_adv(p);
+        continue;
+      }
+      ta_expect(p, ";");
+      break;
+    }
+  }
+  ta_adv(p);
+  ta_pending_packed = 0;
+  ta_pending_aligned = 0;
+  ta_pending_transparent = 0;
+  ta_skip_attrs(p);
+  d->packed = tpacked || ta_pending_packed;
+  d->transparent = ta_pending_transparent;
+  d->aligned = talign > ta_pending_aligned ? talign : ta_pending_aligned;
+  ta_layout(d);
+  ta_tag_add(d);
+  t->def = d;
+  return t;
+}
+
+/* A declarator: its pointers, a nested declarator in parentheses, a name, and its suffixes. The name's token
+ * is returned too, for the line clang reports. */
+static ta_Type *ta_declarator(ta_P *p, ta_Type *base, char **name, ta_Tok **at) {
+  ta_Type *t = base;
+  for (;;) {
+    if (ta_skip_attr(p))
+      continue;
+    if (ta_isp(p, "*")) {
+      unsigned q = 0;
+      ta_Type *ptr;
+      ta_adv(p);
+      for (;;) {
+        ta_Tok *k = ta_pk(p);
+        if (k->kind == ta_TK_ID && ta_qual_bit(k->text)) {
+          q |= ta_qual_bit(k->text);
+          ta_adv(p);
+        } else if (k->kind == ta_TK_ID && ta_nullability(k->text)) {
+          ta_adv(p);
+        } else if (ta_skip_attr(p)) {
+          continue;
+        } else
+          break;
+      }
+      ptr = ta_mk(ta_K_PTR);
+      ptr->inner = t;
+      t = ptr;
+      if (q) {
+        ta_Type *qt = ta_mk(ta_K_QUAL);
+        qt->quals = q;
+        qt->inner = t;
+        t = qt;
+      }
+      continue;
+    }
+    break;
+  }
+  if (ta_isp(p, "(")) {
+    ta_Tok *n1 = ta_pk_at(p, 1);
+    int nested = ta_is(n1, "*") || ta_is(n1, "(") || ta_is(n1, "__attribute__") || ta_is(n1, "__extension__") ||
+                 ta_is(n1, "^") ||
+                 (n1->kind == ta_TK_ID && !ta_builtin_word(n1->text) && !ta_typedef_find(n1->text) &&
+                  !ta_qual_bit(n1->text) && !ta_storage_word(n1->text) && ta_is(ta_pk_at(p, 2), ")"));
+    if (nested) {
+      ta_P sub;
+      int depth = 1, start, close;
+      ta_adv(p);
+      start = p->i;
+      while (depth) {
+        ta_Tok *k = ta_pk(p);
+        if (k->kind == ta_TK_EOF)
+          ta_die(ta_files[k->file], k->line, "unclosed declarator", NULL);
+        if (ta_is(k, "("))
+          depth++;
+        else if (ta_is(k, ")"))
+          depth--;
+        ta_adv(p);
+      }
+      close = p->i - 1;
+      {
+        ta_Type *t2 = ta_suffixes(p, t);
+        sub.t = p->t;
+        sub.i = start;
+        sub.end = close;
+        t = ta_declarator(&sub, t2, name, at);
+        if (sub.i != sub.end)
+          ta_die(ta_files[ta_pk(&sub)->file], ta_pk(&sub)->line, "declarator not fully read", NULL);
+      }
+      return t;
+    }
+  }
+  if (ta_pk(p)->kind == ta_TK_ID && !ta_builtin_word(ta_pk(p)->text) && !ta_qual_bit(ta_pk(p)->text) &&
+      !ta_storage_word(ta_pk(p)->text) && !ta_nullability(ta_pk(p)->text)) {
+    *name = ta_pk(p)->text;
+    *at = ta_pk(p);
+    ta_adv(p);
+  }
+  return ta_suffixes(p, t);
+}
+
+/* The array and function suffixes of a declarator, applied as C applies them: the last one binds to the base
+ * first. */
+static ta_Type *ta_suffixes(ta_P *p, ta_Type *t) {
+  ta_Type **items = NULL;
+  int ni = 0, ci = 0, i;
+  for (;;) {
+    ta_skip_attrs(p);
+    if (ta_isp(p, "[")) {
+      ta_Type *a = ta_mk(ta_K_ARR);
+      int depth = 0, close, bad = 0;
+      long v;
+      ta_P sub;
+      ta_adv(p);
+      /* qualifiers in a parameter's brackets are the pointer's it decays to */
+      while (ta_is(ta_pk(p), "static") || ta_is(ta_pk(p), "const") || ta_is(ta_pk(p), "restrict") || ta_is(ta_pk(p), "__restrict") ||
+             ta_is(ta_pk(p), "volatile")) {
+        if (ta_is(ta_pk(p), "const"))
+          a->quals |= ta_Q_CONST;
+        else if (ta_is(ta_pk(p), "restrict") || ta_is(ta_pk(p), "__restrict"))
+          a->quals |= ta_Q_RESTRICT;
+        else if (ta_is(ta_pk(p), "volatile"))
+          a->quals |= ta_Q_VOLATILE;
+        ta_adv(p);
+      }
+      sub.t = p->t;
+      sub.i = p->i;
+      for (close = p->i; close < p->end; close++) {
+        ta_Tok *k = &p->t[close];
+        if (ta_is(k, "[") || ta_is(k, "(") || ta_is(k, "{"))
+          depth++;
+        else if (ta_is(k, "]") || ta_is(k, ")") || ta_is(k, "}")) {
+          if (!depth)
+            break;
+          depth--;
+        }
+      }
+      if (close >= p->end)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "unclosed array", NULL);
+      sub.end = close;
+      if (sub.i < sub.end) {
+        size_t at0 = sub.i;
+        v = ta_ev_cond(&sub, &bad);
+        if (sub.i != sub.end)
+          bad = 1;
+        if (bad && ta_body_active && ta_is(&p->t[at0], "sizeof") && ta_is(&p->t[at0 + 1], "("))
+          v = ta_body_sizeof(p, at0 + 2, close, &bad);
+        if (!bad) {
+          a->hasn = 1;
+          a->n = v;
+        }
+      }
+      p->i = close;
+      ta_expect(p, "]");
+      if (ni == ci) {
+        ci = ci ? ci * 2 : 4;
+        items = realloc(items, (size_t)ci * sizeof *items);
+      }
+      items[ni++] = a;
+    } else if (ta_isp(p, "(")) {
+      ta_Type *f = ta_mk(ta_K_FN);
+      ta_adv(p);
+      if (ta_isp(p, ")")) {
+        f->proto = 0;
+      } else if (ta_is(ta_pk(p), "void") && ta_is(ta_pk_at(p, 1), ")")) {
+        f->proto = 1;
+        ta_adv(p);
+      } else {
+        f->proto = 1;
+        for (;;) {
+          ta_Spec ps;
+          ta_Type *pt;
+          char *pname = NULL;
+          ta_Tok *pat = NULL;
+          if (ta_isp(p, "...")) {
+            f->variadic = 1;
+            ta_adv(p);
+            break;
+          }
+          size_t pfrom = p->i;
+          long pvec;
+          ta_pending_vector = 0;
+          ta_spec(p, &ps);
+          /* a vector attribute before a parameter's type is the type's: the base, as for a declaration */
+          pvec = ta_pending_vector;
+          ta_pending_vector = 0;
+          if (pvec)
+            ps.type = ta_apply_vector(ps.type, pvec);
+          pt = ta_declarator(p, ps.type, &pname, &pat);
+          f->params = realloc(f->params, (size_t)(f->np + 1) * sizeof *f->params);
+          f->pnames = realloc(f->pnames, (size_t)(f->np + 1) * sizeof *f->pnames);
+          f->ptok = realloc(f->ptok, (size_t)(f->np + 1) * sizeof *f->ptok);
+          f->ptxt = realloc(f->ptxt, (size_t)(f->np + 1) * sizeof *f->ptxt);
+          {
+            /* an array typedef's decay is clang's canonical pointer, not the name written: the fallback spells it */
+            int bracket = 0, j;
+            ta_Type *pu = pt;
+            for (j = (int)pfrom; j < (int)p->i; j++)
+              if (ta_is(&p->t[j], "["))
+                bracket = 1;
+            while (pu->kind == ta_K_QUAL)
+              pu = pu->inner;
+            f->ptxt[f->np] = !bracket && pu->kind == ta_K_ARR
+                                 ? NULL
+                                 : ta_spell_tokens(p, pfrom, p->i, pat ? (size_t)(pat - p->t) : (size_t)-1, 1);
+          }
+          f->params[f->np] = pt;
+          f->pnames[f->np] = pname ? ta_xdup(pname) : ta_xdup("");
+          /* clang places an unnamed parameter at the token that ends it: the comma or parenthesis after */
+          f->ptok[f->np] = pat ? pat : ta_pk(p);
+          f->np++;
+          if (ta_isp(p, ",")) {
+            ta_adv(p);
+            continue;
+          }
+          break;
+        }
+      }
+      ta_expect(p, ")");
+      if (ni == ci) {
+        ci = ci ? ci * 2 : 4;
+        items = realloc(items, (size_t)ci * sizeof *items);
+      }
+      items[ni++] = f;
+    } else
+      break;
+  }
+  for (i = ni - 1; i >= 0; i--) {
+    items[i]->inner = t;
+    t = items[i];
+  }
+  free(items);
+  return t;
+}
+
+static ta_Type *ta_type_name_at(ta_P *p) {
+  ta_Spec s;
+  ta_Type *t;
+  char *name = NULL;
+  ta_Tok *at = NULL;
+  if (!ta_starts_type(p))
+    return NULL;
+  ta_spec(p, &s);
+  t = ta_declarator(p, s.type, &name, &at);
+  if (name)
+    return NULL;
+  return t;
+}
+
+/* A scalar under __vector_size__(bytes): a vector of bytes / size lanes. */
+static ta_Type *ta_apply_vector(ta_Type *t, long bytes) {
+  int bad = 0;
+  long elem = ta_size_of(t, &bad);
+  ta_Type *v;
+  if (bad || elem <= 0 || bytes % elem) {
+    v = ta_mk(ta_K_BUILTIN);
+    v->name = ta_xdup("?vector");
+    return v;
+  }
+  v = ta_mk(ta_K_VEC);
+  v->n = bytes / elem;
+  v->hasn = 1;
+  v->inner = t;
+  return v;
+}
+
+/* A builtin's type under a __mode__: the widths of x86-64 LP64, which is what clang gives. */
+static ta_Type *ta_apply_mode(ta_Type *t, const char *mode) {
+  const char *n;
+  int uns;
+  if (t->kind != ta_K_BUILTIN)
+    return t;
+  n = t->name;
+  uns = !strncmp(n, "unsigned ", 9);
+  if (!strcmp(mode, "__word__") || !strcmp(mode, "word") || !strcmp(mode, "__DI__") || !strcmp(mode, "DI"))
+    return ta_builtin_type(uns ? "unsigned long" : "long");
+  if (!strcmp(mode, "__SI__") || !strcmp(mode, "SI"))
+    return ta_builtin_type(uns ? "unsigned int" : "int");
+  if (!strcmp(mode, "__HI__") || !strcmp(mode, "HI"))
+    return ta_builtin_type(uns ? "unsigned short" : "short");
+  if (!strcmp(mode, "__QI__") || !strcmp(mode, "QI"))
+    return ta_builtin_type(uns ? "unsigned char" : "signed char");
+  if (!strcmp(mode, "__TF__") || !strcmp(mode, "TF"))
+    return ta_builtin_type("__float128");
+  if (!strcmp(mode, "__TC__") || !strcmp(mode, "TC"))
+    return ta_builtin_type("_Complex __float128");
+  if (!strcmp(mode, "__DF__") || !strcmp(mode, "DF"))
+    return ta_builtin_type("double");
+  return t;
+}
+
+/* The bytes a string literal's token holds, its escapes decoded, not counting the terminator. */
+static long ta_literal_bytes(const char *text) {
+  long n = 0;
+  const char *q = strchr(text, '"') + 1;
+  for (; *q && *q != '"'; q++) {
+    if (*q != '\\') {
+      n++;
+      continue;
+    }
+    q++;
+    if (*q == 'x') {
+      q++;
+      while (isxdigit((unsigned char)*q))
+        q++;
+      q--;
+    } else if (*q >= '0' && *q <= '7') {
+      int d = 0;
+      while (d < 3 && *q >= '0' && *q <= '7') {
+        q++;
+        d++;
+      }
+      q--;
+    }
+    n++;
+  }
+  return n;
+}
+
+/* An unsized char array initialized by string literals: its size is their bytes and the terminator. */
+/* An unsized array initialized by a brace list: its size is the number of the list's top-level items. */
+static int ta_brace_size(ta_P *p, ta_Type *t) {
+  int i = p->i + 1, depth = 0, items = 0, any = 0;
+  if (!ta_is(&p->t[i < p->end ? i : i - 1], "{") || i >= p->end)
+    return 0;
+  for (i = p->i + 2; i < p->end; i++) {
+    ta_Tok *k = &p->t[i];
+    if (ta_is(k, "(") || ta_is(k, "[") || ta_is(k, "{")) {
+      if (!depth)
+        any = 1; /* an item may begin with a bracket, as NULL does once expanded: ((void *)0) */
+      depth++;
+    } else if (ta_is(k, ")") || ta_is(k, "]") || ta_is(k, "}")) {
+      if (!depth)
+        break;
+      depth--;
+    } else if (ta_is(k, ",") && !depth) {
+      if (any || items) {
+        items++;
+        any = 0;
+      }
+    } else if (!depth)
+      any = 1;
+  }
+  if (any)
+    items++;
+  if (!items)
+    return 0;
+  t->hasn = 1;
+  t->n = items;
+  return 1;
+}
+
+static int ta_string_size(ta_P *p, ta_Type *t) {
+  int i = p->i + 1;
+  long n = 0;
+  int count = 0;
+  ta_Type *e = t->inner;
+  while (e->kind == ta_K_QUAL)
+    e = e->inner;
+  if (e->kind != ta_K_BUILTIN ||
+      (strcmp(e->name, "char") && strcmp(e->name, "signed char") && strcmp(e->name, "unsigned char")))
+    return 0;
+  while (i < p->end && p->t[i].kind == ta_TK_STR && p->t[i].text[0] == '"') {
+    n += ta_literal_bytes(p->t[i].text);
+    count++;
+    i++;
+  }
+  if (!count || i >= p->end || !(ta_is(&p->t[i], ",") || ta_is(&p->t[i], ";")))
+    return 0;
+  t->hasn = 1;
+  t->n = n + 1;
+  return 1;
+}
+
+/* ---- function bodies: the statements and expressions, typed as clang types them. Each expression is a row,
+ * with its place (the start of its range) and its type, after the implicit conversions clang inserts. A body
+ * with a construct this doesn't handle is skipped whole, and its rows are not printed. ---- */
+
+typedef struct {
+  char *name;
+  ta_Type *t;
+  int td; /* a local typedef's name */
+} ta_Local;
+static ta_Local *ta_locals;
+static int ta_nlocals, ta_clocals;
+static int ta_scope_mark[512], ta_nscope;
+static ta_Type *ta_cur_ret;
+static ta_Type *ta_cur_switch; /* the controlling type of the switch being typed: its case labels convert to it */
+static ta_Buf ta_body_rows;
+
+typedef struct {
+  ta_Type *t;
+  int lval;
+  int nullc; /* a null pointer constant: 0, or a pointer cast of one */
+  ta_Tok *pos;
+} ta_Ex;
+
+static void ta_local_add(const char *name, ta_Type *t) {
+  if (ta_nlocals == ta_clocals) {
+    ta_clocals = ta_clocals ? ta_clocals * 2 : 64;
+    ta_locals = realloc(ta_locals, (size_t)ta_clocals * sizeof *ta_locals);
+  }
+  ta_locals[ta_nlocals].name = ta_xdup(name);
+  ta_locals[ta_nlocals].t = t;
+  ta_locals[ta_nlocals].td = 0;
+  ta_nlocals++;
+}
+
+static void ta_local_td_add(const char *name, ta_Type *t) {
+  ta_local_add(name, t);
+  ta_locals[ta_nlocals - 1].td = 1;
+}
+
+static ta_Type *ta_local_find(const char *name) {
+  int i;
+  for (i = ta_nlocals - 1; i >= 0; i--)
+    if (!ta_locals[i].td && !strcmp(ta_locals[i].name, name))
+      return ta_locals[i].t;
+  return NULL;
+}
+
+/* The typedef a name is in this scope, if one is: found says whether a local names it at all, and a variable
+ * named the same shadows the typedef. */
+static ta_Type *ta_local_typedef_find(const char *name, int *found) {
+  int i;
+  *found = 0;
+  for (i = ta_nlocals - 1; i >= 0; i--)
+    if (!strcmp(ta_locals[i].name, name)) {
+      *found = 1;
+      return ta_locals[i].td ? ta_locals[i].t : NULL;
+    }
+  return NULL;
+}
+
+static void ta_scope_push(void) {
+  ta_scope_mark[ta_nscope++] = ta_nlocals;
+}
+
+static void ta_scope_pop(void) {
+  ta_nlocals = ta_scope_mark[--ta_nscope];
+}
+
+static ta_Type *ta_unq(ta_Type *t) {
+  while (t->kind == ta_K_QUAL)
+    t = t->inner;
+  return t;
+}
+
+static unsigned ta_quals_of(ta_Type *t) {
+  unsigned q = 0;
+  while (t->kind == ta_K_QUAL) {
+    q |= t->quals;
+    t = t->inner;
+  }
+  return q;
+}
+
+static ta_Type *ta_add_quals(ta_Type *t, unsigned q) {
+  ta_Type *o, *u = ta_unq(t);
+  if (!q)
+    return t;
+  if (u->kind == ta_K_ARR) {
+    /* an array's qualifiers are its elements': clang's const array is an array of const elements */
+    ta_Type *a = ta_mk(ta_K_ARR);
+    *a = *u;
+    a->inner = ta_add_quals(u->inner, q);
+    return a;
+  }
+  o = ta_mk(ta_K_QUAL);
+  o->quals = q | ta_quals_of(t);
+  o->inner = ta_unq(t);
+  return o;
+}
+
+static int ta_is_vec(ta_Type *t) {
+  return ta_unq(t)->kind == ta_K_VEC;
+}
+
+static ta_Type *ta_ptr_to(ta_Type *t) {
+  ta_Type *p = ta_mk(ta_K_PTR);
+  p->inner = t;
+  return p;
+}
+
+static int ta_is_builtin(ta_Type *t, const char *name) {
+  t = ta_unq(t);
+  return t->kind == ta_K_BUILTIN && !strcmp(t->name, name);
+}
+
+static int ta_is_enum(ta_Type *t) {
+  t = ta_unq(t);
+  return t->kind == ta_K_TAG && !strncmp(t->name, "enum ", 5);
+}
+
+static int ta_integer_name(const char *n) {
+  static const char *const w[] = {"_Bool", "char", "signed char", "unsigned char", "short", "unsigned short",
+                                  "int", "unsigned int", "long", "unsigned long", "long long",
+                                  "unsigned long long", "__int128", "unsigned __int128", NULL};
+  int i;
+  for (i = 0; w[i]; i++)
+    if (!strcmp(n, w[i]))
+      return 1;
+  return 0;
+}
+
+static int ta_is_integer(ta_Type *t) {
+  ta_Type *u = ta_unq(t);
+  return ta_is_enum(t) || (u->kind == ta_K_BUILTIN && ta_integer_name(u->name));
+}
+
+static int ta_is_arith(ta_Type *t) {
+  ta_Type *u = ta_unq(t);
+  if (ta_is_enum(t))
+    return 1;
+  return u->kind == ta_K_BUILTIN && (ta_integer_name(u->name) || !strcmp(u->name, "float") ||
+                                  !strcmp(u->name, "double") || !strcmp(u->name, "long double"));
+}
+
+static ta_Type *ta_int_type(void) {
+  return ta_builtin_type("int");
+}
+
+/* The type an integer is promoted to: int for anything narrower, the enum's int. */
+static ta_Type *ta_promote(ta_Type *t) {
+  ta_Type *u = ta_unq(t);
+  if (ta_is_enum(t))
+    return ta_builtin_type(ta_enum_negative(u->name) ? "int" : "unsigned int");
+  if (u->kind == ta_K_BUILTIN && ta_integer_name(u->name)) {
+    const char *n = u->name;
+    if (!strcmp(n, "_Bool") || !strcmp(n, "char") || !strcmp(n, "signed char") ||
+        !strcmp(n, "unsigned char") || !strcmp(n, "short") || !strcmp(n, "unsigned short"))
+      return ta_int_type();
+  }
+  return u;
+}
+
+static int ta_int_rank(const char *n) {
+  if (!strcmp(n, "int") || !strcmp(n, "unsigned int"))
+    return 1;
+  if (!strcmp(n, "long") || !strcmp(n, "unsigned long"))
+    return 2;
+  if (!strcmp(n, "long long") || !strcmp(n, "unsigned long long"))
+    return 3;
+  return 4;
+}
+
+/* The usual arithmetic conversions: the common type of two arithmetic operands, each promoted first. */
+static ta_Type *ta_common_type(ta_Type *a, ta_Type *b) {
+  ta_Type *pa, *pb;
+  if (!ta_is_arith(a) || !ta_is_arith(b))
+    ta_die("<body>", 0, "a usual arithmetic conversion of a non-arithmetic operand", NULL);
+  pa = ta_promote(a);
+  pb = ta_promote(b);
+  const char *na = pa->name, *nb = pb->name;
+  int fa = pa->kind == ta_K_BUILTIN && !ta_integer_name(na), fb = pb->kind == ta_K_BUILTIN && !ta_integer_name(nb);
+  if (!strcmp(na, "long double") || !strcmp(nb, "long double"))
+    return ta_builtin_type("long double");
+  if (!strcmp(na, "double") || !strcmp(nb, "double"))
+    return ta_builtin_type("double");
+  if (!strcmp(na, "float") || !strcmp(nb, "float"))
+    return ta_builtin_type("float");
+  (void)fa;
+  (void)fb;
+  if (!strcmp(na, nb))
+    return pa;
+  {
+    int ua = !strncmp(na, "unsigned ", 9), ub = !strncmp(nb, "unsigned ", 9);
+    const char *sa = ua ? na + 9 : na, *sb = ub ? nb + 9 : nb;
+    if (ua == ub)
+      return ta_int_rank(na) >= ta_int_rank(nb) ? pa : pb;
+    {
+      const char *un = ua ? na : nb, *sn = ua ? sb : sa;
+      ta_Type *ut = ua ? pa : pb, *st = ua ? pb : pa;
+      long us = 0, ss = 0;
+      int bad = 0;
+      us = ta_size_of(ut, &bad);
+      ss = ta_size_of(st, &bad);
+      if (ta_int_rank(un) >= ta_int_rank(sn))
+        return ut;
+      if (ss > us)
+        return st;
+      {
+        char buf[64];
+        snprintf(buf, sizeof buf, "unsigned %s", sn);
+        return ta_builtin_type(buf);
+      }
+    }
+  }
+}
+
+static void ta_brow(ta_Tok *pos, const char *kind, const char *ta_canon) {
+  ta_Buf *b = &ta_body_rows;
+  char line[64];
+  if (!pos)
+    ta_die("<body>", 0, "an expression without a place", NULL);
+  snprintf(line, sizeof line, "%s\t%d\t%d\t%s\t\t", ta_basename_of(ta_files[pos->file]), pos->line, pos->col, kind);
+  ta_put(b, line);
+  ta_put(b, ta_canon);
+  ta_put(b, "\n");
+}
+
+/* One argument of a call to the function named callee: its position, and its type after the conversion to
+ * the parameter. The hub matches these to the calls of a dispatch symbol, in order. */
+static void ta_call_arg_row(ta_Tok *where, const char *callee, int idx, ta_Type *t) {
+  ta_Buf *b = &ta_body_rows;
+  char line[256], *c;
+  if (!where || ta_quiet || !ta_c_types) /* for the hub's types pass only: clang has no such rows */
+    return;
+  c = ta_c_types ? ta_cspell(t) : ta_spell(t);
+  snprintf(line, sizeof line, "%s\t%d\t%d\tCallArg\t%s#%d\t", ta_basename_of(ta_files[where->file]), where->line,
+           where->col, callee, idx);
+  ta_put(b, line);
+  ta_put(b, c);
+  ta_put(b, "\n");
+  free(c);
+}
+
+static ta_Ex *ta_emit_node(const char *kind, ta_Tok *pos, ta_Type *t, int lval) {
+  ta_Ex *e = ta_xmalloc(sizeof *e);
+  char *c = ta_spell(t);
+  ta_brow(pos, kind, c);
+  free(c);
+  e->t = t;
+  e->lval = lval;
+  e->nullc = 0;
+  e->pos = pos;
+  return e;
+}
+
+/* An lvalue used as a value: an array decays to a pointer to its element, a function to a pointer to itself, and
+ * any other lvalue is read (LValueToRValue), which takes the unqualified type. */
+static ta_Ex *ta_rv(ta_Ex *e) {
+  ta_Type *u = ta_unq(e->t);
+  if (e->lval && (ta_quals_of(e->t) & ta_Q_ATOMIC)) {
+    /* an atomic lvalue is loaded at its atomic type, then leaves the atomic type */
+    ta_emit_node("ImplicitCastExpr", e->pos, e->t, 0);
+    return ta_emit_node("ImplicitCastExpr", e->pos, u, 0);
+  }
+  if (u->kind == ta_K_ARR)
+    return ta_emit_node("ImplicitCastExpr", e->pos, ta_ptr_to(u->inner), 0);
+  if (u->kind == ta_K_FN)
+    return ta_emit_node("ImplicitCastExpr", e->pos, ta_ptr_to(u), 0);
+  if (e->lval)
+    return ta_emit_node("ImplicitCastExpr", e->pos, u, 0);
+  return e;
+}
+
+static ta_Ex *ta_convert(ta_Ex *e, ta_Type *to) {
+  char *a, *b;
+  int same;
+  to = ta_unq(to);
+  a = ta_spell(ta_unq(e->t));
+  b = ta_spell(to);
+  same = !strcmp(a, b);
+  free(a);
+  free(b);
+  if (same)
+    return e;
+  return ta_emit_node("ImplicitCastExpr", e->pos, to, 0);
+}
+
+static ta_Ex *ta_ex_binary(const char *op, ta_Ex *l, ta_Ex *r);
+static ta_Ex *ta_int_cond(ta_Ex *e);
+static ta_Ex *ta_ex_assign(ta_P *p);
+static ta_Ex *ta_ex_cond(ta_P *p);
+static ta_Ex *ta_ex_expr(ta_P *p);
+static ta_Ex *ta_ex_unary(ta_P *p);
+static void ta_ex_block(ta_P *p);
+static void ta_ex_stmt(ta_P *p);
+static ta_Type *ta_atomic_result(const char *nm, ta_Type *pointee);
+static ta_Ex *ta_splat(ta_Ex *e, ta_Type *vt);
+
+/* An enumerator's value, in a body: clang wraps the initializer in a ConstantExpr of its own type, converted to the
+ * enumerator's int. */
+static void ta_enumerator_rows(ta_P *sub) {
+  ta_P q = *sub;
+  ta_Ex *e = ta_rv(ta_ex_cond(&q));
+  ta_Ex *c = ta_emit_node("ConstantExpr", e->pos, ta_unq(e->t), 0);
+  ta_convert(c, ta_int_type());
+}
+static int ta_same_spelled(ta_Type *a, ta_Type *b);
+static void ta_init_value(ta_Ex *e, ta_Type *declared);
+static void ta_ex_init(ta_P *p, ta_Type *t);
+
+static ta_Type *ta_lookup_name(const char *name, int *enumc) {
+  ta_Type *t = ta_local_find(name);
+  int known = 0;
+  long v;
+  *enumc = 0;
+  if (t)
+    return t;
+  t = ta_var_find(name);
+  if (t)
+    return t;
+  v = ta_enum_value(name, &known);
+  (void)v;
+  if (known) {
+    *enumc = 1;
+    return ta_int_type();
+  }
+  return NULL;
+}
+
+static int ta_is_bop(ta_Tok *k, const char *const *ops) {
+  int i;
+  if (k->kind != ta_TK_PUNCT)
+    return 0;
+  for (i = 0; ops[i]; i++)
+    if (!strcmp(k->text, ops[i]))
+      return 1;
+  return 0;
+}
+
+/* The array a string literal initializes: clang types the literal as the whole array, not as its own length. */
+static ta_Type *ta_str_target;
+static ta_Type *ta_str_elem; /* the element type a string literal has, when it initializes an array: qualifiers too */
+
+static ta_Ex *ta_string_init(ta_P *p, ta_Type *arr) {
+  int k = 0;
+  ta_Ex *e;
+  while (ta_pk_at(p, k)->kind == ta_TK_STR)
+    k++;
+  if (ta_is(ta_pk_at(p, k), ";") || ta_is(ta_pk_at(p, k), ",") || ta_is(ta_pk_at(p, k), "}")) {
+    if (arr->hasn)
+      ta_str_target = arr;
+    ta_str_elem = arr->inner;
+  }
+  e = ta_ex_assign(p);
+  ta_str_target = NULL;
+  ta_str_elem = NULL;
+  return e;
+}
+
+/* Does the statement at p read as an expression statement, rather than a declaration, label, or keyword statement? */
+static int ta_expr_stmt_start(ta_P *p) {
+  static const char *const kw[] = {"if", "while", "for", "do", "switch", "return", "break", "continue", "goto",
+                                   "case", "default", "_Static_assert", NULL};
+  ta_Tok *k = ta_pk(p);
+  int i;
+  if (k->kind == ta_TK_PUNCT)
+    return !ta_isp(p, "{") && !ta_isp(p, ";");
+  if (k->kind != ta_TK_ID)
+    return k->kind == ta_TK_NUM || k->kind == ta_TK_STR;
+  for (i = 0; kw[i]; i++)
+    if (!strcmp(k->text, kw[i]))
+      return 0;
+  if (ta_starts_type(p) || ta_is(k, "static") || ta_is(k, "extern") || ta_is(k, "typedef") || ta_is(ta_pk_at(p, 1), ":"))
+    return 0;
+  return 1;
+}
+
+/* A GNU statement expression, ({ ... }): its statements are typed in their own scope, and its value is the
+ * last statement's, when that is an expression; otherwise void. */
+static ta_Type *ta_stmt_expr(ta_P *p) {
+  ta_Type *val = ta_builtin_type("void");
+  if (!ta_isp(p, "{"))
+    ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected { in a statement expression", NULL);
+  ta_scope_push();
+  ta_adv(p);
+  while (!ta_isp(p, "}")) {
+    if (ta_ext_decl(p))
+      ta_skip_ext(p);
+    if (ta_pk(p)->kind == ta_TK_EOF)
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "unclosed statement expression", NULL);
+    if (ta_expr_stmt_start(p)) {
+      ta_Ex *e = ta_rv(ta_ex_expr(p));
+      if (!ta_isp(p, ";"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ; after an expression", NULL);
+      ta_adv(p);
+      val = ta_unq(e->t);
+    } else {
+      ta_ex_stmt(p);
+      val = ta_builtin_type("void");
+    }
+  }
+  ta_adv(p);
+  ta_scope_pop();
+  return val;
+}
+
+enum { ta_ARG_OTHER, ta_ARG_VALUE, ta_ARG_ORDER, ta_ARG_WEAK };
+
+/* The role of the argument at index idx of an __atomic or __c11_atomic builtin, past the pointer: a value of the
+ * pointee's type, a memory order (an int), the weak flag of a compare-and-exchange (a _Bool), or another operand. */
+static int ta_atomic_role(const char *nm, int idx) {
+  if (strstr(nm, "compare_exchange")) {
+    int generic = !strcmp(nm, "__atomic_compare_exchange");
+    int n_form = !strcmp(nm, "__atomic_compare_exchange_n");
+    if (idx == 1)
+      return ta_ARG_OTHER;
+    if (idx == 2)
+      return generic ? ta_ARG_OTHER : ta_ARG_VALUE;
+    if (idx == 3 && (generic || n_form))
+      return ta_ARG_WEAK;
+    return ta_ARG_ORDER;
+  }
+  if (!strcmp(nm, "__atomic_load") || !strcmp(nm, "__atomic_store"))
+    return idx == 1 ? ta_ARG_OTHER : ta_ARG_ORDER;
+  if (!strcmp(nm, "__atomic_exchange"))
+    return idx <= 2 ? ta_ARG_OTHER : ta_ARG_ORDER;
+  if (strstr(nm, "test_and_set") || strstr(nm, "clear") || strstr(nm, "load"))
+    return ta_ARG_ORDER;
+  return idx == 1 ? ta_ARG_VALUE : ta_ARG_ORDER;
+}
+
+/* The type of an __atomic or __c11_atomic builtin: void for the stores and fences, _Bool for the compare-and-
+ * exchanges and test-and-set, and otherwise the pointee's value type. */
+static ta_Type *ta_atomic_result(const char *nm, ta_Type *pointee) {
+  if (strstr(nm, "store") || strstr(nm, "fence") || strstr(nm, "clear") || strstr(nm, "init") ||
+      !strcmp(nm, "__atomic_load"))
+    return ta_builtin_type("void");
+  if (strstr(nm, "compare_exchange") || strstr(nm, "test_and_set"))
+    return ta_builtin_type("_Bool");
+  return ta_unq(pointee);
+}
+
+static ta_Ex *ta_ex_primary(ta_P *p) {
+  ta_Tok *k = ta_pk(p);
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "L") && ta_pk_at(p, 1)->kind == ta_TK_STR) {
+    ta_Tok *s = ta_pk_at(p, 1);
+    ta_adv(p);
+    if (s->text[0] == '\'') {
+      ta_adv(p);
+      return ta_emit_node("CharacterLiteral", k, ta_int_type(), 0);
+    }
+    {
+      long bytes = 0;
+      ta_Type *a;
+      while (ta_pk(p)->kind == ta_TK_STR) {
+        if (ta_pk(p)->text[0] != '"')
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a wide string with a prefix", NULL);
+        bytes += ta_literal_bytes(ta_pk(p)->text);
+        ta_adv(p);
+      }
+      a = ta_mk(ta_K_ARR);
+      a->hasn = 1;
+      a->n = bytes + 1;
+      a->inner = ta_builtin_type("int");
+      return ta_emit_node("StringLiteral", k, a, 1);
+    }
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "_Generic")) {
+    ta_Ex *ctl;
+    ta_Type *chosen = NULL, *dflt = NULL;
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ( after _Generic", NULL);
+    ta_adv(p);
+    ctl = ta_rv(ta_ex_assign(p));
+    if (!ta_isp(p, ","))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , in _Generic", NULL);
+    ta_adv(p);
+    for (;;) {
+      ta_Ex *ae;
+      if (ta_pk(p)->kind == ta_TK_ID && !strcmp(ta_pk(p)->text, "default")) {
+        ta_adv(p);
+        if (!ta_isp(p, ":"))
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected : after default", NULL);
+        ta_adv(p);
+        ae = ta_ex_assign(p);
+        dflt = ta_unq(ae->t);
+      } else {
+        ta_Spec s;
+        char *name = NULL;
+        ta_Tok *at = NULL;
+        ta_Type *t;
+        ta_spec(p, &s);
+        t = ta_declarator(p, s.type, &name, &at);
+        if (!ta_isp(p, ":"))
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected : in _Generic", NULL);
+        ta_adv(p);
+        ae = ta_ex_assign(p);
+        if (!chosen && ta_same_spelled(ctl->t, t))
+          chosen = ta_unq(ae->t);
+      }
+      if (!ta_isp(p, ","))
+        break;
+      ta_adv(p);
+    }
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) after _Generic", NULL);
+    ta_adv(p);
+    if (!chosen)
+      chosen = dflt;
+    if (!chosen)
+      ta_die(ta_files[k->file], k->line, "no _Generic association for this type", NULL);
+    return ta_emit_node("GenericSelectionExpr", k, chosen, 0);
+  }
+  if (k->kind == ta_TK_ID && (!strncmp(k->text, "__atomic_", 9) || !strncmp(k->text, "__c11_atomic_", 13)) &&
+      !strstr(k->text, "lock_free") && ta_is(ta_pk_at(p, 1), "(")) {
+    ta_Ex *first = NULL;
+    ta_Type *value = NULL;
+    int n = 0;
+    ta_adv(p);
+    ta_adv(p);
+    while (!ta_isp(p, ")")) {
+      ta_Ex *a;
+      int role;
+      if (ta_pk(p)->kind == ta_TK_EOF)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "unclosed atomic operation", NULL);
+      if (strstr(k->text, "fence")) {
+        /* a fence takes only memory orders */
+        a = ta_convert(ta_rv(ta_ex_assign(p)), ta_builtin_type("int"));
+        n++;
+        if (ta_isp(p, ","))
+          ta_adv(p);
+        else if (!ta_isp(p, ")"))
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , or ) in an atomic operation", NULL);
+        continue;
+      }
+      if (!n) {
+        a = ta_rv(ta_ex_assign(p));
+        if (ta_unq(a->t)->kind != ta_K_PTR)
+          ta_die(ta_files[k->file], k->line, "an atomic operation on a non-pointer", k->text);
+        value = ta_unq(ta_unq(a->t)->inner);
+        if (!strcmp(k->text, "__atomic_test_and_set") || !strcmp(k->text, "__atomic_clear")) {
+          /* the flag's byte: the pointer is to a volatile char */
+          ta_Type *cv = ta_mk(ta_K_QUAL), *vp = ta_mk(ta_K_PTR);
+          cv->quals = ta_Q_VOLATILE;
+          cv->inner = ta_builtin_type("char");
+          vp->inner = cv;
+          a = ta_emit_node("ImplicitCastExpr", a->pos, vp, 0);
+        }
+        first = a;
+      } else {
+        role = ta_atomic_role(k->text, n);
+        if (role == ta_ARG_VALUE || role == ta_ARG_ORDER || role == ta_ARG_WEAK) {
+          a = ta_rv(ta_ex_assign(p));
+          a = ta_convert(a, role == ta_ARG_WEAK ? ta_builtin_type("_Bool")
+                       : role == ta_ARG_ORDER ? ta_builtin_type("int") : value);
+        } else
+          ta_rv(ta_ex_assign(p));
+      }
+      n++;
+      if (ta_isp(p, ","))
+        ta_adv(p);
+      else if (!ta_isp(p, ")"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , or ) in an atomic operation", NULL);
+    }
+    ta_adv(p);
+    if (strstr(k->text, "fence"))
+      return ta_emit_node("AtomicExpr", k, ta_builtin_type("void"), 0);
+    if (!first)
+      ta_die(ta_files[k->file], k->line, "an atomic operation with no operands", k->text);
+    return ta_emit_node("AtomicExpr", k, ta_atomic_result(k->text, ta_unq(first->t)->inner), 0);
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "__builtin_shufflevector") && ta_is(ta_pk_at(p, 1), "(")) {
+    /* two vectors, then the lane indices: each index is a constant, which clang wraps in a ConstantExpr */
+    ta_Ex *first = NULL;
+    int n = 0;
+    ta_adv(p);
+    ta_adv(p);
+    while (!ta_isp(p, ")")) {
+      ta_Ex *a;
+      if (ta_pk(p)->kind == ta_TK_EOF)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "unclosed __builtin_shufflevector", NULL);
+      a = ta_ex_assign(p);
+      if (n < 2) {
+        if (!n)
+          first = a;
+      } else
+        ta_emit_node("ConstantExpr", a->pos, a->t, 0);
+      n++;
+      if (ta_isp(p, ","))
+        ta_adv(p);
+      else if (!ta_isp(p, ")"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , or ) in __builtin_shufflevector", NULL);
+    }
+    ta_adv(p);
+    if (!first || !ta_is_vec(first->t) || n < 3)
+      ta_die(ta_files[k->file], k->line, "__builtin_shufflevector of something that isn't a vector", NULL);
+    {
+      ta_Type *v = ta_mk(ta_K_VEC);
+      v->n = n - 2;
+      v->hasn = 1;
+      v->inner = ta_unq(first->t)->inner;
+      return ta_emit_node("ShuffleVectorExpr", k, v, 0);
+    }
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "__builtin_convertvector") && ta_is(ta_pk_at(p, 1), "(")) {
+    /* the operand is read as it is, and the target type is the result's */
+    ta_Spec s;
+    char *name = NULL;
+    ta_Tok *at = NULL;
+    ta_Type *t;
+    ta_adv(p);
+    ta_adv(p);
+    ta_ex_assign(p);
+    if (!ta_isp(p, ","))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , in __builtin_convertvector", NULL);
+    ta_adv(p);
+    ta_spec(p, &s);
+    t = ta_declarator(p, s.type, &name, &at);
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) after __builtin_convertvector", NULL);
+    ta_adv(p);
+    return ta_emit_node("ConvertVectorExpr", k, t, 0);
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "__builtin_constant_p") && ta_is(ta_pk_at(p, 1), "(")) {
+    /* any scalar's constness: an int, with the operand read as it is */
+    ta_Type *fnt = ta_mk(ta_K_FN);
+    fnt->inner = ta_int_type();
+    ta_emit_node("DeclRefExpr", k, fnt, 0);
+    ta_emit_node("ImplicitCastExpr", k, ta_ptr_to(fnt), 0);
+    ta_adv(p);
+    ta_adv(p);
+    while (!ta_isp(p, ")")) {
+      if (ta_pk(p)->kind == ta_TK_EOF)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "unclosed __builtin_constant_p", NULL);
+      ta_rv(ta_ex_assign(p));
+      if (ta_isp(p, ","))
+        ta_adv(p);
+      else if (!ta_isp(p, ")"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , or ) in __builtin_constant_p", NULL);
+    }
+    ta_adv(p);
+    return ta_emit_node("CallExpr", k, ta_int_type(), 0);
+  }
+  if (k->kind == ta_TK_ID && (!strncmp(k->text, "__builtin_elementwise_", 22) || !strncmp(k->text, "__builtin_reduce_", 17) ||
+                           !strcmp(k->text, "__builtin_nontemporal_store") || !strcmp(k->text, "__builtin_nontemporal_load")) &&
+      ta_is(ta_pk_at(p, 1), "(")) {
+    /* a call of a builtin clang types by its arguments: the callee has no signature, and the arguments are read */
+    ta_Type *fnt = ta_mk(ta_K_FN), *result = NULL;
+    ta_Ex *first = NULL;
+    int n = 0;
+    fnt->inner = ta_builtin_type("void");
+    ta_emit_node("DeclRefExpr", k, fnt, 0);
+    ta_emit_node("ImplicitCastExpr", k, ta_ptr_to(fnt), 0);
+    ta_adv(p);
+    ta_adv(p);
+    while (!ta_isp(p, ")")) {
+      ta_Ex *a;
+      if (ta_pk(p)->kind == ta_TK_EOF)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "unclosed builtin call", NULL);
+      a = ta_rv(ta_ex_assign(p));
+      if (!n)
+        first = a;
+      else if (!strncmp(k->text, "__builtin_elementwise_", 22) && ta_is_vec(first->t)) {
+        /* the lanes of a vector argument must agree; a scalar spreads over them */
+        if (!ta_is_vec(a->t))
+          a = ta_splat(a, ta_unq(first->t));
+        else if (!ta_same_spelled(a->t, first->t))
+          ta_die(ta_files[k->file], k->line, "a builtin with vectors of different types", NULL);
+      }
+      n++;
+      if (ta_isp(p, ","))
+        ta_adv(p);
+      else if (!ta_isp(p, ")"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , or ) in a builtin call", NULL);
+    }
+    ta_adv(p);
+    if (!strcmp(k->text, "__builtin_nontemporal_store"))
+      result = ta_builtin_type("void");
+    else if (!strcmp(k->text, "__builtin_nontemporal_load")) {
+      if (!first || ta_unq(first->t)->kind != ta_K_PTR)
+        ta_die(ta_files[k->file], k->line, "a nontemporal load of a non-pointer", NULL);
+      result = ta_unq(first->t)->inner;
+    } else if (!strncmp(k->text, "__builtin_reduce_", 17)) {
+      if (!first || !ta_is_vec(first->t))
+        ta_die(ta_files[k->file], k->line, "a reduction of something that isn't a vector", NULL);
+      result = ta_unq(first->t)->inner;
+    } else {
+      if (!first || (!ta_is_vec(first->t) && !ta_is_arith(first->t)))
+        ta_die(ta_files[k->file], k->line, "an elementwise builtin of something that doesn't type", NULL);
+      result = ta_unq(first->t);
+    }
+    return ta_emit_node("CallExpr", k, result, 0);
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "__builtin_va_arg") && ta_is(ta_pk_at(p, 1), "(")) {
+    ta_Spec s;
+    char *name = NULL;
+    ta_Tok *at = NULL;
+    ta_Type *t;
+    ta_adv(p);
+    ta_adv(p);
+    ta_rv(ta_ex_assign(p));
+    if (!ta_isp(p, ","))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , in va_arg", NULL);
+    ta_adv(p);
+    ta_spec(p, &s);
+    t = ta_declarator(p, s.type, &name, &at);
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) after va_arg", NULL);
+    ta_adv(p);
+    return ta_emit_node("VAArgExpr", k, t, 0);
+  }
+  if (ta_is(k, "(") && ta_is(ta_pk_at(p, 1), "{")) {
+    ta_Type *t;
+    ta_adv(p);
+    t = ta_stmt_expr(p);
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) after a statement expression", NULL);
+    ta_adv(p);
+    return ta_emit_node("StmtExpr", k, t, 0);
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "__builtin_offsetof")) {
+    ta_Spec s;
+    char *name = NULL;
+    ta_Tok *at = NULL;
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      ta_die(ta_files[k->file], k->line, "expected ( after offsetof", NULL);
+    ta_adv(p);
+    ta_spec(p, &s);
+    ta_declarator(p, s.type, &name, &at);
+    if (!ta_isp(p, ","))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , in offsetof", NULL);
+    ta_adv(p);
+    if (ta_pk(p)->kind != ta_TK_ID)
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a member name in offsetof", NULL);
+    ta_adv(p);
+    for (;;) {
+      if (ta_isp(p, ".")) {
+        ta_adv(p);
+        if (ta_pk(p)->kind != ta_TK_ID)
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a member name in offsetof", NULL);
+        ta_adv(p);
+      } else if (ta_isp(p, "[")) {
+        ta_Tok *n;
+        ta_adv(p);
+        n = ta_pk(p);
+        if (n->kind != ta_TK_NUM)
+          ta_die(ta_files[n->file], n->line, "a non-constant index in offsetof", NULL);
+        ta_emit_node("IntegerLiteral", n, ta_int_type(), 0);
+        ta_adv(p);
+        if (!ta_isp(p, "]"))
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ] in offsetof", NULL);
+        ta_adv(p);
+      } else
+        break;
+    }
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) after offsetof", NULL);
+    ta_adv(p);
+    return ta_emit_node("OffsetOfExpr", k, ta_builtin_type("unsigned long"), 0);
+  }
+  if (k->kind == ta_TK_ID && (!strcmp(k->text, "__func__") || !strcmp(k->text, "__PRETTY_FUNCTION__")) &&
+      !ta_local_find(k->text) && !ta_var_find(k->text)) {
+    /* a predefined name: a const char array holding the function's name, which clang types as a string too */
+    ta_Type *a = ta_mk(ta_K_ARR), *q = ta_mk(ta_K_QUAL);
+    char *text = !strcmp(k->text, "__func__") ? ta_xdup(ta_cur_fn_name) : ta_pretty_signature();
+    q->quals = ta_Q_CONST;
+    q->inner = ta_builtin_type("char");
+    a->hasn = 1;
+    a->n = (long)strlen(text) + 1;
+    a->inner = q;
+    free(text);
+    ta_adv(p);
+    ta_emit_node("StringLiteral", k, a, 1);
+    return ta_emit_node("PredefinedExpr", k, a, 1);
+  }
+  if (k->kind == ta_TK_ID) {
+    int enumc = 0;
+    ta_Type *t;
+    if (ta_starts_type(p) && !ta_local_find(k->text) && !ta_var_find(k->text) && !ta_typedef_find(k->text))
+      ta_die(ta_files[k->file], k->line, "a type in an expression", k->text);
+    t = ta_lookup_name(k->text, &enumc);
+    if (!t)
+      ta_die(ta_files[k->file], k->line, "an unknown name in a body", k->text);
+    ta_adv(p);
+    return ta_emit_node("DeclRefExpr", k, t, !enumc && ta_unq(t)->kind != ta_K_FN);
+  }
+  if (k->kind == ta_TK_NUM) {
+    const char *s = k->text;
+    int is_float = 0, bin = (s[0] == '0' && (s[1] == 'b' || s[1] == 'B')),
+        hex = (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) || bin;
+    ta_Type *t;
+    ta_adv(p);
+    if (!hex && (strchr(s, '.') || strchr(s, 'e') || strchr(s, 'E')))
+      is_float = 1;
+    if (hex && (strchr(s, 'p') || strchr(s, 'P')))
+      is_float = 1;
+    if (is_float) {
+      size_t n = strlen(s);
+      if (n && (s[n - 1] == 'f' || s[n - 1] == 'F'))
+        t = ta_builtin_type("float");
+      else if (n && (s[n - 1] == 'l' || s[n - 1] == 'L'))
+        t = ta_builtin_type("long double");
+      else
+        t = ta_builtin_type("double");
+      return ta_emit_node("FloatingLiteral", k, t, 0);
+    }
+    {
+      unsigned long long v;
+      size_t n = strlen(s);
+      int u = 0, longs = 0, octal = !hex && s[0] == '0' && n > 1;
+      char *end;
+      while (n && strchr("uUlL", s[n - 1])) {
+        if (s[n - 1] == 'u' || s[n - 1] == 'U')
+          u = 1;
+        else
+          longs++;
+        n--;
+      }
+      v = bin ? strtoull(s + 2, &end, 2) : strtoull(s, &end, 0);
+      if (*end && end != s + n)
+        ta_die(ta_files[k->file], k->line, "a literal this doesn't read", s);
+      (void)octal;
+      {
+        int fits_int = v <= 0x7fffffffULL, fits_uint = v <= 0xffffffffULL;
+        int fits_long = v <= 0x7fffffffffffffffULL;
+        if (!longs && !u && fits_int)
+          t = ta_builtin_type("int");
+        else if (!longs && (u || hex || octal) && fits_uint)
+          t = ta_builtin_type("unsigned int");
+        else if (longs < 2 && !u && fits_long)
+          t = ta_builtin_type("long");
+        else if (longs < 2)
+          t = ta_builtin_type("unsigned long");
+        else if (!u && fits_long)
+          t = ta_builtin_type("long long");
+        else
+          t = ta_builtin_type("unsigned long long");
+      }
+      {
+        ta_Ex *e = ta_emit_node("IntegerLiteral", k, t, 0);
+        e->nullc = v == 0;
+        return e;
+      }
+    }
+  }
+  if (k->kind == ta_TK_STR && k->text[0] == '\'') {
+    ta_adv(p);
+    return ta_emit_node("CharacterLiteral", k, ta_int_type(), 0);
+  }
+  if (k->kind == ta_TK_STR) {
+    long bytes = 0;
+    ta_Tok *first = k;
+    while (ta_pk(p)->kind == ta_TK_STR) {
+      if (ta_pk(p)->text[0] != '"')
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a wide string", NULL);
+      bytes += ta_literal_bytes(ta_pk(p)->text);
+      ta_adv(p);
+    }
+    {
+      ta_Type *a = ta_str_target;
+      if (!a) {
+        a = ta_mk(ta_K_ARR);
+        a->hasn = 1;
+        a->n = bytes + 1;
+        a->inner = ta_str_elem ? ta_str_elem : ta_builtin_type("char");
+      }
+      return ta_emit_node("StringLiteral", first, a, 1);
+    }
+  }
+  if (k->kind == ta_TK_PUNCT && !strcmp(k->text, "(")) {
+    ta_Ex *e;
+    ta_adv(p);
+    e = ta_ex_expr(p);
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected )", NULL);
+    ta_adv(p);
+    {
+      ta_Ex *pe = ta_emit_node("ParenExpr", k, e->t, e->lval);
+      pe->nullc = e->nullc;
+      return pe;
+    }
+  }
+  ta_die(ta_files[k->file], k->line, "an expression this doesn't type", k->text);
+  return NULL;
+}
+
+/* The member a name reaches in t, and the anonymous members on the way to it, outermost first in chain: clang
+ * shows an implicit MemberExpr for each. NULL when no member has the name. */
+static ta_Member *ta_member_chain(ta_Type *t, const char *name, ta_Member **chain, int *n) {
+  ta_TagDef *d = ta_def_of(t);
+  int i;
+  if (!d || !d->known)
+    return NULL;
+  for (i = 0; i < d->nm; i++) {
+    ta_Member *m = &d->m[i];
+    if (!m->anon && m->name[0] && !strcmp(m->name, name))
+      return m;
+  }
+  for (i = 0; i < d->nm; i++) {
+    ta_Member *m = &d->m[i];
+    ta_Member *f;
+    if (!m->anon)
+      continue;
+    f = ta_member_chain(ta_unq(m->t), name, chain, n);
+    if (f) {
+      chain[(*n)++] = m;
+      return f;
+    }
+  }
+  return NULL;
+}
+
+/* The implicit MemberExprs for the anonymous members a member access passes through, from an object of qualifiers
+ * q and lvalue-ness lval. The object the named member is read from comes back in oq and olv. */
+static void ta_anon_chain(ta_Tok *pos, unsigned q, int lval, ta_Member **chain, int n, unsigned *oq, int *olv) {
+  int j;
+  for (j = n - 1; j >= 0; j--) {
+    ta_Ex *cur = ta_emit_node("MemberExpr", pos, ta_add_quals(chain[j]->t, q), lval);
+    q = ta_quals_of(cur->t);
+    lval = cur->lval;
+  }
+  *oq = q;
+  *olv = lval;
+}
+
+/* An argument for a transparent union parameter: clang wraps it in the union, as a compound literal whose
+ * initializer is the first member the argument fits. */
+static ta_Ex *ta_transparent_arg(ta_Ex *a, ta_Type *u) {
+  ta_TagDef *d = ta_def_of(u);
+  ta_Type *ua = ta_unq(a->t);
+  int i;
+  for (i = 0; d && i < d->nm; i++) {
+    ta_Member *m = &d->m[i];
+    ta_Type *mu;
+    int fits;
+    if (m->anon || !m->name[0])
+      continue;
+    mu = ta_unq(m->t);
+    fits = ta_same_spelled(ua, mu) ||
+           (ua->kind == ta_K_PTR && mu->kind == ta_K_PTR && (ta_is_builtin(ua->inner, "void") || ta_is_builtin(mu->inner, "void")));
+    if (!fits)
+      continue;
+    {
+      ta_Ex *lit = ta_emit_node("CompoundLiteralExpr", a->pos, u, 0);
+      ta_emit_node("InitListExpr", a->pos, u, 0);
+      if (ta_quals_of(m->t))
+        ta_emit_node("ImplicitCastExpr", a->pos, m->t, 0);
+      else
+        ta_convert(a, mu);
+      return lit;
+    }
+  }
+  ta_die(ta_files[a->pos->file], a->pos->line, "a transparent union argument this doesn't type", NULL);
+  return NULL;
+}
+
+static ta_Ex *ta_ex_postfix_rest(ta_P *p, ta_Ex *e);
+
+static ta_Ex *ta_ex_postfix(ta_P *p) {
+  return ta_ex_postfix_rest(p, ta_ex_primary(p));
+}
+
+/* The postfix operators that follow an operand: subscripts, calls, members, and the increments. */
+static ta_Ex *ta_ex_postfix_rest(ta_P *p, ta_Ex *e) {
+  for (;;) {
+    ta_Tok *k = ta_pk(p);
+    if (ta_is(k, "[")) {
+      ta_Ex *base, *idx;
+      ta_adv(p);
+      idx = ta_ex_expr(p);
+      if (!ta_isp(p, "]"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ]", NULL);
+      ta_adv(p);
+      if (ta_is_vec(e->t)) {
+        ta_rv(idx);
+        e = ta_emit_node("ArraySubscriptExpr", e->pos, ta_unq(e->t)->inner, e->lval);
+        continue;
+      }
+      base = ta_rv(e);
+      if (ta_unq(base->t)->kind != ta_K_PTR)
+        ta_die(ta_files[k->file], k->line, "a subscript of something that isn't a pointer or array", NULL);
+      ta_rv(idx);
+      e = ta_emit_node("ArraySubscriptExpr", e->pos, ta_unq(base->t)->inner, 1);
+      continue;
+    }
+    if (ta_is(k, "(")) {
+      ta_Ex *callee, *fnp;
+      ta_Type *fn;
+      int i = 0;
+      ta_Tok *named = NULL;
+      ta_adv(p);
+      callee = e;
+      if (callee->pos && callee->pos->kind == ta_TK_ID)
+        named = callee->pos;
+      fnp = ta_rv(callee);
+      if (ta_unq(fnp->t)->kind != ta_K_PTR || ta_unq(ta_unq(fnp->t)->inner)->kind != ta_K_FN)
+        ta_die(ta_files[k->file], k->line, "a call of something that isn't a function", NULL);
+      fn = ta_unq(ta_unq(fnp->t)->inner);
+      while (!ta_isp(p, ")")) {
+        ta_Tok *at0 = ta_pk(p);
+        ta_Ex *a = fn->vastart && i == 1 ? ta_ex_assign(p) : ta_rv(ta_ex_assign(p));
+        if (i < fn->np && fn->proto) {
+          ta_Type *pt = ta_unq(fn->params[i]);
+          if (pt->kind == ta_K_ARR)
+            pt = ta_ptr_to(pt->inner);
+          if (pt->kind == ta_K_TAG && !ta_is_enum(pt) && ta_def_of(pt) && ta_def_of(pt)->transparent)
+            a = ta_transparent_arg(a, pt);
+          else
+            a = ta_convert(a, pt);
+        } else if (fn->generic || (fn->vastart && i == 1)) {
+          /* the arguments are as they are */
+        } else if (ta_is_builtin(a->t, "float"))
+          a = ta_convert(a, ta_builtin_type("double"));
+        else if (ta_is_integer(a->t))
+          a = ta_convert(a, ta_promote(a->t));
+        if (named)
+          ta_call_arg_row(at0, named->text, i, a->t);
+        i++;
+        if (ta_isp(p, ","))
+          ta_adv(p);
+        else if (!ta_isp(p, ")"))
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , or ) in a call", NULL);
+      }
+      ta_adv(p);
+      e = ta_emit_node("CallExpr", callee->pos, fn->inner, 0);
+      continue;
+    }
+    if (ta_is(k, ".") || ta_is(k, "->")) {
+      ta_Type *st;
+      ta_Member *m;
+      ta_Member *chain[16];
+      int nch = 0;
+      ta_Tok *nm;
+      int arrow = ta_is(k, "->");
+      ta_adv(p);
+      nm = ta_pk(p);
+      if (nm->kind != ta_TK_ID)
+        ta_die(ta_files[nm->file], nm->line, "a member name", NULL);
+      ta_adv(p);
+      if (arrow) {
+        ta_Ex *b = ta_rv(e);
+        unsigned oq;
+        int olv;
+        if (ta_unq(b->t)->kind != ta_K_PTR)
+          ta_die(ta_files[k->file], k->line, "-> of a non-pointer", NULL);
+        st = ta_unq(ta_unq(b->t)->inner);
+        m = ta_member_chain(st, nm->text, chain, &nch);
+        if (!m)
+          ta_die(ta_files[nm->file], nm->line, "no such member", nm->text);
+        ta_anon_chain(e->pos, ta_quals_of(ta_unq(b->t)->inner), 1, chain, nch, &oq, &olv);
+        e = ta_emit_node("MemberExpr", e->pos, ta_add_quals(m->t, oq), olv);
+      } else {
+        unsigned oq;
+        int olv;
+        st = ta_unq(e->t);
+        m = ta_member_chain(st, nm->text, chain, &nch);
+        if (!m)
+          ta_die(ta_files[nm->file], nm->line, "no such member", nm->text);
+        if (!e->lval)
+          /* a member of a struct value: the value is materialized as a temporary, which is an lvalue */
+          e = ta_emit_node("MaterializeTemporaryExpr", e->pos, e->t, 1);
+        ta_anon_chain(e->pos, ta_quals_of(e->t), e->lval, chain, nch, &oq, &olv);
+        e = ta_emit_node("MemberExpr", e->pos, ta_add_quals(m->t, oq), olv);
+      }
+      continue;
+    }
+    if (ta_is(k, "++") || ta_is(k, "--")) {
+      ta_adv(p);
+      e = ta_emit_node("UnaryOperator", e->pos, ta_unq(e->t), 0);
+      continue;
+    }
+    break;
+  }
+  return e;
+}
+
+static ta_Ex *ta_ex_unary(ta_P *p) {
+  ta_Tok *k = ta_pk(p);
+  if (ta_is(k, "&&") && ta_pk_at(p, 1)->kind == ta_TK_ID) {
+    /* the address of a label, for a computed goto */
+    ta_adv(p);
+    ta_adv(p);
+    return ta_emit_node("AddrLabelExpr", k, ta_ptr_to(ta_builtin_type("void")), 0);
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "__extension__")) {
+    ta_Ex *e;
+    ta_adv(p);
+    e = ta_ex_unary(p);
+    return ta_emit_node("UnaryOperator", k, e->t, e->lval);
+  }
+  if (k->kind == ta_TK_PUNCT) {
+    if (!strcmp(k->text, "&")) {
+      ta_Ex *e;
+      ta_adv(p);
+      e = ta_ex_unary(p);
+      return ta_emit_node("UnaryOperator", k, ta_ptr_to(e->t), 0);
+    }
+    if (!strcmp(k->text, "*")) {
+      ta_Ex *e;
+      ta_Type *u;
+      ta_adv(p);
+      e = ta_rv(ta_ex_unary(p));
+      u = ta_unq(e->t);
+      if (u->kind != ta_K_PTR)
+        ta_die(ta_files[k->file], k->line, "a dereference of a non-pointer", NULL);
+      return ta_emit_node("UnaryOperator", k, u->inner, ta_unq(u->inner)->kind != ta_K_FN);
+    }
+    if (!strcmp(k->text, "+") || !strcmp(k->text, "-") || !strcmp(k->text, "~")) {
+      ta_Ex *e;
+      ta_Type *pt;
+      ta_adv(p);
+      e = ta_rv(ta_ex_unary(p));
+      pt = ta_promote(e->t);
+      e = ta_convert(e, pt);
+      return ta_emit_node("UnaryOperator", k, pt, 0);
+    }
+    if (!strcmp(k->text, "!")) {
+      ta_adv(p);
+      ta_rv(ta_ex_unary(p));
+      return ta_emit_node("UnaryOperator", k, ta_int_type(), 0);
+    }
+    if (!strcmp(k->text, "++") || !strcmp(k->text, "--")) {
+      ta_Ex *e;
+      ta_adv(p);
+      e = ta_ex_unary(p);
+      return ta_emit_node("UnaryOperator", k, ta_unq(e->t), 0);
+    }
+    if (!strcmp(k->text, "(") && ta_starts_type(&(ta_P){p->t, p->i + 1, p->end})) {
+      ta_Type *t;
+      ta_adv(p);
+      {
+        ta_Spec s;
+        ta_Type *tt;
+        char *name = NULL;
+        ta_Tok *at = NULL;
+        ta_spec(p, &s);
+        tt = ta_declarator(p, s.type, &name, &at);
+        if (name)
+          ta_die(ta_files[k->file], k->line, "a name in a cast", name);
+        t = tt;
+      }
+      if (!ta_isp(p, ")"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) after a cast", NULL);
+      ta_adv(p);
+      if (ta_isp(p, "{")) {
+        ta_ex_init(p, t);
+        /* a compound literal is an operand of its own: its members and subscripts follow it */
+        return ta_ex_postfix_rest(p, ta_emit_node("CompoundLiteralExpr", k, ta_unq(t), 1));
+      }
+      {
+        ta_Ex *operand = ta_rv(ta_ex_unary(p));
+        ta_Ex *ce = ta_emit_node("CStyleCastExpr", k, t, 0);
+        ce->nullc = operand->nullc && ta_unq(t)->kind == ta_K_PTR;
+        return ce;
+      }
+    }
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "sizeof")) {
+    ta_adv(p);
+    if (ta_isp(p, "(") && ta_starts_type(&(ta_P){p->t, p->i + 1, p->end})) {
+      ta_Spec s;
+      char *name = NULL;
+      ta_Tok *at = NULL;
+      ta_adv(p);
+      ta_spec(p, &s);
+      (void)ta_declarator(p, s.type, &name, &at);
+      if (!ta_isp(p, ")"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) after sizeof", NULL);
+      ta_adv(p);
+      return ta_emit_node("UnaryExprOrTypeTraitExpr", k, ta_builtin_type("unsigned long"), 0);
+    }
+    ta_ex_unary(p);
+    return ta_emit_node("UnaryExprOrTypeTraitExpr", k, ta_builtin_type("unsigned long"), 0);
+  }
+  return ta_ex_postfix(p);
+}
+
+/* Two pointers compare at the left side's type: the right converts to it. A null pointer constant of plain void*
+ * (NULL, or (void *)0) on the left converts to the right's type instead. */
+static int ta_plain_null(ta_Ex *e) {
+  ta_Type *pointee = ta_unq(e->t)->inner;
+  return e->nullc && pointee->kind == ta_K_BUILTIN && ta_is_builtin(pointee, "void");
+}
+
+static void ta_pointer_pair(ta_Ex **l, ta_Ex **r) {
+  if (ta_plain_null(*l))
+    *l = ta_convert(*l, (*r)->t);
+  else
+    *r = ta_convert(*r, (*l)->t);
+}
+
+/* The two arms of ?: meet at a composite pointer type: a plain null takes the other arm's type, a void pointer
+ * wins over a typed one (with the qualifiers of both), and two typed pointers take their common pointee. */
+static void ta_conditional_pair(ta_Ex **a, ta_Ex **b) {
+  ta_Type *pa, *pb, *base, *comp;
+  unsigned q;
+  if (ta_plain_null(*a)) {
+    *a = ta_convert(*a, (*b)->t);
+    return;
+  }
+  if (ta_plain_null(*b)) {
+    *b = ta_convert(*b, (*a)->t);
+    return;
+  }
+  pa = ta_unq((*a)->t)->inner;
+  pb = ta_unq((*b)->t)->inner;
+  q = ta_quals_of(pa) | ta_quals_of(pb);
+  if (ta_is_builtin(pa, "void") || ta_is_builtin(pb, "void")) {
+    base = ta_builtin_type("void");
+  } else {
+    char *x = ta_spell(ta_unq(pa)), *y = ta_spell(ta_unq(pb));
+    int same = !strcmp(x, y);
+    free(x);
+    free(y);
+    if (!same)
+      ta_die("<body>", 0, "pointers of different types in ?:", NULL);
+    base = ta_unq(pa);
+  }
+  comp = ta_mk(ta_K_PTR);
+  comp->inner = ta_add_quals(base, q);
+  *a = ta_convert(*a, comp);
+  *b = ta_convert(*b, comp);
+}
+
+/* An arithmetic operand converts to the common type as clang's usual arithmetic conversions do: a floating common
+ * type takes an integer operand through its promotion, an integer common type takes it directly. */
+static ta_Ex *ta_arith_convert(ta_Ex *e, ta_Type *c) {
+  if (ta_is_builtin(c, "float") || ta_is_builtin(c, "double") || ta_is_builtin(c, "long double"))
+    e = ta_convert(e, ta_promote(e->t));
+  return ta_convert(e, c);
+}
+
+static ta_Ex *ta_int_cond(ta_Ex *e) {
+  e = ta_rv(e);
+  if (ta_is_integer(e->t))
+    e = ta_convert(e, ta_promote(e->t));
+  return e;
+}
+
+/* A scalar operand of a vector operation converts to the lanes' type, then spreads over the lanes. */
+static ta_Ex *ta_splat(ta_Ex *e, ta_Type *vt) {
+  ta_Type *el = ta_unq(vt)->inner;
+  e = ta_convert(e, el);
+  return ta_emit_node("ImplicitCastExpr", e->pos, ta_unq(vt), 0);
+}
+
+static int ta_is_comparison(const char *op) {
+  return !strcmp(op, "==") || !strcmp(op, "!=") || !strcmp(op, "<") || !strcmp(op, ">") || !strcmp(op, "<=") ||
+         !strcmp(op, ">=");
+}
+
+/* A comparison of vectors is a vector of integers of the same lane width and count, named by the width as clang
+ * names it: char, short, int, or long long. */
+static ta_Type *ta_vector_truth(ta_Type *vt) {
+  ta_Type *el = ta_unq(vt)->inner, *v;
+  int bad = 0;
+  long size = ta_size_of(el, &bad);
+  const char *name = size == 1 ? "char" : size == 2 ? "short" : size == 4 ? "int" : "long long";
+  v = ta_mk(ta_K_VEC);
+  v->n = ta_unq(vt)->n;
+  v->hasn = 1;
+  v->inner = ta_builtin_type(name);
+  return v;
+}
+
+/* A binary operation with a vector operand, both read already: the lanes are operated on one by one, and the
+ * scalar side, if any, is splatted to the vector's type. */
+static ta_Ex *ta_vector_binary(const char *op, ta_Ex *l, ta_Ex *r, ta_Tok *pos) {
+  ta_Type *vt = ta_is_vec(l->t) ? ta_unq(l->t) : ta_unq(r->t);
+  if (!strcmp(op, "&&") || !strcmp(op, "||"))
+    ta_die(ta_files[pos->file], pos->line, "a logical operator on a vector", NULL);
+  if (!ta_is_arith(vt->inner))
+    ta_die(ta_files[pos->file], pos->line, "a vector of something that isn't arithmetic", NULL);
+  if (ta_is_vec(l->t) && ta_is_vec(r->t)) {
+    if (!ta_same_spelled(l->t, r->t))
+      ta_die(ta_files[pos->file], pos->line, "vectors of different types", NULL);
+  } else if (ta_is_vec(l->t)) {
+    r = ta_splat(r, vt);
+  } else {
+    l = ta_splat(l, vt);
+  }
+  return ta_emit_node("BinaryOperator", pos, ta_is_comparison(op) ? ta_vector_truth(vt) : vt, 0);
+}
+
+static ta_Ex *ta_ex_binary(const char *op, ta_Ex *l, ta_Ex *r) {
+  ta_Tok *pos = l->pos;
+  if (!strcmp(op, "&&") || !strcmp(op, "||")) {
+    l = ta_int_cond(l);
+    r = ta_int_cond(r);
+    return ta_emit_node("BinaryOperator", pos, ta_int_type(), 0);
+  }
+  if (!strcmp(op, "<<") || !strcmp(op, ">>")) {
+    ta_Type *pl, *pr;
+    l = ta_rv(l);
+    r = ta_rv(r);
+    if (ta_is_vec(l->t) || ta_is_vec(r->t))
+      return ta_vector_binary(op, l, r, pos);
+    pl = ta_promote(l->t);
+    pr = ta_promote(r->t);
+    l = ta_convert(l, pl);
+    r = ta_convert(r, pr);
+    return ta_emit_node("BinaryOperator", pos, pl, 0);
+  }
+  l = ta_rv(l);
+  r = ta_rv(r);
+  if (ta_is_vec(l->t) || ta_is_vec(r->t))
+    return ta_vector_binary(op, l, r, pos);
+  if (!strcmp(op, "+") || !strcmp(op, "-")) {
+    if (ta_unq(l->t)->kind == ta_K_PTR && ta_is_integer(r->t)) {
+      r = ta_convert(r, ta_promote(r->t));
+      return ta_emit_node("BinaryOperator", pos, ta_unq(l->t), 0);
+    }
+    if (ta_unq(r->t)->kind == ta_K_PTR && ta_is_integer(l->t) && !strcmp(op, "+")) {
+      l = ta_convert(l, ta_promote(l->t));
+      return ta_emit_node("BinaryOperator", pos, ta_unq(r->t), 0);
+    }
+    if (ta_unq(l->t)->kind == ta_K_PTR && ta_unq(r->t)->kind == ta_K_PTR && !strcmp(op, "-"))
+      return ta_emit_node("BinaryOperator", pos, ta_builtin_type("long"), 0);
+  }
+  if (ta_unq(l->t)->kind == ta_K_PTR || ta_unq(r->t)->kind == ta_K_PTR) {
+    /* a comparison with a null pointer constant, or between pointers: a void pointer converts to the other side's */
+    if (!strcmp(op, "==") || !strcmp(op, "!=") || !strcmp(op, "<") || !strcmp(op, ">") ||
+        !strcmp(op, "<=") || !strcmp(op, ">=")) {
+      if (ta_unq(l->t)->kind == ta_K_PTR && ta_is_integer(r->t))
+        r = ta_convert(r, l->t);
+      else if (ta_unq(r->t)->kind == ta_K_PTR && ta_is_integer(l->t))
+        l = ta_convert(l, r->t);
+      else
+        ta_pointer_pair(&l, &r);
+      return ta_emit_node("BinaryOperator", pos, ta_int_type(), 0);
+    }
+    ta_die("<body>", 0, "pointer arithmetic this doesn't type", op);
+  }
+  {
+    if (!ta_is_arith(l->t) || !ta_is_arith(r->t))
+      ta_die(ta_files[pos->file], pos->line, "an operator on operands that aren't arithmetic", op);
+    ta_Type *c = ta_common_type(l->t, r->t);
+    l = ta_arith_convert(l, c);
+    r = ta_arith_convert(r, c);
+    if (!strcmp(op, "==") || !strcmp(op, "!=") || !strcmp(op, "<") || !strcmp(op, ">") ||
+        !strcmp(op, "<=") || !strcmp(op, ">="))
+      return ta_emit_node("BinaryOperator", pos, ta_int_type(), 0);
+    return ta_emit_node("BinaryOperator", pos, c, 0);
+  }
+}
+
+static const char *const ta_binops[][12] = {
+    {"||", NULL},
+    {"&&", NULL},
+    {"|", NULL},
+    {"^", NULL},
+    {"&", NULL},
+    {"==", "!=", NULL},
+    {"<", ">", "<=", ">=", NULL},
+    {"<<", ">>", NULL},
+    {"+", "-", NULL},
+    {"*", "/", "%", NULL},
+};
+
+static ta_Ex *ta_ex_level(ta_P *p, int level) {
+  ta_Ex *l;
+  if (level > 9)
+    return ta_ex_unary(p);
+  l = ta_ex_level(p, level + 1);
+  for (;;) {
+    int i, found = 0;
+    ta_Tok *k = ta_pk(p);
+    if (k->kind != ta_TK_PUNCT)
+      break;
+    for (i = 0; ta_binops[level][i]; i++)
+      if (!strcmp(k->text, ta_binops[level][i]))
+        found = 1;
+    if (!found)
+      break;
+    ta_adv(p);
+    {
+      ta_Ex *r = ta_ex_level(p, level + 1);
+      l = ta_ex_binary(k->text, l, r);
+    }
+  }
+  return l;
+}
+
+static ta_Ex *ta_ex_cond(ta_P *p) {
+  ta_Ex *c = ta_ex_level(p, 0);
+  if (!ta_isp(p, "?"))
+    return c;
+  if (ta_is_vec(c->t))
+    ta_die(ta_files[c->pos->file], c->pos->line, "a vector as a ?: condition", NULL);
+  ta_adv(p);
+  {
+    ta_Ex *a, *b;
+    ta_Type *t;
+    a = ta_rv(ta_ex_assign(p));
+    if (!ta_isp(p, ":"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected : in ?:", NULL);
+    ta_adv(p);
+    b = ta_rv(ta_ex_cond(p));
+    c = ta_int_cond(c);
+    if (ta_is_arith(a->t) && ta_is_arith(b->t)) {
+      t = ta_common_type(a->t, b->t);
+      a = ta_arith_convert(a, t);
+      b = ta_arith_convert(b, t);
+    } else if (ta_unq(a->t)->kind == ta_K_PTR && ta_unq(b->t)->kind == ta_K_PTR) {
+      ta_conditional_pair(&a, &b);
+      t = ta_unq(a->t);
+    } else if (ta_unq(a->t)->kind == ta_K_PTR && ta_is_integer(b->t) && b->nullc) {
+      b = ta_convert(b, a->t);
+      t = ta_unq(a->t);
+    } else if (ta_unq(b->t)->kind == ta_K_PTR && ta_is_integer(a->t) && a->nullc) {
+      a = ta_convert(a, b->t);
+      t = ta_unq(b->t);
+    } else if (ta_same_spelled(a->t, b->t)) {
+      t = ta_unq(a->t);
+    } else
+      ta_die(ta_files[c->pos->file], c->pos->line, "a ?: this doesn't type", NULL);
+    return ta_emit_node("ConditionalOperator", c->pos, t, 0);
+  }
+}
+
+static int ta_is_assign_op(ta_Tok *k) {
+  static const char *const ops[] = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", NULL};
+  return ta_is_bop(k, ops);
+}
+
+/* A compound assignment: the left side stays an lvalue, and both sides convert to the operator's computation type,
+ * which clang names computeLHSType. The result has the left side's type. */
+static ta_Ex *ta_compound_assign(const char *op, ta_Ex *l, ta_Ex *r) {
+  char base[4];
+  ta_Type *lt = ta_unq(l->t);
+  size_t n = strlen(op);
+  if (ta_is_vec(l->t)) {
+    char b[4];
+    memcpy(b, op, n - 1);
+    b[n - 1] = 0;
+    if (!ta_is_vec(r->t))
+      r = ta_splat(r, lt);
+    else if (!ta_same_spelled(l->t, r->t))
+      ta_die("<body>", 0, "vectors of different types in a compound assignment", NULL);
+    return ta_emit_node("CompoundAssignOperator", l->pos, lt, 0);
+  }
+  memcpy(base, op, n - 1);
+  base[n - 1] = 0;
+  if (lt->kind == ta_K_PTR) {
+    if (strcmp(base, "+") && strcmp(base, "-"))
+      ta_die("<body>", 0, "a compound assignment to a pointer this doesn't type", op);
+    if (!ta_is_integer(r->t))
+      ta_die("<body>", 0, "a pointer compound assignment with a non-integer", op);
+    ta_convert(r, ta_promote(r->t));
+    return ta_emit_node("CompoundAssignOperator", l->pos, lt, 0);
+  }
+  if (!strcmp(base, "<<") || !strcmp(base, ">>")) {
+    ta_Type *pr = ta_promote(r->t);
+    ta_convert(r, pr);
+    return ta_emit_node("CompoundAssignOperator", l->pos, lt, 0);
+  }
+  if (!ta_is_arith(l->t) || !ta_is_arith(r->t))
+    ta_die("<body>", 0, "a compound assignment this doesn't type", op);
+  {
+    ta_Type *c = ta_common_type(l->t, r->t);
+    ta_arith_convert(r, c);
+  }
+  return ta_emit_node("CompoundAssignOperator", l->pos, lt, 0);
+}
+
+static ta_Ex *ta_ex_assign(ta_P *p) {
+  ta_Ex *l = ta_ex_cond(p);
+  ta_Tok *k = ta_pk(p);
+  if (ta_is_assign_op(k)) {
+    ta_Ex *r;
+    ta_adv(p);
+    if (!strcmp(k->text, "=")) {
+      r = ta_rv(ta_ex_assign(p));
+      ta_init_value(r, l->t);
+      if (ta_quals_of(l->t) & ta_Q_ATOMIC)
+        ta_emit_node("ImplicitCastExpr", r->pos, l->t, 0);
+      return ta_emit_node("BinaryOperator", l->pos, ta_unq(l->t), 0);
+    }
+    return ta_compound_assign(k->text, l, ta_rv(ta_ex_assign(p)));
+  }
+  return l;
+}
+
+static ta_Ex *ta_ex_expr(ta_P *p) {
+  ta_Ex *e = ta_ex_assign(p);
+  while (ta_isp(p, ",")) {
+    ta_Ex *r;
+    ta_adv(p);
+    r = ta_rv(ta_ex_assign(p));
+    e = ta_emit_node("BinaryOperator", e->pos, r->t, 0);
+  }
+  return e;
+}
+
+/* ---- statements ---- */
+
+static void ta_ex_init(ta_P *p, ta_Type *t);
+static void ta_init_list(ta_P *p, ta_Type *u, int braced);
+
+static int ta_same_spelled(ta_Type *a, ta_Type *b) {
+  char *x = ta_spell(ta_unq(a)), *y = ta_spell(ta_unq(b));
+  int same = !strcmp(x, y);
+  free(x);
+  free(y);
+  return same;
+}
+
+static int ta_is_aggregate(ta_Type *t) {
+  ta_Type *u = ta_unq(t);
+  return u->kind == ta_K_ARR || u->kind == ta_K_VEC || (u->kind == ta_K_TAG && !ta_is_enum(u));
+}
+
+/* Whether the element at p is a value of struct type u, as opposed to the first of u's elided members. It is
+ * parsed speculatively, and the parse is undone: its rows are dropped and the position restored. */
+/* A value that initializes an object of type declared. A null pointer converts to a qualified pointer type with
+ * the qualifiers, as clang's cast does; any other value converts to the unqualified type. */
+static void ta_init_value(ta_Ex *e, ta_Type *declared) {
+  if (ta_quals_of(declared) && e->nullc && ta_unq(declared)->kind == ta_K_PTR) {
+    if (!ta_same_spelled(e->t, declared))
+      ta_emit_node("ImplicitCastExpr", e->pos, declared, 0);
+    return;
+  }
+  ta_convert(e, ta_unq(declared));
+}
+
+static int ta_is_struct_value(ta_P *p, ta_Type *u) {
+  size_t at = p->i, rows = ta_body_rows.n;
+  int nl = ta_nlocals, ns = ta_nscope, ok = 0;
+  volatile int result = 0;
+  int was = ta_trying;
+  ta_trying = 1;
+  if (setjmp(ta_try_jb) == 0) {
+    ta_Ex *e = ta_ex_assign(p);
+    result = ta_same_spelled(e->t, u);
+  }
+  ta_trying = was;
+  ok = result;
+  p->i = at;
+  ta_body_rows.n = rows;
+  ta_nlocals = nl;
+  ta_nscope = ns;
+  return ok;
+}
+
+/* One element of an initializer list: a braced list, a string for a char array, an aggregate without braces
+ * (clang shows it as an InitListExpr placed at its first element), or a value converted to the element's type. */
+static void ta_elem_init(ta_P *p, ta_Type *el) {
+  ta_Type *u = ta_unq(el);
+  if (ta_isp(p, "{")) {
+    ta_ex_init(p, el);
+    return;
+  }
+  if (u->kind == ta_K_ARR && ta_pk(p)->kind == ta_TK_STR) {
+    ta_string_init(p, u);
+    return;
+  }
+  if (ta_is_aggregate(u) && !(u->kind == ta_K_TAG && ta_is_struct_value(p, u))) {
+    ta_Tok *start = ta_pk(p);
+    ta_init_list(p, u, 0);
+    ta_emit_node("InitListExpr", start, u, 0);
+    return;
+  }
+  {
+    ta_Ex *e = ta_rv(ta_ex_assign(p));
+    if (ta_is_aggregate(e->t) && !ta_same_spelled(e->t, u))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a struct where a scalar is expected", NULL);
+    ta_init_value(e, el);
+  }
+}
+
+/* The elements of an aggregate: braced when the list has its braces, and otherwise elided, which takes only as
+ * many as the aggregate holds. Designators place an element: [n] in an array, .name in a struct. */
+static void ta_init_list(ta_P *p, ta_Type *u, int braced) {
+  if (u->kind == ta_K_ARR || u->kind == ta_K_VEC) {
+    long idx = 0, count = 0;
+    for (;;) {
+      if (braced ? ta_isp(p, "}") : (ta_isp(p, "}") || (u->hasn && idx >= u->n)))
+        break;
+      if (ta_pk(p)->kind == ta_TK_EOF)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "unclosed initializer", NULL);
+      if (ta_isp(p, ".") || (ta_isp(p, "[") && !braced))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a designator this doesn't type", NULL);
+      if (ta_isp(p, "[")) {
+        ta_adv(p);
+        {
+          int bad = 0;
+          idx = ta_ev_cond(p, &bad);
+          if (bad)
+            ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a non-constant array designator", NULL);
+        }
+        if (!ta_isp(p, "]"))
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ]", NULL);
+        ta_adv(p);
+        if (!ta_isp(p, "="))
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected = after a designator", NULL);
+        ta_adv(p);
+      }
+      if (u->hasn && idx >= u->n)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "an excess initializer", NULL);
+      ta_elem_init(p, u->inner);
+      idx++;
+      if (idx > count)
+        count = idx;
+      if (!braced && u->hasn && idx >= u->n)
+        break;
+      if (ta_isp(p, ","))
+        ta_adv(p);
+      else if (braced) {
+        if (!ta_isp(p, "}"))
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , or } in an initializer", NULL);
+      } else
+        break;
+    }
+    if (!u->hasn) {
+      u->hasn = 1;
+      u->n = count;
+    }
+    return;
+  }
+  {
+    ta_TagDef *d = ta_def_of(u);
+    ta_Member **fs;
+    int i, nf = 0, fi = 0;
+    if (!d || !d->known)
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "an initializer for an incomplete type", NULL);
+    fs = ta_xmalloc((size_t)(d->nm ? d->nm : 1) * sizeof *fs);
+    for (i = 0; i < d->nm; i++) {
+      if (d->m[i].anon)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "an initializer for an anonymous member", NULL);
+      if (d->m[i].name[0])
+        fs[nf++] = &d->m[i];
+    }
+    for (;;) {
+      if (braced ? ta_isp(p, "}") : (ta_isp(p, "}") || fi >= nf))
+        break;
+      if (ta_pk(p)->kind == ta_TK_EOF)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "unclosed initializer", NULL);
+      if (ta_isp(p, "[") || (ta_isp(p, ".") && !braced))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a designator this doesn't type", NULL);
+      if (ta_isp(p, ".")) {
+        ta_Tok *nm;
+        int j;
+        ta_adv(p);
+        nm = ta_pk(p);
+        if (nm->kind != ta_TK_ID)
+          ta_die(ta_files[nm->file], nm->line, "a member name", NULL);
+        for (j = 0; j < nf && strcmp(fs[j]->name, nm->text); j++)
+          ;
+        if (j == nf)
+          ta_die(ta_files[nm->file], nm->line, "no such member", nm->text);
+        fi = j;
+        ta_adv(p);
+        if (!ta_isp(p, "="))
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected = after a designator", NULL);
+        ta_adv(p);
+      }
+      if (fi >= nf)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "an excess initializer", NULL);
+      ta_elem_init(p, fs[fi]->t);
+      fi++;
+      if (d->is_union) {
+        if (braced) {
+          if (ta_isp(p, ","))
+            ta_adv(p);
+          if (!ta_isp(p, "}"))
+            ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "an excess initializer", NULL);
+        }
+        break;
+      }
+      if (!braced && fi >= nf)
+        break;
+      if (ta_isp(p, ","))
+        ta_adv(p);
+      else if (braced) {
+        if (!ta_isp(p, "}"))
+          ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , or } in an initializer", NULL);
+      } else
+        break;
+    }
+    free(fs);
+  }
+}
+
+/* A braced initializer for t: a list of an aggregate, or one value in braces for a scalar. The InitListExpr is
+ * placed at its brace, once its elements are read, which is when an unsized array's size is known. */
+static void ta_ex_init(ta_P *p, ta_Type *t) {
+  ta_Tok *open = ta_pk(p);
+  ta_Type *u = ta_unq(t);
+  if (!ta_isp(p, "{"))
+    ta_die(ta_files[open->file], open->line, "expected {", NULL);
+  ta_adv(p);
+  if (ta_is_aggregate(u))
+    ta_init_list(p, u, 1);
+  else if (!ta_isp(p, "}")) {
+    ta_elem_init(p, u);
+    if (ta_isp(p, ","))
+      ta_adv(p);
+  }
+  if (!ta_isp(p, "}"))
+    ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "an excess initializer", NULL);
+  ta_adv(p);
+  ta_emit_node("InitListExpr", open, u, 0);
+}
+
+/* The size of an operand of sizeof, in a body: the operand's type, read without its rows, since clang doesn't dump
+ * the operand of a constant array's size. The operand runs from `from` to `to`, the close parenthesis. */
+static long ta_body_sizeof(ta_P *p, size_t from, size_t to, int *bad) {
+  ta_P q;
+  ta_Ex *e;
+  size_t rows = ta_body_rows.n;
+  int bad2 = 0;
+  q.t = p->t;
+  q.i = from;
+  q.end = to;
+  e = ta_ex_expr(&q);
+  ta_body_rows.n = rows;
+  if ((size_t)q.i != to - 1)
+    ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a sizeof this doesn't read", NULL);
+  {
+    long v = ta_size_of(e->t, &bad2);
+    *bad = bad2;
+    return v;
+  }
+}
+
+/* Whether an array's size, or an inner array's, is not a constant the analysis can read. */
+static int ta_array_size_unknown(ta_Type *t) {
+  for (;;) {
+    while (t->kind == ta_K_QUAL)
+      t = t->inner;
+    if (t->kind != ta_K_ARR)
+      return 0;
+    if (!t->hasn)
+      return 1;
+    t = t->inner;
+  }
+}
+
+static void ta_ex_local_decl(ta_P *p) {
+  ta_Spec s;
+  ta_skip_ext(p);
+  ta_spec(p, &s);
+  if (ta_isp(p, ";")) {
+    ta_adv(p);
+    return;
+  }
+  for (;;) {
+    char *name = NULL;
+    ta_Tok *at = NULL;
+    ta_Type *t;
+    ta_pending_vector = 0;
+    t = ta_declarator(p, s.type, &name, &at);
+    ta_skip_attrs(p);
+    if (ta_pending_vector) {
+      /* a vector attribute after the name, as in a typedef's `__attribute__((vector_size(8)))` */
+      t = ta_apply_vector(t, ta_pending_vector);
+      ta_pending_vector = 0;
+    }
+    if (!name)
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a local without a name", NULL);
+    if (!s.td && !ta_isp(p, "=") && ta_array_size_unknown(t))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a local array whose size isn't a constant", name);
+    if (s.td) {
+      ta_name_anonymous_tag(t, name);
+      ta_local_td_add(name, t);
+    } else {
+      ta_local_add(name, t);
+      if (ta_isp(p, "=")) {
+        ta_adv(p);
+        if (ta_isp(p, "{")) {
+          ta_ex_init(p, t);
+        } else if (ta_unq(t)->kind == ta_K_ARR && ta_pk(p)->kind == ta_TK_STR) {
+          ta_Ex *e = ta_string_init(p, ta_unq(t));
+          if (!ta_unq(t)->hasn) {
+            ta_unq(t)->hasn = 1;
+            ta_unq(t)->n = ta_unq(e->t)->n;
+          }
+        } else {
+          ta_Ex *e = ta_rv(ta_ex_assign(p));
+          if (ta_quals_of(t) & ta_Q_ATOMIC) {
+            ta_convert(e, ta_unq(t));
+            ta_emit_node("ImplicitCastExpr", e->pos, t, 0);
+          } else
+            ta_init_value(e, t);
+        }
+      }
+    }
+    if (ta_isp(p, ","))
+      ta_adv(p);
+    else {
+      if (!ta_isp(p, ";"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ; after a local", NULL);
+      ta_adv(p);
+      return;
+    }
+  }
+}
+
+/* A memory operand is an lvalue, as is: an input with a memory-only constraint is not read. */
+static int ta_memory_constraint(const char *text) {
+  const char *t = text + 1;
+  while (*t == '=' || *t == '+' || *t == '&')
+    t++;
+  return !strcmp(t, "m\"") || !strcmp(t, "o\"") || !strcmp(t, "V\"") || !strcmp(t, "Q\"");
+}
+
+/* One list of operands, outputs or inputs, up to the colon or close paren that ends it. Outputs are lvalues as
+ * they are; an input is read, unless it's a memory operand. Clang's GCCAsmStmt has these as its children. */
+static void ta_asm_operands(ta_P *p, int inputs) {
+  while (!ta_isp(p, ":") && !ta_isp(p, ")")) {
+    ta_Tok *c;
+    if (ta_isp(p, "[")) {
+      ta_adv(p);
+      if (ta_pk(p)->kind != ta_TK_ID)
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "an asm operand name", NULL);
+      ta_adv(p);
+      if (!ta_isp(p, "]"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ] after an asm operand name", NULL);
+      ta_adv(p);
+    }
+    c = ta_pk(p);
+    if (c->kind != ta_TK_STR || c->text[0] != '"')
+      ta_die(ta_files[c->file], c->line, "an asm constraint", NULL);
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ( after an asm constraint", NULL);
+    ta_adv(p);
+    if (inputs && !ta_memory_constraint(c->text))
+      ta_rv(ta_ex_assign(p));
+    else
+      ta_ex_assign(p);
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) after an asm operand", NULL);
+    ta_adv(p);
+    if (ta_isp(p, ","))
+      ta_adv(p);
+    else if (!ta_isp(p, ":") && !ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , or : between asm operands", NULL);
+  }
+}
+
+static void ta_ex_asm(ta_P *p) {
+  ta_adv(p);
+  while (ta_pk(p)->kind == ta_TK_ID && (!strcmp(ta_pk(p)->text, "volatile") || !strcmp(ta_pk(p)->text, "__volatile") ||
+                                  !strcmp(ta_pk(p)->text, "__volatile__") || !strcmp(ta_pk(p)->text, "goto") ||
+                                  !strcmp(ta_pk(p)->text, "inline") || !strcmp(ta_pk(p)->text, "__inline__")))
+    ta_adv(p);
+  if (!ta_isp(p, "("))
+    ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ( after asm", NULL);
+  ta_adv(p);
+  while (ta_pk(p)->kind == ta_TK_STR)
+    ta_adv(p);
+  if (ta_isp(p, ":")) {
+    ta_adv(p);
+    ta_asm_operands(p, 0);
+    if (ta_isp(p, ":")) {
+      ta_adv(p);
+      ta_asm_operands(p, 1);
+      if (ta_isp(p, ":")) {
+        ta_adv(p);
+        while (ta_pk(p)->kind == ta_TK_STR || ta_isp(p, ","))
+          ta_adv(p);
+        if (ta_isp(p, ":")) {
+          ta_adv(p);
+          while (ta_pk(p)->kind == ta_TK_ID || ta_isp(p, ","))
+            ta_adv(p);
+        }
+      }
+    }
+  }
+  if (!ta_isp(p, ")"))
+    ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) after asm", NULL);
+  ta_adv(p);
+  if (!ta_isp(p, ";"))
+    ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ; after asm", NULL);
+  ta_adv(p);
+}
+
+static void ta_ex_stmt(ta_P *p) {
+  ta_Tok *k;
+  if (ta_ext_decl(p))
+    ta_skip_ext(p);
+  k = ta_pk(p);
+  if (ta_is(k, "{")) {
+    ta_ex_block(p);
+    return;
+  }
+  if (ta_is(k, ";")) {
+    ta_adv(p);
+    return;
+  }
+  if (k->kind == ta_TK_ID && (!strcmp(k->text, "asm") || !strcmp(k->text, "__asm") || !strcmp(k->text, "__asm__"))) {
+    ta_ex_asm(p);
+    return;
+  }
+  if (k->kind == ta_TK_ID && (!strcmp(k->text, "__attribute__") || !strcmp(k->text, "__attribute"))) {
+    ta_skip_attr(p);
+    if (!ta_isp(p, ";"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ; after an attribute", NULL);
+    ta_adv(p);
+    return;
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "_Static_assert")) {
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      ta_die(ta_files[k->file], k->line, "expected ( after _Static_assert", NULL);
+    ta_adv(p);
+    ta_convert(ta_rv(ta_ex_cond(p)), ta_builtin_type("_Bool"));
+    if (!ta_isp(p, ","))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected , in _Static_assert", NULL);
+    ta_adv(p);
+    /* the message is a string clang leaves untyped, so it has no row */
+    if (ta_pk(p)->kind != ta_TK_STR)
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "a _Static_assert message that isn't a string", NULL);
+    while (ta_pk(p)->kind == ta_TK_STR)
+      ta_adv(p);
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) after _Static_assert", NULL);
+    ta_adv(p);
+    if (!ta_isp(p, ";"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ; after _Static_assert", NULL);
+    ta_adv(p);
+    return;
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "if")) {
+    ta_Ex *c;
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      ta_die(ta_files[k->file], k->line, "expected ( after if", NULL);
+    ta_adv(p);
+    c = ta_rv(ta_ex_expr(p));
+    (void)c;
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) after if", NULL);
+    ta_adv(p);
+    ta_ex_stmt(p);
+    if (ta_pk(p)->kind == ta_TK_ID && !strcmp(ta_pk(p)->text, "else")) {
+      ta_adv(p);
+      ta_ex_stmt(p);
+    }
+    return;
+  }
+  if (k->kind == ta_TK_ID && (!strcmp(k->text, "while") || !strcmp(k->text, "switch"))) {
+    int sw = !strcmp(k->text, "switch");
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      ta_die(ta_files[k->file], k->line, "expected (", NULL);
+    ta_adv(p);
+    if (sw) {
+      ta_Type *saved = ta_cur_switch;
+      ta_Ex *c = ta_int_cond(ta_ex_expr(p));
+      if (!ta_isp(p, ")"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected )", NULL);
+      ta_adv(p);
+      ta_cur_switch = ta_unq(c->t);
+      ta_ex_stmt(p);
+      ta_cur_switch = saved;
+      return;
+    }
+    ta_rv(ta_ex_expr(p));
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected )", NULL);
+    ta_adv(p);
+    ta_ex_stmt(p);
+    return;
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "do")) {
+    ta_adv(p);
+    ta_ex_stmt(p);
+    if (!(ta_pk(p)->kind == ta_TK_ID && !strcmp(ta_pk(p)->text, "while")))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected while", NULL);
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected (", NULL);
+    ta_adv(p);
+    ta_rv(ta_ex_expr(p));
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected )", NULL);
+    ta_adv(p);
+    if (!ta_isp(p, ";"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ; after do", NULL);
+    ta_adv(p);
+    return;
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "for")) {
+    ta_adv(p);
+    if (!ta_isp(p, "("))
+      ta_die(ta_files[k->file], k->line, "expected ( after for", NULL);
+    ta_adv(p);
+    ta_scope_push();
+    if (ta_starts_type(p) || ta_is(ta_pk(p), "static"))
+      ta_ex_local_decl(p);
+    else if (!ta_isp(p, ";")) {
+      ta_rv(ta_ex_expr(p));
+      if (!ta_isp(p, ";"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ; in for", NULL);
+      ta_adv(p);
+    } else
+      ta_adv(p);
+    if (!ta_isp(p, ";")) {
+      ta_rv(ta_ex_expr(p));
+    }
+    if (!ta_isp(p, ";"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ; in for", NULL);
+    ta_adv(p);
+    if (!ta_isp(p, ")")) {
+      ta_rv(ta_ex_expr(p));
+    }
+    if (!ta_isp(p, ")"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ) in for", NULL);
+    ta_adv(p);
+    ta_ex_stmt(p);
+    ta_scope_pop();
+    return;
+  }
+  if (k->kind == ta_TK_ID && (!strcmp(k->text, "case"))) {
+    ta_Ex *c;
+    ta_adv(p);
+    c = ta_rv(ta_ex_cond(p));
+    if (ta_cur_switch)
+      ta_convert(c, ta_cur_switch);
+    if (!ta_isp(p, ":"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected : after case", NULL);
+    ta_adv(p);
+    ta_ex_stmt(p);
+    return;
+  }
+  if (k->kind == ta_TK_ID && (!strcmp(k->text, "default"))) {
+    ta_adv(p);
+    if (!ta_isp(p, ":"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected : after default", NULL);
+    ta_adv(p);
+    ta_ex_stmt(p);
+    return;
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "return")) {
+    ta_adv(p);
+    if (!ta_isp(p, ";")) {
+      ta_Ex *e = ta_rv(ta_ex_expr(p));
+      if (ta_unq(ta_cur_ret)->kind != ta_K_BUILTIN || strcmp(ta_unq(ta_cur_ret)->name, "void"))
+        ta_convert(e, ta_cur_ret);
+    }
+    if (!ta_isp(p, ";"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ; after return", NULL);
+    ta_adv(p);
+    return;
+  }
+  if (k->kind == ta_TK_ID && (!strcmp(k->text, "break") || !strcmp(k->text, "continue"))) {
+    ta_adv(p);
+    if (!ta_isp(p, ";"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ;", NULL);
+    ta_adv(p);
+    return;
+  }
+  if (k->kind == ta_TK_ID && !strcmp(k->text, "goto")) {
+    ta_adv(p);
+    if (ta_isp(p, "*")) {
+      /* a computed goto: its target is a label's address, converted to const void * */
+      ta_Type *cv = ta_mk(ta_K_QUAL), *cp = ta_mk(ta_K_PTR);
+      ta_Ex *e;
+      ta_adv(p);
+      e = ta_rv(ta_ex_expr(p));
+      cv->quals = ta_Q_CONST;
+      cv->inner = ta_builtin_type("void");
+      cp->inner = cv;
+      ta_convert(e, cp);
+      if (!ta_isp(p, ";"))
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ; after goto", NULL);
+      ta_adv(p);
+      return;
+    }
+    ta_adv(p);
+    if (!ta_isp(p, ";"))
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ;", NULL);
+    ta_adv(p);
+    return;
+  }
+  if (k->kind == ta_TK_ID && ta_is(ta_pk_at(p, 1), ":") && !ta_starts_type(p)) {
+    ta_adv(p);
+    ta_adv(p);
+    ta_ex_stmt(p);
+    return;
+  }
+  if (ta_starts_type(p) || ta_is(k, "static") || ta_is(k, "extern") || ta_is(k, "typedef")) {
+    ta_ex_local_decl(p);
+    return;
+  }
+  ta_rv(ta_ex_expr(p));
+  if (!ta_isp(p, ";"))
+    ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected ; after an expression", NULL);
+  ta_adv(p);
+}
+
+static void ta_ex_block(ta_P *p) {
+  if (!ta_isp(p, "{"))
+    ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected {", NULL);
+  ta_adv(p);
+  ta_scope_push();
+  while (!ta_isp(p, "}")) {
+    if (ta_pk(p)->kind == ta_TK_EOF)
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "unclosed block", NULL);
+    ta_ex_stmt(p);
+  }
+  ta_adv(p);
+  ta_scope_pop();
+}
+
+/* A function's body: its parameters are in scope, and its expressions are typed. A body the analysis can't
+ * type is skipped whole, with its rows left out, and the skip is counted. */
+static int ta_body_gaps;
+
+static void ta_function_body(ta_P *p, ta_Type *fn, const char *name) {
+  size_t start = p->i;
+  int saved_nlocals = ta_nlocals, saved_nscope = ta_nscope, i;
+  ta_Type *saved_ret = ta_cur_ret;
+  volatile int ok = 0;
+  ta_cur_fn = fn;
+  ta_cur_fn_name = name;
+  memset(&ta_body_rows, 0, sizeof ta_body_rows);
+  ta_scope_push();
+  for (i = 0; i < fn->np; i++)
+    if (fn->pnames[i][0])
+      ta_local_add(fn->pnames[i], ta_decay_param(fn->params[i]));
+  ta_cur_ret = fn->inner;
+  ta_body_active = 1;
+  ta_body_why = NULL;
+  if (setjmp(ta_body_jb) == 0) {
+    ta_ex_block(p);
+    ok = 1;
+  }
+  ta_body_active = 0;
+  if (ok) {
+    fwrite(ta_body_rows.s, 1, ta_body_rows.n, ta_decls_out);
+  } else {
+    ta_body_gaps++;
+    if (getenv("DECLS_TRACE") && ta_body_why)
+      fprintf(stderr, "decls: skipped a body of %s: %s\n", name, ta_body_why);
+    p->i = start;
+    ta_skip_balanced(p);
+  }
+  free(ta_body_rows.s);
+  memset(&ta_body_rows, 0, sizeof ta_body_rows);
+  ta_nlocals = saved_nlocals;
+  ta_nscope = saved_nscope;
+  ta_cur_ret = saved_ret;
+}
+
+static void ta_declaration(ta_P *p);
+static void ta_function_body(ta_P *p, ta_Type *fn, const char *name);
+
+/* clang names an anonymous struct, union or enum declared by a typedef after the typedef */
+static void ta_name_anonymous_tag(ta_Type *t, const char *name) {
+  if (t->kind == ta_K_TAG && strstr(t->name, " @")) {
+    char *n = ta_xmalloc(strlen(name) + 8);
+    strcpy(n, t->name[0] == 'u' ? "union " : (t->name[0] == 'e' ? "enum " : "struct "));
+    strcat(n, name);
+    if (t->name[0] == 'e' && ta_enum_negative(t->name))
+      ta_enum_negative_mark(n);
+    t->name = n;
+  }
+}
+
+static void ta_declaration(ta_P *p) {
+  ta_Spec s;
+  long vector_spec;
+  char *mode_spec;
+  size_t dfrom = p->i;
+  ta_pending_mode = NULL;
+  ta_pending_vector = 0;
+  ta_spec(p, &s);
+  /* attributes before the type belong to every declarator */
+  vector_spec = ta_pending_vector;
+  mode_spec = ta_pending_mode;
+  if (ta_isp(p, ";")) {
+    /* a tag alone declares nothing; anything else is a declaration without a name */
+    if (s.type->kind != ta_K_TAG && !s.td)
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "declaration without a name", NULL);
+    ta_adv(p);
+    return;
+  }
+  for (;;) {
+    char *name = NULL;
+    ta_Tok *at = NULL;
+    ta_Type *t;
+    ta_pending_mode = mode_spec;
+    ta_pending_vector = vector_spec;
+    ta_pending_transparent = 0;
+    t = ta_declarator(p, s.type, &name, &at);
+    ta_skip_attrs(p);
+    if (ta_pending_transparent && t->kind == ta_K_TAG && ta_def_of(t))
+      ta_def_of(t)->transparent = 1;
+    if (ta_pending_mode)
+      t = ta_apply_mode(t, ta_pending_mode);
+    ta_pending_mode = NULL;
+    {
+      /* a vector attribute before the declaration's type is the return type's, for a function */
+      long vec = vector_spec ? vector_spec : ta_pending_vector;
+      if (vec) {
+        if (t->kind == ta_K_FN)
+          t->inner = ta_apply_vector(t->inner, vec);
+        else
+          t = ta_apply_vector(t, vec);
+      }
+    }
+    ta_pending_vector = 0;
+    if (ta_isp(p, "=") && t->kind == ta_K_ARR && !t->hasn && !ta_string_size(p, t))
+      ta_brace_size(p, t);
+    if (!name)
+      ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "declaration without a name", NULL);
+    if (t->kind == ta_K_FN && name && at && t->inner)
+      t->rtxt = ta_spell_tokens(p, dfrom, (size_t)(at - p->t), (size_t)-1, 0);
+    if (t->kind == ta_K_FN && name) {
+      if (t->proto)
+        ta_proto_mark(name);
+      else if (ta_isp(p, "{") && ta_proto_seen(name))
+        t->proto = 1;
+    }
+    if (s.td) {
+      ta_name_anonymous_tag(t, name);
+      ta_row(at, "TypedefDecl", name, t);
+      ta_typedef_add(name, t);
+    } else if (t->kind == ta_K_FN) {
+      int i;
+      ta_row(at, "FunctionDecl", name, t);
+      ta_var_add(name, t);
+      for (i = 0; i < t->np; i++)
+        ta_row(t->ptok[i], "ParmVarDecl", t->pnames[i], ta_decay_param(t->params[i]));
+    } else {
+      ta_row(at, "VarDecl", name, t);
+      ta_var_add(name, t);
+    }
+    if (ta_isp(p, "=")) {
+      while (!ta_isp(p, ",") && !ta_isp(p, ";") && ta_pk(p)->kind != ta_TK_EOF) {
+        if (ta_isp(p, "(") || ta_isp(p, "[") || ta_isp(p, "{"))
+          ta_skip_balanced(p);
+        else
+          ta_adv(p);
+      }
+    }
+    if (ta_isp(p, "{") && t->kind == ta_K_FN) {
+      ta_function_body(p, t, name);
+      return;
+    }
+    if (ta_isp(p, ",")) {
+      ta_adv(p);
+      continue;
+    }
+    ta_expect(p, ";");
+    return;
+  }
+}
+
+/* the builtins: clang's declarations of its builtins, generated by tests/types/gen_builtins.py */
+/* BEGIN builtins: generated by tests/types/gen_builtins.py, do not edit */
+/* generated by gen_builtins.py from clang's builtin declarations: do not edit */
+static const char *const ta_builtins_prelude[] = {
+  "int __builtin_abs(int);",
+  "void __builtin_assume(_Bool);",
+  "unsigned int __builtin_bitreverse32(unsigned int);",
+  "unsigned long __builtin_bitreverse64(unsigned long);",
+  "unsigned short __builtin_bswap16(unsigned short);",
+  "unsigned int __builtin_bswap32(unsigned int);",
+  "unsigned long __builtin_bswap64(unsigned long);",
+  "double __builtin_ceil(double);",
+  "float __builtin_ceilf(float);",
+  "int __builtin_clrsb(int);",
+  "int __builtin_clrsbll(long long);",
+  "int __builtin_clz(unsigned int);",
+  "int __builtin_clzll(unsigned long long);",
+  "double __builtin_copysign(double, double);",
+  "float __builtin_copysignf(float, float);",
+  "int __builtin_ctz(unsigned int);",
+  "int __builtin_ctzll(unsigned long long);",
+  "double __builtin_exp(double);",
+  "double __builtin_exp10(double);",
+  "float __builtin_exp10f(float);",
+  "double __builtin_exp2(double);",
+  "float __builtin_exp2f(float);",
+  "long __builtin_expect(long, long);",
+  "float __builtin_expf(float);",
+  "double __builtin_fabs(double);",
+  "float __builtin_fabsf(float);",
+  "int __builtin_ffs(int);",
+  "int __builtin_ffsll(long long);",
+  "double __builtin_floor(double);",
+  "float __builtin_floorf(float);",
+  "int __builtin_flt_rounds(void);",
+  "double __builtin_fma(double, double, double);",
+  "float __builtin_fmaf(float, float, float);",
+  "__fp16 __builtin_fmaf16(__fp16, __fp16, __fp16);",
+  "double __builtin_fmax(double, double);",
+  "float __builtin_fmaxf(float, float);",
+  "double __builtin_fmin(double, double);",
+  "float __builtin_fminf(float, float);",
+  "int __builtin_fpclassify(int, int, int, int, int, ...);",
+  "double __builtin_frexp(double, int *);",
+  "float __builtin_frexpf(float, int *);",
+  "double __builtin_huge_val(void);",
+  "float __builtin_huge_valf(void);",
+  "void __builtin_ia32_aadd32(void *, int);",
+  "void __builtin_ia32_aadd64(void *, long long);",
+  "void __builtin_ia32_aand32(void *, int);",
+  "void __builtin_ia32_aand64(void *, long long);",
+  "unsigned char __builtin_ia32_addcarryx_u32(unsigned char, unsigned int, unsigned int, unsigned int *);",
+  "unsigned char __builtin_ia32_addcarryx_u64(unsigned char, unsigned long long, unsigned long long, unsigned long long *);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_addpd512(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_addph512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_addps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_addsd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_addsh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_addss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_addsubpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_addsubpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_addsubps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_addsubps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_aesdec128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "unsigned char __builtin_ia32_aesdec128kl_u8(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, const void *);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_aesdec256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "unsigned char __builtin_ia32_aesdec256kl_u8(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, const void *);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_aesdec512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_aesdeclast128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_aesdeclast256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_aesdeclast512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "unsigned char __builtin_ia32_aesdecwide128kl_u8(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long const *, const void *);",
+  "unsigned char __builtin_ia32_aesdecwide256kl_u8(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long const *, const void *);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_aesenc128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "unsigned char __builtin_ia32_aesenc128kl_u8(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, const void *);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_aesenc256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "unsigned char __builtin_ia32_aesenc256kl_u8(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, const void *);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_aesenc512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_aesenclast128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_aesenclast256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_aesenclast512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "unsigned char __builtin_ia32_aesencwide128kl_u8(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long const *, const void *);",
+  "unsigned char __builtin_ia32_aesencwide256kl_u8(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long const *, const void *);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_aesimc128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_aeskeygenassist128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_alignd128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_alignd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_alignd512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_alignq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_alignq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_alignq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "void __builtin_ia32_aor32(void *, int);",
+  "void __builtin_ia32_aor64(void *, long long);",
+  "void __builtin_ia32_axor32(void *, int);",
+  "void __builtin_ia32_axor64(void *, long long);",
+  "unsigned int __builtin_ia32_bextr_u32(unsigned int, unsigned int);",
+  "unsigned long long __builtin_ia32_bextr_u64(unsigned long long, unsigned long long);",
+  "unsigned int __builtin_ia32_bextri_u32(unsigned int, unsigned int);",
+  "unsigned long long __builtin_ia32_bextri_u64(unsigned long long, unsigned long long);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_blendpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_blendpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_blendps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_blendps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_blendvpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_blendvpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_blendvps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_blendvps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_bmacor16x16x16_v16hi(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_bmacor16x16x16_v32hi(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_bmacxor16x16x16_v16hi(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_bmacxor16x16x16_v32hi(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "unsigned long long __builtin_ia32_bzhi_di(unsigned long long, unsigned long long);",
+  "unsigned int __builtin_ia32_bzhi_si(unsigned int, unsigned int);",
+  "void __builtin_ia32_cldemote(const void *);",
+  "void __builtin_ia32_clflushopt(const void *);",
+  "void __builtin_ia32_clrssbsy(void *);",
+  "void __builtin_ia32_clui(void);",
+  "void __builtin_ia32_clwb(const void *);",
+  "void __builtin_ia32_clzero(void *);",
+  "unsigned short __builtin_ia32_cmpb128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, int, unsigned short);",
+  "unsigned int __builtin_ia32_cmpb256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, int, unsigned int);",
+  "unsigned long long __builtin_ia32_cmpb512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char, int, unsigned long long);",
+  "int __builtin_ia32_cmpccxadd32(void *, int, int, int);",
+  "long long __builtin_ia32_cmpccxadd64(long long *, long long, long long, int);",
+  "unsigned char __builtin_ia32_cmpd128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int, unsigned char);",
+  "unsigned char __builtin_ia32_cmpd256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int, unsigned char);",
+  "unsigned short __builtin_ia32_cmpd512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, int, unsigned short);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpeqpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpeqps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpeqsd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpeqss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmplepd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpleps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmplesd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpless(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpltpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpltps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpltsd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpltss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpneqpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpneqps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpneqsd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpneqss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpnlepd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpnleps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpnlesd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpnless(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpnltpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpnltps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpnltsd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpnltss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpordpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpordps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpordsd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpordss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmppd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, char);",
+  "unsigned char __builtin_ia32_cmppd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_cmppd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, char);",
+  "unsigned char __builtin_ia32_cmppd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, int, unsigned char);",
+  "unsigned char __builtin_ia32_cmppd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, int, unsigned char, int);",
+  "unsigned char __builtin_ia32_cmpph128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, unsigned char);",
+  "unsigned short __builtin_ia32_cmpph256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, int, unsigned short);",
+  "unsigned int __builtin_ia32_cmpph512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int, unsigned int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, char);",
+  "unsigned char __builtin_ia32_cmpps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_cmpps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, char);",
+  "unsigned char __builtin_ia32_cmpps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, int, unsigned char);",
+  "unsigned short __builtin_ia32_cmpps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, int, unsigned short, int);",
+  "unsigned char __builtin_ia32_cmpq128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int, unsigned char);",
+  "unsigned char __builtin_ia32_cmpq256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int, unsigned char);",
+  "unsigned char __builtin_ia32_cmpq512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpsd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, char);",
+  "unsigned char __builtin_ia32_cmpsd_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int, unsigned char, int);",
+  "unsigned char __builtin_ia32_cmpsh_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, char);",
+  "unsigned char __builtin_ia32_cmpss_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpunordpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpunordps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cmpunordsd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cmpunordss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "unsigned char __builtin_ia32_cmpw128_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, int, unsigned char);",
+  "unsigned short __builtin_ia32_cmpw256_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short, int, unsigned short);",
+  "unsigned int __builtin_ia32_cmpw512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short, int, unsigned int);",
+  "int __builtin_ia32_comieq(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_comige(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_comigt(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_comile(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_comilt(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_comineq(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_comisdeq(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_comisdge(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_comisdgt(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_comisdle(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_comisdlt(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_comisdneq(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_compressdf128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_compressdf256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_compressdf512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_compressdi128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_compressdi256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_compressdi512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_compresshi128_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_compresshi256_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_compresshi512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_compressqi128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_compressqi256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_compressqi512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char, unsigned long long);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_compresssf128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_compresssf256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_compresssf512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_compresssi128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_compresssi256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_compresssi512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "void __builtin_ia32_compressstoredf128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double *, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "void __builtin_ia32_compressstoredf256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double *, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "void __builtin_ia32_compressstoredf512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double *, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char);",
+  "void __builtin_ia32_compressstoredi128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "void __builtin_ia32_compressstoredi256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "void __builtin_ia32_compressstoredi512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "void __builtin_ia32_compressstorehi128_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_compressstorehi256_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short *, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "void __builtin_ia32_compressstorehi512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short *, __attribute__((__vector_size__(32 * sizeof(short)))) short, unsigned int);",
+  "void __builtin_ia32_compressstoreqi128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "void __builtin_ia32_compressstoreqi256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char *, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "void __builtin_ia32_compressstoreqi512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char *, __attribute__((__vector_size__(64 * sizeof(char)))) char, unsigned long long);",
+  "void __builtin_ia32_compressstoresf128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float *, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "void __builtin_ia32_compressstoresf256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float *, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "void __builtin_ia32_compressstoresf512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float *, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short);",
+  "void __builtin_ia32_compressstoresi128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_compressstoresi256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_compressstoresi512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "unsigned long long __builtin_ia32_crc32di(unsigned long long, unsigned long long);",
+  "unsigned int __builtin_ia32_crc32hi(unsigned int, unsigned short);",
+  "unsigned int __builtin_ia32_crc32qi(unsigned int, unsigned char);",
+  "unsigned int __builtin_ia32_crc32si(unsigned int, unsigned int);",
+  "unsigned short __builtin_ia32_cvtb2mask128(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "unsigned int __builtin_ia32_cvtb2mask256(__attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "unsigned long long __builtin_ia32_cvtb2mask512(__attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "unsigned char __builtin_ia32_cvtd2mask128(__attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "unsigned char __builtin_ia32_cvtd2mask256(__attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "unsigned short __builtin_ia32_cvtd2mask512(__attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_cvtdq2ps512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_cvtmask2b128(unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_cvtmask2b256(unsigned int);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_cvtmask2b512(unsigned long long);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvtmask2d128(unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_cvtmask2d256(unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_cvtmask2d512(unsigned short);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_cvtmask2q128(unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_cvtmask2q256(unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_cvtmask2q512(unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_cvtmask2w128(unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_cvtmask2w256(unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_cvtmask2w512(unsigned int);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_cvtne2ps2bf16_128(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_cvtne2ps2bf16_256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_cvtne2ps2bf16_512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_cvtneps2bf16_128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_cvtneps2bf16_256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_cvtneps2bf16_512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, unsigned short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvtpd2dq(__attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvtpd2dq128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvtpd2dq256(__attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_cvtpd2dq512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cvtpd2ps(__attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cvtpd2ps256(__attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_cvtpd2ps512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cvtpd2ps_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_cvtpd2qq128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_cvtpd2qq256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_cvtpd2qq512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvtpd2udq128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvtpd2udq256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_cvtpd2udq512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_cvtpd2uqq128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_cvtpd2uqq256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_cvtpd2uqq512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvtps2dq(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_cvtps2dq256(__attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_cvtps2dq512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_cvtps2pd512_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_cvtps2qq128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_cvtps2qq256_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_cvtps2qq512_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvtps2udq128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_cvtps2udq256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_cvtps2udq512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_cvtps2uqq128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_cvtps2uqq256_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_cvtps2uqq512_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "unsigned char __builtin_ia32_cvtq2mask128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "unsigned char __builtin_ia32_cvtq2mask256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "unsigned char __builtin_ia32_cvtq2mask512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_cvtqq2pd512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cvtqq2ps128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_cvtqq2ps512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char, int);",
+  "int __builtin_ia32_cvtsd2si(__attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "long long __builtin_ia32_cvtsd2si64(__attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cvtsd2ss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cvtsd2ss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cvtsi2sd64(__attribute__((__vector_size__(2 * sizeof(double)))) double, long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cvtsi2ss32(__attribute__((__vector_size__(4 * sizeof(float)))) float, int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cvtsi2ss64(__attribute__((__vector_size__(4 * sizeof(float)))) float, long long, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cvtss2sd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "int __builtin_ia32_cvtss2si(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "long long __builtin_ia32_cvtss2si64(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvttpd2dq(__attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvttpd2dq128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvttpd2dq256(__attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_cvttpd2dq512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_cvttpd2qq128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_cvttpd2qq256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_cvttpd2qq512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvttpd2udq128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvttpd2udq256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_cvttpd2udq512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_cvttpd2uqq128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_cvttpd2uqq256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_cvttpd2uqq512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvttps2dq(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_cvttps2dq256(__attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_cvttps2dq512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_cvttps2qq128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_cvttps2qq256_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_cvttps2qq512_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_cvttps2udq128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_cvttps2udq256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_cvttps2udq512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_cvttps2uqq128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_cvttps2uqq256_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_cvttps2uqq512_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "int __builtin_ia32_cvttsd2si(__attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "long long __builtin_ia32_cvttsd2si64(__attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_cvttss2si(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "long long __builtin_ia32_cvttss2si64(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_cvtudq2ps512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_cvtuqq2pd512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cvtuqq2ps128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_cvtuqq2ps512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_cvtusi2sd64(__attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cvtusi2ss32(__attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_cvtusi2ss64(__attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned long long, int);",
+  "unsigned char __builtin_ia32_cvtw2mask128(__attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "unsigned short __builtin_ia32_cvtw2mask256(__attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "unsigned int __builtin_ia32_cvtw2mask512(__attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_dbpsadbw128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_dbpsadbw256(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, int);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_dbpsadbw512(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char, int);",
+  "void __builtin_ia32_directstore_u32(unsigned int *, unsigned int);",
+  "void __builtin_ia32_directstore_u64(unsigned long *, unsigned long);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_divpd512(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_divph512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_divps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_divsd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_divsh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_divss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_dpbf16ps_128(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_dpbf16ps_256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_dpbf16ps_512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_dppd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_dpps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_dpps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, char);",
+  "void __builtin_ia32_emms(void);",
+  "unsigned int __builtin_ia32_encodekey128_u32(unsigned int, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, void *);",
+  "unsigned int __builtin_ia32_encodekey256_u32(unsigned int, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, void *);",
+  "unsigned char __builtin_ia32_enqcmd(void *, const void *);",
+  "unsigned char __builtin_ia32_enqcmds(void *, const void *);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_expanddf128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_expanddf256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_expanddf512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_expanddi128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_expanddi256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_expanddi512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_expandhi128_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_expandhi256_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_expandhi512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short, unsigned int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_expandloaddf128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double const *, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_expandloaddf256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double const *, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_expandloaddf512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double const *, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_expandloaddi128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long const *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_expandloaddi256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long const *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_expandloaddi512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long const *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_expandloadhi128_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short const *, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_expandloadhi256_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short const *, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_expandloadhi512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short const *, __attribute__((__vector_size__(32 * sizeof(short)))) short, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_expandloadqi128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char const *, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_expandloadqi256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char const *, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_expandloadqi512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char const *, __attribute__((__vector_size__(64 * sizeof(char)))) char, unsigned long long);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_expandloadsf128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float const *, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_expandloadsf256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float const *, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_expandloadsf512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float const *, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_expandloadsi128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int const *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_expandloadsi256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int const *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_expandloadsi512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int const *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_expandqi128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_expandqi256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_expandqi512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char, unsigned long long);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_expandsf128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_expandsf256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_expandsf512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_expandsi128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_expandsi256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_expandsi512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_extract128i256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_extractf32x4_256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, int, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_extractf32x4_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, int, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_extractf32x8_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, int, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_extractf64x2_256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, int, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_extractf64x2_512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, int, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_extractf64x4_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, int, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_extracti32x4_256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, int, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_extracti32x4_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, int, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_extracti32x8_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, int, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_extracti64x2_256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, int, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_extracti64x2_512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, int, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_extracti64x4_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, int, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_extrq(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_extrqi(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, char, char);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_fixupimmpd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_fixupimmpd128_maskz(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_fixupimmpd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_fixupimmpd256_maskz(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_fixupimmpd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_fixupimmpd512_maskz(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_fixupimmps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(int)))) int, int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_fixupimmps128_maskz(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(int)))) int, int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_fixupimmps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(int)))) int, int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_fixupimmps256_maskz(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(int)))) int, int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_fixupimmps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(int)))) int, int, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_fixupimmps512_maskz(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(int)))) int, int, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_fixupimmsd_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_fixupimmsd_maskz(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_fixupimmss_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(int)))) int, int, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_fixupimmss_maskz(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(int)))) int, int, unsigned char, int);",
+  "unsigned char __builtin_ia32_fpclasspd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, int, unsigned char);",
+  "unsigned char __builtin_ia32_fpclasspd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, int, unsigned char);",
+  "unsigned char __builtin_ia32_fpclasspd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, int, unsigned char);",
+  "unsigned char __builtin_ia32_fpclassph128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, unsigned char);",
+  "unsigned short __builtin_ia32_fpclassph256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, int, unsigned short);",
+  "unsigned int __builtin_ia32_fpclassph512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int, unsigned int);",
+  "unsigned char __builtin_ia32_fpclassps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, int, unsigned char);",
+  "unsigned char __builtin_ia32_fpclassps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, int, unsigned char);",
+  "unsigned short __builtin_ia32_fpclassps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, int, unsigned short);",
+  "unsigned char __builtin_ia32_fpclasssd_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, int, unsigned char);",
+  "unsigned char __builtin_ia32_fpclasssh_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, unsigned char);",
+  "unsigned char __builtin_ia32_fpclassss_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, int, unsigned char);",
+  "void __builtin_ia32_fxrstor(void *);",
+  "void __builtin_ia32_fxrstor64(void *);",
+  "void __builtin_ia32_fxsave(void *);",
+  "void __builtin_ia32_fxsave64(void *);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_gather3div2df(__attribute__((__vector_size__(2 * sizeof(double)))) double, const void *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_gather3div2di(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, const void *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_gather3div4df(__attribute__((__vector_size__(4 * sizeof(double)))) double, const void *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_gather3div4di(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, const void *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_gather3div4sf(__attribute__((__vector_size__(4 * sizeof(float)))) float, const void *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_gather3div4si(__attribute__((__vector_size__(4 * sizeof(int)))) int, const void *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_gather3div8sf(__attribute__((__vector_size__(4 * sizeof(float)))) float, const void *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_gather3div8si(__attribute__((__vector_size__(4 * sizeof(int)))) int, const void *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_gather3siv2df(__attribute__((__vector_size__(2 * sizeof(double)))) double, const void *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_gather3siv2di(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, const void *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_gather3siv4df(__attribute__((__vector_size__(4 * sizeof(double)))) double, const void *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_gather3siv4di(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, const void *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_gather3siv4sf(__attribute__((__vector_size__(4 * sizeof(float)))) float, const void *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_gather3siv4si(__attribute__((__vector_size__(4 * sizeof(int)))) int, const void *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_gather3siv8sf(__attribute__((__vector_size__(8 * sizeof(float)))) float, const void *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_gather3siv8si(__attribute__((__vector_size__(8 * sizeof(int)))) int, const void *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_gatherd_d(__attribute__((__vector_size__(4 * sizeof(int)))) int, const int *, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_gatherd_d256(__attribute__((__vector_size__(8 * sizeof(int)))) int, const int *, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, char);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_gatherd_pd(__attribute__((__vector_size__(2 * sizeof(double)))) double, const double *, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(2 * sizeof(double)))) double, char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_gatherd_pd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, const double *, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(double)))) double, char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_gatherd_ps(__attribute__((__vector_size__(4 * sizeof(float)))) float, const float *, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(float)))) float, char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_gatherd_ps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, const float *, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(float)))) float, char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_gatherd_q(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, const long long *, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_gatherd_q256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, const long long *, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_gatherdiv16sf(__attribute__((__vector_size__(8 * sizeof(float)))) float, const void *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_gatherdiv16si(__attribute__((__vector_size__(8 * sizeof(int)))) int, const void *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_gatherdiv8df(__attribute__((__vector_size__(8 * sizeof(double)))) double, const void *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_gatherdiv8di(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, const void *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_gatherq_d(__attribute__((__vector_size__(4 * sizeof(int)))) int, const int *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(int)))) int, char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_gatherq_d256(__attribute__((__vector_size__(4 * sizeof(int)))) int, const int *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(int)))) int, char);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_gatherq_pd(__attribute__((__vector_size__(2 * sizeof(double)))) double, const double *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(double)))) double, char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_gatherq_pd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, const double *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(double)))) double, char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_gatherq_ps(__attribute__((__vector_size__(4 * sizeof(float)))) float, const float *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(float)))) float, char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_gatherq_ps256(__attribute__((__vector_size__(4 * sizeof(float)))) float, const float *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(float)))) float, char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_gatherq_q(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, const long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_gatherq_q256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, const long long *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_gathersiv16sf(__attribute__((__vector_size__(16 * sizeof(float)))) float, const void *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_gathersiv16si(__attribute__((__vector_size__(16 * sizeof(int)))) int, const void *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_gathersiv8df(__attribute__((__vector_size__(8 * sizeof(double)))) double, const void *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_gathersiv8di(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, const void *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_getexppd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_getexppd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_getexppd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_getexpph128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_getexpph256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_getexpph512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_getexpps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_getexpps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_getexpps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_getexpsd128_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_getexpsh128_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_getexpss128_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_getmantpd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, int, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_getmantpd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, int, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_getmantpd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, int, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_getmantph128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_getmantph256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_getmantph512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_getmantps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, int, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_getmantps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, int, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_getmantps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, int, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_getmantsd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_getmantsh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_getmantss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_haddpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_haddpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_haddps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_haddps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_hsubpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_hsubpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_hsubps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_hsubps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "void __builtin_ia32_incsspd(unsigned int);",
+  "void __builtin_ia32_incsspq(unsigned long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_insert128i256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_insertf32x4(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_insertf32x4_256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_insertf32x8(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_insertf64x2_256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_insertf64x2_512(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_insertf64x4(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_inserti32x4(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_inserti32x4_256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_inserti32x8(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_inserti64x2_256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_inserti64x2_512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_inserti64x4(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_insertps128(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_insertq(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_insertqi(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, char, char);",
+  "void __builtin_ia32_invpcid(unsigned int, void *);",
+  "unsigned long long __builtin_ia32_kadddi(unsigned long long, unsigned long long);",
+  "unsigned short __builtin_ia32_kaddhi(unsigned short, unsigned short);",
+  "unsigned char __builtin_ia32_kaddqi(unsigned char, unsigned char);",
+  "unsigned int __builtin_ia32_kaddsi(unsigned int, unsigned int);",
+  "unsigned long long __builtin_ia32_kanddi(unsigned long long, unsigned long long);",
+  "unsigned short __builtin_ia32_kandhi(unsigned short, unsigned short);",
+  "unsigned long long __builtin_ia32_kandndi(unsigned long long, unsigned long long);",
+  "unsigned short __builtin_ia32_kandnhi(unsigned short, unsigned short);",
+  "unsigned char __builtin_ia32_kandnqi(unsigned char, unsigned char);",
+  "unsigned int __builtin_ia32_kandnsi(unsigned int, unsigned int);",
+  "unsigned char __builtin_ia32_kandqi(unsigned char, unsigned char);",
+  "unsigned int __builtin_ia32_kandsi(unsigned int, unsigned int);",
+  "unsigned char __builtin_ia32_kmovb(unsigned char);",
+  "unsigned int __builtin_ia32_kmovd(unsigned int);",
+  "unsigned long long __builtin_ia32_kmovq(unsigned long long);",
+  "unsigned short __builtin_ia32_kmovw(unsigned short);",
+  "unsigned long long __builtin_ia32_knotdi(unsigned long long);",
+  "unsigned short __builtin_ia32_knothi(unsigned short);",
+  "unsigned char __builtin_ia32_knotqi(unsigned char);",
+  "unsigned int __builtin_ia32_knotsi(unsigned int);",
+  "unsigned long long __builtin_ia32_kordi(unsigned long long, unsigned long long);",
+  "unsigned short __builtin_ia32_korhi(unsigned short, unsigned short);",
+  "unsigned char __builtin_ia32_korqi(unsigned char, unsigned char);",
+  "unsigned int __builtin_ia32_korsi(unsigned int, unsigned int);",
+  "int __builtin_ia32_kortestcdi(unsigned long long, unsigned long long);",
+  "int __builtin_ia32_kortestchi(unsigned short, unsigned short);",
+  "int __builtin_ia32_kortestcqi(unsigned char, unsigned char);",
+  "int __builtin_ia32_kortestcsi(unsigned int, unsigned int);",
+  "int __builtin_ia32_kortestzdi(unsigned long long, unsigned long long);",
+  "int __builtin_ia32_kortestzhi(unsigned short, unsigned short);",
+  "int __builtin_ia32_kortestzqi(unsigned char, unsigned char);",
+  "int __builtin_ia32_kortestzsi(unsigned int, unsigned int);",
+  "unsigned long long __builtin_ia32_kshiftlidi(unsigned long long, unsigned int);",
+  "unsigned short __builtin_ia32_kshiftlihi(unsigned short, unsigned int);",
+  "unsigned char __builtin_ia32_kshiftliqi(unsigned char, unsigned int);",
+  "unsigned int __builtin_ia32_kshiftlisi(unsigned int, unsigned int);",
+  "unsigned long long __builtin_ia32_kshiftridi(unsigned long long, unsigned int);",
+  "unsigned short __builtin_ia32_kshiftrihi(unsigned short, unsigned int);",
+  "unsigned char __builtin_ia32_kshiftriqi(unsigned char, unsigned int);",
+  "unsigned int __builtin_ia32_kshiftrisi(unsigned int, unsigned int);",
+  "int __builtin_ia32_ktestcdi(unsigned long long, unsigned long long);",
+  "int __builtin_ia32_ktestchi(unsigned short, unsigned short);",
+  "int __builtin_ia32_ktestcqi(unsigned char, unsigned char);",
+  "int __builtin_ia32_ktestcsi(unsigned int, unsigned int);",
+  "int __builtin_ia32_ktestzdi(unsigned long long, unsigned long long);",
+  "int __builtin_ia32_ktestzhi(unsigned short, unsigned short);",
+  "int __builtin_ia32_ktestzqi(unsigned char, unsigned char);",
+  "int __builtin_ia32_ktestzsi(unsigned int, unsigned int);",
+  "unsigned long long __builtin_ia32_kunpckdi(unsigned long long, unsigned long long);",
+  "unsigned short __builtin_ia32_kunpckhi(unsigned short, unsigned short);",
+  "unsigned int __builtin_ia32_kunpcksi(unsigned int, unsigned int);",
+  "unsigned long long __builtin_ia32_kxnordi(unsigned long long, unsigned long long);",
+  "unsigned short __builtin_ia32_kxnorhi(unsigned short, unsigned short);",
+  "unsigned char __builtin_ia32_kxnorqi(unsigned char, unsigned char);",
+  "unsigned int __builtin_ia32_kxnorsi(unsigned int, unsigned int);",
+  "unsigned long long __builtin_ia32_kxordi(unsigned long long, unsigned long long);",
+  "unsigned short __builtin_ia32_kxorhi(unsigned short, unsigned short);",
+  "unsigned char __builtin_ia32_kxorqi(unsigned char, unsigned char);",
+  "unsigned int __builtin_ia32_kxorsi(unsigned int, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_lddqu(const char *);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_lddqu256(const char *);",
+  "void __builtin_ia32_llwpcb(void *);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_loadapd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double const *, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_loadapd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double const *, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_loadapd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double const *, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_loadaps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float const *, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_loadaps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float const *, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_loadaps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float const *, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_loaddqudi128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long const *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_loaddqudi256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long const *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_loaddqudi512_mask(const long long *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_loaddquhi128_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short const *, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_loaddquhi256_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short const *, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_loaddquhi512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short const *, __attribute__((__vector_size__(32 * sizeof(short)))) short, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_loaddquqi128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char const *, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_loaddquqi256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char const *, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_loaddquqi512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char const *, __attribute__((__vector_size__(64 * sizeof(char)))) char, unsigned long long);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_loaddqusi128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int const *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_loaddqusi256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int const *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_loaddqusi512_mask(const int *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "void __builtin_ia32_loadiwkey(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned int);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_loadsbf16128_mask(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 const *, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_loadsd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double const *, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_loadsh128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 const *, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_loadss128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float const *, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_loadupd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double const *, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_loadupd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double const *, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_loadupd512_mask(const double *, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_loadups128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float const *, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_loadups256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float const *, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_loadups512_mask(const float *, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short);",
+  "unsigned char __builtin_ia32_lwpins32(unsigned int, unsigned int, unsigned int);",
+  "unsigned char __builtin_ia32_lwpins64(unsigned long long, unsigned int, unsigned int);",
+  "void __builtin_ia32_lwpval32(unsigned int, unsigned int, unsigned int);",
+  "void __builtin_ia32_lwpval64(unsigned long long, unsigned int, unsigned int);",
+  "unsigned short __builtin_ia32_lzcnt_u16(unsigned short);",
+  "unsigned int __builtin_ia32_lzcnt_u32(unsigned int);",
+  "unsigned long long __builtin_ia32_lzcnt_u64(unsigned long long);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_maskloadd(__attribute__((__vector_size__(4 * sizeof(int)))) int const *, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_maskloadd256(__attribute__((__vector_size__(8 * sizeof(int)))) int const *, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_maskloadpd(__attribute__((__vector_size__(2 * sizeof(double)))) double const *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_maskloadpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double const *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_maskloadps(__attribute__((__vector_size__(4 * sizeof(float)))) float const *, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_maskloadps256(__attribute__((__vector_size__(8 * sizeof(float)))) float const *, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_maskloadq(__attribute__((__vector_size__(2 * sizeof(long long)))) long long const *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_maskloadq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long const *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "void __builtin_ia32_maskmovdqu(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char *);",
+  "void __builtin_ia32_maskstored(__attribute__((__vector_size__(4 * sizeof(int)))) int *, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "void __builtin_ia32_maskstored256(__attribute__((__vector_size__(8 * sizeof(int)))) int *, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "void __builtin_ia32_maskstorepd(__attribute__((__vector_size__(2 * sizeof(double)))) double *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "void __builtin_ia32_maskstorepd256(__attribute__((__vector_size__(4 * sizeof(double)))) double *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "void __builtin_ia32_maskstoreps(__attribute__((__vector_size__(4 * sizeof(float)))) float *, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "void __builtin_ia32_maskstoreps256(__attribute__((__vector_size__(8 * sizeof(float)))) float *, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "void __builtin_ia32_maskstoreq(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "void __builtin_ia32_maskstoreq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_maxpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_maxpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_maxpd512(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_maxph128(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_maxph256(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_maxph512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_maxps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_maxps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_maxps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_maxsd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_maxsd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_maxsh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_maxss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_maxss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_minpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_minpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_minpd512(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_minph128(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_minph256(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_minph512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_minps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_minps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_minps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_minsd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_minsd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_minsh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_minss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_minss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "void __builtin_ia32_monitor(const void *, unsigned int, unsigned int);",
+  "void __builtin_ia32_monitorx(const void *, unsigned int, unsigned int);",
+  "void __builtin_ia32_movdir64b(void *, const void *);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_movdqa32load128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int const *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_movdqa32load256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int const *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_movdqa32load512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int const *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "void __builtin_ia32_movdqa32store128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_movdqa32store256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_movdqa32store512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_movdqa64load128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long const *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_movdqa64load256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long const *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_movdqa64load512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long const *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "void __builtin_ia32_movdqa64store128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "void __builtin_ia32_movdqa64store256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "void __builtin_ia32_movdqa64store512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "int __builtin_ia32_movmskpd(__attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_movmskpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "int __builtin_ia32_movmskps(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_movmskps256(__attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "void __builtin_ia32_movnti(int *, int);",
+  "void __builtin_ia32_movnti64(long long *, long long);",
+  "void __builtin_ia32_movntsd(double *, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "void __builtin_ia32_movntss(float *, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "long long __builtin_ia32_movrsdi(const void *);",
+  "short __builtin_ia32_movrshi(const void *);",
+  "signed char __builtin_ia32_movrsqi(const void *);",
+  "int __builtin_ia32_movrssi(const void *);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_mpsadbw128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_mpsadbw256(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_mpsadbw512(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_mulpd512(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_mulph512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_mulps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_mulsd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_mulsh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_mulss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "void __builtin_ia32_mwait(unsigned int, unsigned int);",
+  "void __builtin_ia32_mwaitx(unsigned int, unsigned int, unsigned int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_packssdw128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_packssdw256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_packssdw512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_packsswb128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_packsswb256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_packsswb512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_packusdw128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_packusdw256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_packusdw512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_packuswb128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_packuswb256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_packuswb512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_palignr128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, int);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_palignr256(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, int);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_palignr512(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char, int);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char __builtin_ia32_pavgb128(__attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char __builtin_ia32_pavgb256(__attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char __builtin_ia32_pavgb512(__attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_pavgw128(__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_pavgw256(__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_pavgw512(__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pblendd128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_pblendd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pblendvb128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_pblendvb256(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pblendw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_pblendw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_pclmulqdq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_pclmulqdq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_pclmulqdq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, char);",
+  "int __builtin_ia32_pcmpestri128(__attribute__((__vector_size__(16 * sizeof(char)))) char, int, __attribute__((__vector_size__(16 * sizeof(char)))) char, int, char);",
+  "int __builtin_ia32_pcmpestria128(__attribute__((__vector_size__(16 * sizeof(char)))) char, int, __attribute__((__vector_size__(16 * sizeof(char)))) char, int, char);",
+  "int __builtin_ia32_pcmpestric128(__attribute__((__vector_size__(16 * sizeof(char)))) char, int, __attribute__((__vector_size__(16 * sizeof(char)))) char, int, char);",
+  "int __builtin_ia32_pcmpestrio128(__attribute__((__vector_size__(16 * sizeof(char)))) char, int, __attribute__((__vector_size__(16 * sizeof(char)))) char, int, char);",
+  "int __builtin_ia32_pcmpestris128(__attribute__((__vector_size__(16 * sizeof(char)))) char, int, __attribute__((__vector_size__(16 * sizeof(char)))) char, int, char);",
+  "int __builtin_ia32_pcmpestriz128(__attribute__((__vector_size__(16 * sizeof(char)))) char, int, __attribute__((__vector_size__(16 * sizeof(char)))) char, int, char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pcmpestrm128(__attribute__((__vector_size__(16 * sizeof(char)))) char, int, __attribute__((__vector_size__(16 * sizeof(char)))) char, int, char);",
+  "int __builtin_ia32_pcmpistri128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "int __builtin_ia32_pcmpistria128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "int __builtin_ia32_pcmpistric128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "int __builtin_ia32_pcmpistrio128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "int __builtin_ia32_pcmpistris128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "int __builtin_ia32_pcmpistriz128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pcmpistrm128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_permdf256(__attribute__((__vector_size__(4 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_permdf512(__attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_permdi256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_permdi512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_permti256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_permvardf256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_permvardf512(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_permvardi256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_permvardi512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_permvarhi128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_permvarhi256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_permvarhi512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_permvarqi128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_permvarqi256(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_permvarqi512(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_permvarsf256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_permvarsf512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_permvarsi256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_permvarsi512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_phaddd128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_phaddd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_phaddsw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_phaddsw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_phaddw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_phaddw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_phminposuw128(__attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_phsubd128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_phsubd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_phsubsw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_phsubsw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_phsubw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_phsubw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmaddubsw128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_pmaddubsw256(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_pmaddubsw512(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pmaddwd128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_pmaddwd256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_pmaddwd512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovdb128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovdb128mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovdb256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovdb256mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovdb512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "void __builtin_ia32_pmovdb512mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovdw128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovdw128mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovdw256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovdw256mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_pmovdw512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "void __builtin_ia32_pmovdw512mem_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "int __builtin_ia32_pmovmskb128(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "int __builtin_ia32_pmovmskb256(__attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovqb128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovqb128mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovqb256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovqb256mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovqb512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovqb512mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pmovqd128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_pmovqd128mem_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "void __builtin_ia32_pmovqd256mem_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_pmovqd512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_pmovqd512mem_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovqw128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovqw128mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovqw256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovqw256mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovqw512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovqw512mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovsdb128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovsdb128mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovsdb256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovsdb256mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovsdb512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "void __builtin_ia32_pmovsdb512mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovsdw128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovsdw128mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovsdw256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovsdw256mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_pmovsdw512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "void __builtin_ia32_pmovsdw512mem_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovsqb128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovsqb128mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovsqb256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovsqb256mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovsqb512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovsqb512mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pmovsqd128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_pmovsqd128mem_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pmovsqd256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_pmovsqd256mem_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_pmovsqd512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_pmovsqd512mem_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovsqw128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovsqw128mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovsqw256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovsqw256mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovsqw512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovsqw512mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovswb128_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovswb128mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovswb256_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "void __builtin_ia32_pmovswb256mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_pmovswb512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "void __builtin_ia32_pmovswb512mem_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char *, __attribute__((__vector_size__(32 * sizeof(short)))) short, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovusdb128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovusdb128mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovusdb256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovusdb256mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovusdb512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "void __builtin_ia32_pmovusdb512mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovusdw128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovusdw128mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovusdw256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovusdw256mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_pmovusdw512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "void __builtin_ia32_pmovusdw512mem_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovusqb128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovusqb128mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovusqb256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovusqb256mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovusqb512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovusqb512mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pmovusqd128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_pmovusqd128mem_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pmovusqd256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_pmovusqd256mem_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_pmovusqd512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_pmovusqd512mem_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovusqw128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovusqw128mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovusqw256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovusqw256mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmovusqw512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovusqw512mem_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovuswb128_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovuswb128mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovuswb256_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "void __builtin_ia32_pmovuswb256mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_pmovuswb512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "void __builtin_ia32_pmovuswb512mem_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char *, __attribute__((__vector_size__(32 * sizeof(short)))) short, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pmovwb128_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_pmovwb128mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_pmovwb256mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_pmovwb512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "void __builtin_ia32_pmovwb512mem_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char *, __attribute__((__vector_size__(32 * sizeof(short)))) short, unsigned int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_pmuldq128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_pmuldq256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_pmuldq512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmulhrsw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_pmulhrsw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_pmulhrsw512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_pmulhuw128(__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_pmulhuw256(__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_pmulhuw512(__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pmulhw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_pmulhw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_pmulhw512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_pmuludq128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_pmuludq256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_pmuludq512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "void __builtin_ia32_prefetchi(const void *, unsigned int);",
+  "void __builtin_ia32_prefetchrs(const void *);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_prold128(__attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_prold256(__attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_prold512(__attribute__((__vector_size__(16 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_prolq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_prolq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_prolq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_prord128(__attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_prord256(__attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_prord512(__attribute__((__vector_size__(16 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_prorq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_prorq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_prorq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_psadbw128(__attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_psadbw256(__attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_psadbw512(__attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pshufb128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_pshufb256(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_pshufb512(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pshufd(__attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_pshufd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_pshufd512(__attribute__((__vector_size__(16 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pshufhw(__attribute__((__vector_size__(8 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_pshufhw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_pshufhw512(__attribute__((__vector_size__(32 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_pshuflw(__attribute__((__vector_size__(8 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_pshuflw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_pshuflw512(__attribute__((__vector_size__(32 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_psignb128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_psignb256(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_psignd128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_psignd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_psignw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_psignw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pslld128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_pslld256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_pslld512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pslldi128(__attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_pslldi256(__attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_pslldi512(__attribute__((__vector_size__(16 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_pslldqi128_byteshift(__attribute__((__vector_size__(16 * sizeof(char)))) char, int);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_pslldqi256_byteshift(__attribute__((__vector_size__(32 * sizeof(char)))) char, int);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_pslldqi512_byteshift(__attribute__((__vector_size__(64 * sizeof(char)))) char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_psllq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_psllq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_psllq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_psllqi128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_psllqi256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_psllqi512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_psllv16hi(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_psllv16si(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_psllv2di(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_psllv32hi(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_psllv4di(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_psllv4si(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_psllv8di(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_psllv8hi(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_psllv8si(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_psllw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_psllw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_psllw512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_psllwi128(__attribute__((__vector_size__(8 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_psllwi256(__attribute__((__vector_size__(16 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_psllwi512(__attribute__((__vector_size__(32 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_psrad128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_psrad256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_psrad512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_psradi128(__attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_psradi256(__attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_psradi512(__attribute__((__vector_size__(16 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_psraq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_psraq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_psraq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_psraqi128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_psraqi256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_psraqi512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_psrav16hi(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_psrav16si(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_psrav32hi(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_psrav4si(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_psrav8di(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_psrav8hi(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_psrav8si(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_psravq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_psravq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_psraw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_psraw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_psraw512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_psrawi128(__attribute__((__vector_size__(8 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_psrawi256(__attribute__((__vector_size__(16 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_psrawi512(__attribute__((__vector_size__(32 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_psrld128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_psrld256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_psrld512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_psrldi128(__attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_psrldi256(__attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_psrldi512(__attribute__((__vector_size__(16 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_psrldqi128_byteshift(__attribute__((__vector_size__(16 * sizeof(char)))) char, int);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_psrldqi256_byteshift(__attribute__((__vector_size__(32 * sizeof(char)))) char, int);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_psrldqi512_byteshift(__attribute__((__vector_size__(64 * sizeof(char)))) char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_psrlq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_psrlq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_psrlq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_psrlqi128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_psrlqi256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_psrlqi512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_psrlv16hi(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_psrlv16si(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_psrlv2di(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_psrlv32hi(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_psrlv4di(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_psrlv4si(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_psrlv8di(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_psrlv8hi(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_psrlv8si(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_psrlw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_psrlw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_psrlw512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_psrlwi128(__attribute__((__vector_size__(8 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_psrlwi256(__attribute__((__vector_size__(16 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_psrlwi512(__attribute__((__vector_size__(32 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pternlogd128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_pternlogd128_maskz(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_pternlogd256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_pternlogd256_maskz(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_pternlogd512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, int, unsigned short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_pternlogd512_maskz(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, int, unsigned short);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_pternlogq128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int, unsigned char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_pternlogq128_maskz(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_pternlogq256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_pternlogq256_maskz(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_pternlogq512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_pternlogq512_maskz(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int, unsigned char);",
+  "int __builtin_ia32_ptestc128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "int __builtin_ia32_ptestc256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "int __builtin_ia32_ptestnzc128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "int __builtin_ia32_ptestnzc256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "int __builtin_ia32_ptestz128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "int __builtin_ia32_ptestz256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "void __builtin_ia32_ptwrite32(unsigned int);",
+  "void __builtin_ia32_ptwrite64(unsigned long long);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_rangepd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_rangepd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, int, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_rangepd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, int, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rangeps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_rangeps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, int, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_rangeps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, int, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_rangesd128_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rangess128_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_rcp14pd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_rcp14pd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_rcp14pd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rcp14ps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_rcp14ps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_rcp14ps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_rcp14sd_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rcp14ss_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_rcpph128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_rcpph256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_rcpph512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rcpps(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_rcpps256(__attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_rcpsh_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rcpss(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "unsigned int __builtin_ia32_rdfsbase32(void);",
+  "unsigned long long __builtin_ia32_rdfsbase64(void);",
+  "unsigned int __builtin_ia32_rdgsbase32(void);",
+  "unsigned long long __builtin_ia32_rdgsbase64(void);",
+  "unsigned int __builtin_ia32_rdpid(void);",
+  "unsigned int __builtin_ia32_rdpkru(void);",
+  "unsigned long long __builtin_ia32_rdpmc(int);",
+  "unsigned long long __builtin_ia32_rdpru(int);",
+  "unsigned int __builtin_ia32_rdrand16_step(unsigned short *);",
+  "unsigned int __builtin_ia32_rdrand32_step(unsigned int *);",
+  "unsigned int __builtin_ia32_rdrand64_step(unsigned long long *);",
+  "unsigned int __builtin_ia32_rdseed16_step(unsigned short *);",
+  "unsigned int __builtin_ia32_rdseed32_step(unsigned int *);",
+  "unsigned int __builtin_ia32_rdseed64_step(unsigned long long *);",
+  "unsigned int __builtin_ia32_rdsspd(unsigned int);",
+  "unsigned long long __builtin_ia32_rdsspq(unsigned long long);",
+  "unsigned long long __builtin_ia32_rdtscp(unsigned int *);",
+  "unsigned int __builtin_ia32_readeflags_u32(void);",
+  "unsigned long long __builtin_ia32_readeflags_u64(void);",
+  "double __builtin_ia32_reduce_fadd_pd512(double, __attribute__((__vector_size__(8 * sizeof(double)))) double);",
+  "_Float16 __builtin_ia32_reduce_fadd_ph128(_Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "_Float16 __builtin_ia32_reduce_fadd_ph256(_Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "_Float16 __builtin_ia32_reduce_fadd_ph512(_Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16);",
+  "float __builtin_ia32_reduce_fadd_ps512(float, __attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "double __builtin_ia32_reduce_fmax_pd512(__attribute__((__vector_size__(8 * sizeof(double)))) double);",
+  "_Float16 __builtin_ia32_reduce_fmax_ph128(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "_Float16 __builtin_ia32_reduce_fmax_ph256(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "_Float16 __builtin_ia32_reduce_fmax_ph512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16);",
+  "float __builtin_ia32_reduce_fmax_ps512(__attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "double __builtin_ia32_reduce_fmin_pd512(__attribute__((__vector_size__(8 * sizeof(double)))) double);",
+  "_Float16 __builtin_ia32_reduce_fmin_ph128(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "_Float16 __builtin_ia32_reduce_fmin_ph256(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "_Float16 __builtin_ia32_reduce_fmin_ph512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16);",
+  "float __builtin_ia32_reduce_fmin_ps512(__attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "double __builtin_ia32_reduce_fmul_pd512(double, __attribute__((__vector_size__(8 * sizeof(double)))) double);",
+  "_Float16 __builtin_ia32_reduce_fmul_ph128(_Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "_Float16 __builtin_ia32_reduce_fmul_ph256(_Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "_Float16 __builtin_ia32_reduce_fmul_ph512(_Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16);",
+  "float __builtin_ia32_reduce_fmul_ps512(float, __attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_reducepd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, int, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_reducepd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, int, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_reducepd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, int, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_reduceph128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_reduceph256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_reduceph512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_reduceps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, int, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_reduceps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, int, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_reduceps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, int, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_reducesd_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_reducesh_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_reducess_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_rndscalepd_128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, int, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_rndscalepd_256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, int, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_rndscalepd_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, int, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_rndscaleph_128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_rndscaleph_256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_rndscaleph_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rndscaleps_128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, int, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_rndscaleps_256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, int, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_rndscaleps_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, int, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_rndscalesd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_rndscalesh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rndscaless_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_roundpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_roundpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_roundps(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_roundps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_roundsd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_roundss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_rsqrt14pd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_rsqrt14pd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_rsqrt14pd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rsqrt14ps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_rsqrt14ps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_rsqrt14ps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_rsqrt14sd_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rsqrt14ss_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_rsqrtph128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_rsqrtph256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_rsqrtph512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rsqrtps(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_rsqrtps256(__attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_rsqrtsh_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_rsqrtss(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "void __builtin_ia32_rstorssp(void *);",
+  "void __builtin_ia32_saveprevssp(void);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_scalefpd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_scalefpd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_scalefpd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_scalefph128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_scalefph256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_scalefph512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_scalefps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_scalefps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_scalefps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_scalefsd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_scalefsh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_scalefss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "void __builtin_ia32_scatterdiv16sf(void *, unsigned char, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(float)))) float, int);",
+  "void __builtin_ia32_scatterdiv16si(void *, unsigned char, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "void __builtin_ia32_scatterdiv2df(void *, unsigned char, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "void __builtin_ia32_scatterdiv2di(void *, unsigned char, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "void __builtin_ia32_scatterdiv4df(void *, unsigned char, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(double)))) double, int);",
+  "void __builtin_ia32_scatterdiv4di(void *, unsigned char, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "void __builtin_ia32_scatterdiv4sf(void *, unsigned char, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "void __builtin_ia32_scatterdiv4si(void *, unsigned char, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "void __builtin_ia32_scatterdiv8df(void *, unsigned char, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "void __builtin_ia32_scatterdiv8di(void *, unsigned char, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "void __builtin_ia32_scatterdiv8sf(void *, unsigned char, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "void __builtin_ia32_scatterdiv8si(void *, unsigned char, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "void __builtin_ia32_scattersiv16sf(void *, unsigned short, __attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(float)))) float, int);",
+  "void __builtin_ia32_scattersiv16si(void *, unsigned short, __attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, int);",
+  "void __builtin_ia32_scattersiv2df(void *, unsigned char, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "void __builtin_ia32_scattersiv2di(void *, unsigned char, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "void __builtin_ia32_scattersiv4df(void *, unsigned char, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(double)))) double, int);",
+  "void __builtin_ia32_scattersiv4di(void *, unsigned char, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "void __builtin_ia32_scattersiv4sf(void *, unsigned char, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "void __builtin_ia32_scattersiv4si(void *, unsigned char, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "void __builtin_ia32_scattersiv8df(void *, unsigned char, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "void __builtin_ia32_scattersiv8di(void *, unsigned char, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "void __builtin_ia32_scattersiv8sf(void *, unsigned char, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(float)))) float, int);",
+  "void __builtin_ia32_scattersiv8si(void *, unsigned char, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_selectb_128(unsigned short, __attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_selectb_256(unsigned int, __attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_selectb_512(unsigned long long, __attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_selectd_128(unsigned char, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_selectd_256(unsigned char, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_selectd_512(unsigned short, __attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_selectpbf_128(unsigned char, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_selectpbf_256(unsigned short, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_selectpbf_512(unsigned int, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_selectpd_128(unsigned char, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_selectpd_256(unsigned char, __attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_selectpd_512(unsigned char, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_selectph_128(unsigned char, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_selectph_256(unsigned short, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_selectph_512(unsigned int, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_selectps_128(unsigned char, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_selectps_256(unsigned char, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_selectps_512(unsigned short, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_selectq_128(unsigned char, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_selectq_256(unsigned char, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_selectq_512(unsigned char, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_selectsbf_128(unsigned char, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_selectsd_128(unsigned char, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_selectsh_128(unsigned char, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_selectss_128(unsigned char, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_selectw_128(unsigned char, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_selectw_256(unsigned short, __attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_selectw_512(unsigned int, __attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "void __builtin_ia32_senduipi(unsigned long);",
+  "void __builtin_ia32_serialize(void);",
+  "void __builtin_ia32_setssbsy(void);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_sha1msg1(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_sha1msg2(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_sha1nexte(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_sha1rnds4(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_sha256msg1(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_sha256msg2(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_sha256rnds2(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_shuf_f32x4(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_shuf_f32x4_256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_shuf_f64x2(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_shuf_f64x2_256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_shuf_i32x4(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_shuf_i32x4_256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_shuf_i64x2(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_shuf_i64x2_256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_shufpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_shufpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_shufpd512(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_shufps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_shufps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_shufps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, int);",
+  "void * __builtin_ia32_slwpcb(void);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_sqrtpd512(__attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_sqrtph512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_sqrtps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_sqrtsd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_sqrtsh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_sqrtss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "void __builtin_ia32_storeapd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double *, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "void __builtin_ia32_storeapd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double *, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "void __builtin_ia32_storeapd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double *, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char);",
+  "void __builtin_ia32_storeaps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float *, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "void __builtin_ia32_storeaps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float *, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "void __builtin_ia32_storeaps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float *, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short);",
+  "void __builtin_ia32_storedqudi128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long *, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "void __builtin_ia32_storedqudi256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long *, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "void __builtin_ia32_storedqudi512_mask(long long *, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char);",
+  "void __builtin_ia32_storedquhi128_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short *, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "void __builtin_ia32_storedquhi256_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short *, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "void __builtin_ia32_storedquhi512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short *, __attribute__((__vector_size__(32 * sizeof(short)))) short, unsigned int);",
+  "void __builtin_ia32_storedquqi128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "void __builtin_ia32_storedquqi256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char *, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "void __builtin_ia32_storedquqi512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char *, __attribute__((__vector_size__(64 * sizeof(char)))) char, unsigned long long);",
+  "void __builtin_ia32_storedqusi128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_storedqusi256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "void __builtin_ia32_storedqusi512_mask(int *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "void __builtin_ia32_storesbf16128_mask(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 *, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, unsigned char);",
+  "void __builtin_ia32_storesd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double *, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "void __builtin_ia32_storesh128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 *, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "void __builtin_ia32_storess128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float *, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "void __builtin_ia32_storeupd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double *, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "void __builtin_ia32_storeupd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double *, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "void __builtin_ia32_storeupd512_mask(double *, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char);",
+  "void __builtin_ia32_storeups128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float *, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "void __builtin_ia32_storeups256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float *, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "void __builtin_ia32_storeups512_mask(float *, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short);",
+  "void __builtin_ia32_stui(void);",
+  "unsigned char __builtin_ia32_subborrow_u32(unsigned char, unsigned int, unsigned int, unsigned int *);",
+  "unsigned char __builtin_ia32_subborrow_u64(unsigned char, unsigned long long, unsigned long long, unsigned long long *);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_subpd512(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_subph512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_subps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_subsd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_subsh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_subss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "void __builtin_ia32_tcmmimfp16ps(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tcmmimfp16ps_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "void __builtin_ia32_tcmmrlfp16ps(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tcmmrlfp16ps_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_tcvtrowd2ps(unsigned char, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_tcvtrowd2ps_internal(unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_tcvtrowd2psi(unsigned char, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_tcvtrowps2bf16h(unsigned char, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_tcvtrowps2bf16h_internal(unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_tcvtrowps2bf16hi(unsigned char, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_tcvtrowps2bf16l(unsigned char, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_tcvtrowps2bf16l_internal(unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_tcvtrowps2bf16li(unsigned char, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_tcvtrowps2phh(unsigned char, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_tcvtrowps2phh_internal(unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_tcvtrowps2phhi(unsigned char, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_tcvtrowps2phl(unsigned char, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_tcvtrowps2phl_internal(unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, unsigned int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_tcvtrowps2phli(unsigned char, unsigned int);",
+  "void __builtin_ia32_tdpbf16ps(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tdpbf16ps_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "void __builtin_ia32_tdpbf8ps(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tdpbf8ps_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "void __builtin_ia32_tdpbhf8ps(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tdpbhf8ps_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "void __builtin_ia32_tdpbssd(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tdpbssd_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "void __builtin_ia32_tdpbsud(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tdpbsud_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "void __builtin_ia32_tdpbusd(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tdpbusd_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "void __builtin_ia32_tdpbuud(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tdpbuud_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "void __builtin_ia32_tdpfp16ps(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tdpfp16ps_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "void __builtin_ia32_tdphbf8ps(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tdphbf8ps_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "void __builtin_ia32_tdphf8ps(unsigned char, unsigned char, unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tdphf8ps_internal(unsigned short, unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "unsigned char __builtin_ia32_testui(void);",
+  "void __builtin_ia32_tile_loadconfig(const void *);",
+  "void __builtin_ia32_tile_storeconfig(const void *);",
+  "void __builtin_ia32_tileloadd64(unsigned char, const void *, unsigned long);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tileloadd64_internal(unsigned short, unsigned short, const void *, unsigned long);",
+  "void __builtin_ia32_tileloaddrs64(unsigned char, const void *, unsigned long);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tileloaddrs64_internal(unsigned short, unsigned short, const void *, unsigned long);",
+  "void __builtin_ia32_tileloaddrst164(unsigned char, const void *, unsigned long);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tileloaddrst164_internal(unsigned short, unsigned short, const void *, unsigned long);",
+  "void __builtin_ia32_tileloaddt164(unsigned char, const void *, unsigned long);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tileloaddt164_internal(unsigned short, unsigned short, const void *, unsigned long);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_tilemovrow(unsigned char, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_tilemovrow_internal(unsigned short, unsigned short, __attribute__((__vector_size__(256 * sizeof(int)))) int, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_tilemovrowi(unsigned char, unsigned int);",
+  "void __builtin_ia32_tilerelease(void);",
+  "void __builtin_ia32_tilestored64(unsigned char, void *, unsigned long);",
+  "void __builtin_ia32_tilestored64_internal(unsigned short, unsigned short, void *, unsigned long, __attribute__((__vector_size__(256 * sizeof(int)))) int);",
+  "void __builtin_ia32_tilezero(unsigned char);",
+  "__attribute__((__vector_size__(256 * sizeof(int)))) int __builtin_ia32_tilezero_internal(unsigned short, unsigned short);",
+  "unsigned char __builtin_ia32_tpause(unsigned int, unsigned int, unsigned int);",
+  "unsigned short __builtin_ia32_tzcnt_u16(unsigned short);",
+  "unsigned int __builtin_ia32_tzcnt_u32(unsigned int);",
+  "unsigned long long __builtin_ia32_tzcnt_u64(unsigned long long);",
+  "unsigned short __builtin_ia32_ucmpb128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, int, unsigned short);",
+  "unsigned int __builtin_ia32_ucmpb256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, int, unsigned int);",
+  "unsigned long long __builtin_ia32_ucmpb512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char, int, unsigned long long);",
+  "unsigned char __builtin_ia32_ucmpd128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int, unsigned char);",
+  "unsigned char __builtin_ia32_ucmpd256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int, unsigned char);",
+  "unsigned short __builtin_ia32_ucmpd512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, int, unsigned short);",
+  "unsigned char __builtin_ia32_ucmpq128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int, unsigned char);",
+  "unsigned char __builtin_ia32_ucmpq256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int, unsigned char);",
+  "unsigned char __builtin_ia32_ucmpq512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int, unsigned char);",
+  "unsigned char __builtin_ia32_ucmpw128_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, int, unsigned char);",
+  "unsigned short __builtin_ia32_ucmpw256_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short, int, unsigned short);",
+  "unsigned int __builtin_ia32_ucmpw512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short, int, unsigned int);",
+  "int __builtin_ia32_ucomieq(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_ucomige(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_ucomigt(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_ucomile(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_ucomilt(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_ucomineq(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_ucomisdeq(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_ucomisdge(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_ucomisdgt(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_ucomisdle(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_ucomisdlt(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_ucomisdneq(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "void __builtin_ia32_umonitor(const void *);",
+  "unsigned char __builtin_ia32_umwait(unsigned int, unsigned int, unsigned int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_undef128(void);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_undef256(void);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_undef512(void);",
+  "unsigned long long __builtin_ia32_urdmsr(unsigned long long);",
+  "void __builtin_ia32_uwrmsr(unsigned long long, unsigned long long);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vbcstnebf162ps128(const __bf16 *);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vbcstnebf162ps256(const __bf16 *);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vbcstnesh2ps128(const _Float16 *);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vbcstnesh2ps256(const _Float16 *);",
+  "unsigned char __builtin_ia32_vcmpbf16128_mask(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, int, unsigned char);",
+  "unsigned short __builtin_ia32_vcmpbf16256_mask(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, int, unsigned short);",
+  "unsigned int __builtin_ia32_vcmpbf16512_mask(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, int, unsigned int);",
+  "int __builtin_ia32_vcomisbf16eq(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "int __builtin_ia32_vcomisbf16ge(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "int __builtin_ia32_vcomisbf16gt(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "int __builtin_ia32_vcomisbf16le(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "int __builtin_ia32_vcomisbf16lt(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "int __builtin_ia32_vcomisbf16neq(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "int __builtin_ia32_vcomisd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int, int);",
+  "int __builtin_ia32_vcomish(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, int);",
+  "int __builtin_ia32_vcomiss(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvt2ph2bf8_128(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvt2ph2bf8_256(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vcvt2ph2bf8_512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvt2ph2bf8s_128(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvt2ph2bf8s_256(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vcvt2ph2bf8s_512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvt2ph2hf8_128(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvt2ph2hf8_256(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vcvt2ph2hf8_512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvt2ph2hf8s_128(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvt2ph2hf8s_256(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vcvt2ph2hf8s_512(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvt2ps2phx128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvt2ps2phx256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvt2ps2phx512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtbf162ibs128(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtbf162ibs256(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtbf162ibs512(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtbf162iubs128(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtbf162iubs256(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtbf162iubs512(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbf42hf8_128(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtbf42hf8_256(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vcvtbf42hf8_512(__attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbf62hf8_128(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtbf62hf8_256(__attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vcvtbf62hf8_512(__attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbf82bf4s_128(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbf82bf4s_256(__attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtbf82bf4s_512(__attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbf82bf6s_128(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtbf82bf6s_256(__attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vcvtbf82bf6s_512(__attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vcvtbf82ps_128(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vcvtbf82ps_256(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vcvtbf82ps_512(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2bf8_128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2bf8_256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2bf8_512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2bf8s_128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2bf8s_256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2bf8s_512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2hf8_128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2hf8_256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2hf8_512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2hf8s_128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2hf8s_256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtbiasph2hf8s_512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2bf8_128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2bf8_256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2bf8_512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2bf8s_128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2bf8s_256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2bf8s_512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2hf8_128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2hf8_256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2hf8_512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2hf8s_128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2hf8s_256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtbiasps2hf8s_512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtdq2ph128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtdq2ph512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvthf62hf8_128(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvthf62hf8_256(__attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vcvthf62hf8_512(__attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvthf82bf4s_128(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvthf82bf4s_256(__attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvthf82bf4s_512(__attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvthf82hf6s_128(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvthf82hf6s_256(__attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vcvthf82hf6s_512(__attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vcvthf82ps_128(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vcvthf82ps_256(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vcvthf82ps_512(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvthf8_2ph128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvthf8_2ph256_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvthf8_2ph512_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vcvtneebf162ps128(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 const *);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vcvtneebf162ps256(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 const *);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vcvtneeph2ps128(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 const *);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vcvtneeph2ps256(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 const *);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vcvtneobf162ps128(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 const *);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vcvtneobf162ps256(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 const *);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vcvtneoph2ps128(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 const *);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vcvtneoph2ps256(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 const *);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vcvtneps2bf16128(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vcvtneps2bf16256(__attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtpd2ph128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtpd2ph256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtpd2ph512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtph2bf8_128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtph2bf8_256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtph2bf8_512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtph2bf8s_128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtph2bf8s_256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtph2bf8s_512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vcvtph2dq128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vcvtph2dq256_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vcvtph2dq512_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtph2hf8_128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtph2hf8_256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtph2hf8_512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtph2hf8s_128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtph2hf8s_256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vcvtph2hf8s_512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtph2ibs128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtph2ibs256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtph2ibs512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, unsigned int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtph2iubs128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtph2iubs256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtph2iubs512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, unsigned int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vcvtph2pd128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_vcvtph2pd256_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vcvtph2pd512_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vcvtph2ps256_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vcvtph2ps512_mask(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vcvtph2ps_mask(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vcvtph2psx128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vcvtph2psx256_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vcvtph2psx512_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vcvtph2qq128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vcvtph2qq256_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vcvtph2qq512_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvtph2udq128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvtph2udq256_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvtph2udq512_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(unsigned long long)))) unsigned long long __builtin_ia32_vcvtph2uqq128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(2 * sizeof(unsigned long long)))) unsigned long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long __builtin_ia32_vcvtph2uqq256_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned long long)))) unsigned long long __builtin_ia32_vcvtph2uqq512_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(unsigned long long)))) unsigned long long, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtph2uw128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtph2uw256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvtph2uw512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, unsigned int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vcvtph2w128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_vcvtph2w256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_vcvtph2w512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(short)))) short, unsigned int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2bf8_128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2bf8_256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2bf8_512(__attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2bf8s_128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2bf8s_256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2bf8s_512(__attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2hf8_128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2hf8_256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2hf8_512(__attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2hf8s_128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2hf8s_256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtps2hf8s_512(__attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvtps2ibs128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvtps2ibs256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvtps2ibs512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int, unsigned short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvtps2iubs128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvtps2iubs256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvtps2iubs512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int, unsigned short, int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vcvtps2ph(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vcvtps2ph256(__attribute__((__vector_size__(8 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vcvtps2ph256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, int, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_vcvtps2ph512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, int, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vcvtps2ph_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, int, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtps2phx128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtps2phx256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtps2phx512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtqq2ph128_mask(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtqq2ph256_mask(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtqq2ph512_mask(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtrops2hf8_128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtrops2hf8_256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtrops2hf8_512(__attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtrops2hf8s_128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtrops2hf8s_256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vcvtrops2hf8s_512(__attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtsd2sh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "int __builtin_ia32_vcvtsd2si32(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "long long __builtin_ia32_vcvtsd2si64(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "unsigned int __builtin_ia32_vcvtsd2usi32(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "unsigned long long __builtin_ia32_vcvtsd2usi64(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vcvtsh2sd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "int __builtin_ia32_vcvtsh2si32(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int);",
+  "long long __builtin_ia32_vcvtsh2si64(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vcvtsh2ss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "unsigned int __builtin_ia32_vcvtsh2usi32(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int);",
+  "unsigned long long __builtin_ia32_vcvtsh2usi64(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtsi2sh(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtsi642sh(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtss2sh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "int __builtin_ia32_vcvtss2si32(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "long long __builtin_ia32_vcvtss2si64(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "unsigned int __builtin_ia32_vcvtss2usi32(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "unsigned long long __builtin_ia32_vcvtss2usi64(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttbf162ibs128(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttbf162ibs256(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttbf162ibs512(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttbf162iubs128(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttbf162iubs256(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttbf162iubs512(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vcvttpd2dqs128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vcvttpd2dqs256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vcvttpd2dqs512_round_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vcvttpd2qqs128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vcvttpd2qqs256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vcvttpd2qqs512_round_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vcvttpd2udqs128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vcvttpd2udqs256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vcvttpd2udqs512_round_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vcvttpd2uqqs128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vcvttpd2uqqs256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vcvttpd2uqqs512_round_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vcvttph2dq128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vcvttph2dq256_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vcvttph2dq512_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short, int);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttph2ibs128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttph2ibs256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttph2ibs512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, unsigned int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttph2iubs128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttph2iubs256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttph2iubs512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, unsigned int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vcvttph2qq128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vcvttph2qq256_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vcvttph2qq512_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvttph2udq128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvttph2udq256_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvttph2udq512_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(unsigned long long)))) unsigned long long __builtin_ia32_vcvttph2uqq128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(2 * sizeof(unsigned long long)))) unsigned long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long __builtin_ia32_vcvttph2uqq256_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned long long)))) unsigned long long __builtin_ia32_vcvttph2uqq512_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(unsigned long long)))) unsigned long long, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttph2uw128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttph2uw256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short __builtin_ia32_vcvttph2uw512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, unsigned int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vcvttph2w128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(short)))) short, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_vcvttph2w256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(short)))) short, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_vcvttph2w512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(short)))) short, unsigned int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vcvttps2dqs128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vcvttps2dqs256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vcvttps2dqs512_round_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvttps2ibs128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvttps2ibs256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvttps2ibs512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int, unsigned short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvttps2iubs128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvttps2iubs256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vcvttps2iubs512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vcvttps2qqs128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vcvttps2qqs256_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vcvttps2qqs512_round_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vcvttps2udqs128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vcvttps2udqs256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vcvttps2udqs512_round_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vcvttps2uqqs128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vcvttps2uqqs256_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vcvttps2uqqs512_round_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char, int);",
+  "int __builtin_ia32_vcvttsd2si32(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "long long __builtin_ia32_vcvttsd2si64(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "int __builtin_ia32_vcvttsd2sis32(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "long long __builtin_ia32_vcvttsd2sis64(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "unsigned int __builtin_ia32_vcvttsd2usi32(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "unsigned long long __builtin_ia32_vcvttsd2usi64(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "unsigned int __builtin_ia32_vcvttsd2usis32(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "unsigned long long __builtin_ia32_vcvttsd2usis64(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "int __builtin_ia32_vcvttsh2si32(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int);",
+  "long long __builtin_ia32_vcvttsh2si64(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int);",
+  "unsigned int __builtin_ia32_vcvttsh2usi32(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int);",
+  "unsigned long long __builtin_ia32_vcvttsh2usi64(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int);",
+  "int __builtin_ia32_vcvttss2si32(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "long long __builtin_ia32_vcvttss2si64(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "int __builtin_ia32_vcvttss2sis32(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "long long __builtin_ia32_vcvttss2sis64(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "unsigned int __builtin_ia32_vcvttss2usi32(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "unsigned long long __builtin_ia32_vcvttss2usi64(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "unsigned int __builtin_ia32_vcvttss2usis32(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "unsigned long long __builtin_ia32_vcvttss2usis64(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtudq2ph128_mask(__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtudq2ph512_mask(__attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtuqq2ph128_mask(__attribute__((__vector_size__(2 * sizeof(unsigned long long)))) unsigned long long, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtuqq2ph256_mask(__attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtuqq2ph512_mask(__attribute__((__vector_size__(8 * sizeof(unsigned long long)))) unsigned long long, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtusi2sh(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtusi642sh(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned long long, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtuw2ph512_mask(__attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vcvtw2ph512_mask(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vdpphps128(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vdpphps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vdpphps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16);",
+  "short __builtin_ia32_vec_ext_v16hi(__attribute__((__vector_size__(16 * sizeof(short)))) short, int);",
+  "char __builtin_ia32_vec_ext_v16qi(__attribute__((__vector_size__(16 * sizeof(char)))) char, int);",
+  "long long __builtin_ia32_vec_ext_v2di(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "char __builtin_ia32_vec_ext_v32qi(__attribute__((__vector_size__(32 * sizeof(char)))) char, int);",
+  "long long __builtin_ia32_vec_ext_v4di(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "short __builtin_ia32_vec_ext_v4hi(__attribute__((__vector_size__(4 * sizeof(short)))) short, int);",
+  "float __builtin_ia32_vec_ext_v4sf(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "int __builtin_ia32_vec_ext_v4si(__attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "short __builtin_ia32_vec_ext_v8hi(__attribute__((__vector_size__(8 * sizeof(short)))) short, int);",
+  "int __builtin_ia32_vec_ext_v8si(__attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_vec_set_v16hi(__attribute__((__vector_size__(16 * sizeof(short)))) short, short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vec_set_v16qi(__attribute__((__vector_size__(16 * sizeof(char)))) char, char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vec_set_v2di(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, long long, int);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vec_set_v32qi(__attribute__((__vector_size__(32 * sizeof(char)))) char, char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vec_set_v4di(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(short)))) short __builtin_ia32_vec_set_v4hi(__attribute__((__vector_size__(4 * sizeof(short)))) short, short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vec_set_v4si(__attribute__((__vector_size__(4 * sizeof(int)))) int, int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vec_set_v8hi(__attribute__((__vector_size__(8 * sizeof(short)))) short, short, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vec_set_v8si(__attribute__((__vector_size__(8 * sizeof(int)))) int, int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vextractf128_pd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vextractf128_ps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vextractf128_si256(__attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfcmaddcph128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfcmaddcph128_maskz(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vfcmaddcph256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vfcmaddcph256_maskz(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfcmaddcph512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfcmaddcph512_mask3(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfcmaddcph512_maskz(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfcmaddcsh_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfcmaddcsh_maskz(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfcmaddcsh_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfcmaddcsh_round_mask3(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfcmulcph128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vfcmulcph256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfcmulcph512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfcmulcsh_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmaddcph128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmaddcph128_maskz(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vfmaddcph256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vfmaddcph256_maskz(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmaddcph512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmaddcph512_mask3(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmaddcph512_maskz(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmaddcsh_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmaddcsh_maskz(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmaddcsh_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmaddcsh_round_mask3(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vfmaddpd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vfmaddpd512_mask3(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vfmaddpd512_maskz(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmaddph512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmaddph512_mask3(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmaddph512_maskz(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmaddps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmaddps512_mask3(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmaddps512_maskz(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vfmaddsd3_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vfmaddsd3_mask3(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vfmaddsd3_maskz(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmaddsh3_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmaddsh3_mask3(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmaddsh3_maskz(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmaddss3_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmaddss3_mask3(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmaddss3_maskz(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vfmaddsubpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_vfmaddsubpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vfmaddsubpd512_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vfmaddsubpd512_mask3(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vfmaddsubpd512_maskz(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmaddsubph(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmaddsubph256(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmaddsubph512_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmaddsubph512_mask3(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmaddsubph512_maskz(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmaddsubps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vfmaddsubps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmaddsubps512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmaddsubps512_mask3(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmaddsubps512_maskz(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vfmsubaddpd512_mask3(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmsubaddph512_mask3(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmsubaddps512_mask3(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vfmsubpd512_mask3(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmsubph512_mask3(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmsubps512_mask3(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vfmsubsd3_mask3(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vfmsubsh3_mask3(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmsubss3_mask3(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmulcph128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vfmulcph256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vfmulcph512_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfmulcsh_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "unsigned char __builtin_ia32_vfpclassbf16128_mask(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, int, unsigned char);",
+  "unsigned short __builtin_ia32_vfpclassbf16256_mask(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, int, unsigned short);",
+  "unsigned int __builtin_ia32_vfpclassbf16512_mask(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, int, unsigned int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vfrczpd(__attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_vfrczpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfrczps(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vfrczps256(__attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vfrczsd(__attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vfrczss(__attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vgetexpbf16128_mask(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_vgetexpbf16256_mask(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_vgetexpbf16512_mask(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, unsigned int);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vgetmantbf16128_mask(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, int, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_vgetmantbf16256_mask(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, int, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_vgetmantbf16512_mask(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, int, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vgf2p8affineinvqb_v16qi(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vgf2p8affineinvqb_v32qi(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vgf2p8affineinvqb_v64qi(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vgf2p8affineqb_v16qi(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vgf2p8affineqb_v32qi(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vgf2p8affineqb_v64qi(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vgf2p8mulb_v16qi(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vgf2p8mulb_v32qi(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vgf2p8mulb_v64qi(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_vinsertf128_pd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vinsertf128_ps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vinsertf128_si256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vmaxbf16128(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_vmaxbf16256(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_vmaxbf16512(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vminbf16128(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_vminbf16256(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_vminbf16512(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vminmaxbf16128(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, int);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_vminmaxbf16256(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, int);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_vminmaxbf16512(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vminmaxpd128_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_vminmaxpd256_mask(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, int, __attribute__((__vector_size__(4 * sizeof(double)))) double, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vminmaxpd512_round_mask(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(double)))) double, int, __attribute__((__vector_size__(8 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vminmaxph128_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16 __builtin_ia32_vminmaxph256_mask(__attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16 __builtin_ia32_vminmaxph512_round_mask(__attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(32 * sizeof(_Float16)))) _Float16, unsigned int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vminmaxps128_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vminmaxps256_mask(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, int, __attribute__((__vector_size__(8 * sizeof(float)))) float, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vminmaxps512_round_mask(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(float)))) float, int, __attribute__((__vector_size__(16 * sizeof(float)))) float, unsigned short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vminmaxsd_round_mask(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, int, __attribute__((__vector_size__(2 * sizeof(double)))) double, unsigned char, int);",
+  "__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16 __builtin_ia32_vminmaxsh_round_mask(__attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, int, __attribute__((__vector_size__(8 * sizeof(_Float16)))) _Float16, unsigned char, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vminmaxss_round_mask(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, int, __attribute__((__vector_size__(4 * sizeof(float)))) float, unsigned char, int);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vmovrsb128(__attribute__((__vector_size__(16 * sizeof(char)))) char const *);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vmovrsb256(__attribute__((__vector_size__(32 * sizeof(char)))) char const *);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vmovrsb512(__attribute__((__vector_size__(64 * sizeof(char)))) char const *);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vmovrsd128(__attribute__((__vector_size__(4 * sizeof(int)))) int const *);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vmovrsd256(__attribute__((__vector_size__(8 * sizeof(int)))) int const *);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vmovrsd512(__attribute__((__vector_size__(16 * sizeof(int)))) int const *);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vmovrsq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long const *);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vmovrsq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long const *);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vmovrsq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long const *);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vmovrsw128(__attribute__((__vector_size__(8 * sizeof(short)))) short const *);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_vmovrsw256(__attribute__((__vector_size__(16 * sizeof(short)))) short const *);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_vmovrsw512(__attribute__((__vector_size__(32 * sizeof(short)))) short const *);",
+  "void __builtin_ia32_vp2intersect_d_128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char *, unsigned char *);",
+  "void __builtin_ia32_vp2intersect_d_256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char *, unsigned char *);",
+  "void __builtin_ia32_vp2intersect_d_512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short *, unsigned short *);",
+  "void __builtin_ia32_vp2intersect_q_128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, unsigned char *, unsigned char *);",
+  "void __builtin_ia32_vp2intersect_q_256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, unsigned char *, unsigned char *);",
+  "void __builtin_ia32_vp2intersect_q_512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, unsigned char *, unsigned char *);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vpcomb(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpcomd(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpcomq(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vpcomub(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpcomud(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpcomuq(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vpcomuw(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vpcomw(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpconflictdi_128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vpconflictdi_256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vpconflictdi_512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpconflictsi_128(__attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpconflictsi_256(__attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpconflictsi_512(__attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpbssd128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpbssd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpbssd512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpbssds128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpbssds256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpbssds512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpbsud128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpbsud256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpbsud512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpbsuds128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpbsuds256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpbsuds512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpbusd128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpbusd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpbusd512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpbusds128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpbusds256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpbusds512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpbuud128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpbuud256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpbuud512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpbuuds128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(16 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpbuuds256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(32 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpbuuds512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char, __attribute__((__vector_size__(64 * sizeof(unsigned char)))) unsigned char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpwssd128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpwssd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpwssd512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpwssds128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpwssds256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpwssds512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpwsud128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpwsud256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpwsud512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpwsuds128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpwsuds256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpwsuds512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpwusd128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpwusd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpwusd512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpwusds128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpwusds256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpwusds512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpwuud128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpwuud256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpwuud512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpdpwuuds128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(8 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpdpwuuds256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(16 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpdpwuuds512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short, __attribute__((__vector_size__(32 * sizeof(unsigned short)))) unsigned short);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_vperm2f128_pd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vperm2f128_ps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vperm2f128_si256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpermi2vard128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpermi2vard256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpermi2vard512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vpermi2varhi128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_vpermi2varhi256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_vpermi2varhi512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vpermi2varpd128(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_vpermi2varpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vpermi2varpd512(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(double)))) double);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vpermi2varps128(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vpermi2varps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vpermi2varps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpermi2varq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vpermi2varq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vpermi2varq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vpermi2varqi128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vpermi2varqi256(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vpermi2varqi512(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vpermil2pd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_vpermil2pd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vpermil2ps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(int)))) int, char);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vpermil2ps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(int)))) int, char);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vpermilpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_vpermilpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vpermilpd512(__attribute__((__vector_size__(8 * sizeof(double)))) double, int);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vpermilps(__attribute__((__vector_size__(4 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vpermilps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vpermilps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, int);",
+  "__attribute__((__vector_size__(2 * sizeof(double)))) double __builtin_ia32_vpermilvarpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(double)))) double __builtin_ia32_vpermilvarpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(double)))) double __builtin_ia32_vpermilvarpd512(__attribute__((__vector_size__(8 * sizeof(double)))) double, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(float)))) float __builtin_ia32_vpermilvarps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(float)))) float __builtin_ia32_vpermilvarps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(16 * sizeof(float)))) float __builtin_ia32_vpermilvarps512(__attribute__((__vector_size__(16 * sizeof(float)))) float, __attribute__((__vector_size__(16 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vphaddbd(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vphaddbq(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vphaddbw(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vphadddq(__attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vphaddubd(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vphaddubq(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vphaddubw(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vphaddudq(__attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vphadduwd(__attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vphadduwq(__attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vphaddwd(__attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vphaddwq(__attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vphsubbw(__attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vphsubdq(__attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vphsubwd(__attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpmacsdd(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpmacsdqh(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpmacsdql(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpmacssdd(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpmacssdqh(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpmacssdql(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpmacsswd(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vpmacssww(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpmacswd(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vpmacsww(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpmadcsswd(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpmadcswd(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpmadd52huq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vpmadd52huq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vpmadd52huq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpmadd52luq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vpmadd52luq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vpmadd52luq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vpmovssdb128_mask(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_vpmovssdb128mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(4 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vpmovssdb256_mask(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_vpmovssdb256mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(8 * sizeof(int)))) int, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vpmovssdb512_mask(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "void __builtin_ia32_vpmovssdb512mem_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char *, __attribute__((__vector_size__(16 * sizeof(int)))) int, unsigned short);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vpmultishiftqb128(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vpmultishiftqb256(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vpmultishiftqb512(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vpperm(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vprotbi(__attribute__((__vector_size__(16 * sizeof(char)))) char, char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vprotdi(__attribute__((__vector_size__(4 * sizeof(int)))) int, char);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vprotqi(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, char);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vprotwi(__attribute__((__vector_size__(8 * sizeof(short)))) short, char);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vpshab(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpshad(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpshaq(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vpshaw(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vpshlb(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpshld(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpshldd128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpshldd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpshldd512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpshldq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vpshldq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vpshldq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vpshldw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_vpshldw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_vpshldw512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpshlq(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vpshlw(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short);",
+  "__attribute__((__vector_size__(4 * sizeof(int)))) int __builtin_ia32_vpshrdd128(__attribute__((__vector_size__(4 * sizeof(int)))) int, __attribute__((__vector_size__(4 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(8 * sizeof(int)))) int __builtin_ia32_vpshrdd256(__attribute__((__vector_size__(8 * sizeof(int)))) int, __attribute__((__vector_size__(8 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(16 * sizeof(int)))) int __builtin_ia32_vpshrdd512(__attribute__((__vector_size__(16 * sizeof(int)))) int, __attribute__((__vector_size__(16 * sizeof(int)))) int, int);",
+  "__attribute__((__vector_size__(2 * sizeof(long long)))) long long __builtin_ia32_vpshrdq128(__attribute__((__vector_size__(2 * sizeof(long long)))) long long, __attribute__((__vector_size__(2 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(4 * sizeof(long long)))) long long __builtin_ia32_vpshrdq256(__attribute__((__vector_size__(4 * sizeof(long long)))) long long, __attribute__((__vector_size__(4 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(long long)))) long long __builtin_ia32_vpshrdq512(__attribute__((__vector_size__(8 * sizeof(long long)))) long long, __attribute__((__vector_size__(8 * sizeof(long long)))) long long, int);",
+  "__attribute__((__vector_size__(8 * sizeof(short)))) short __builtin_ia32_vpshrdw128(__attribute__((__vector_size__(8 * sizeof(short)))) short, __attribute__((__vector_size__(8 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(16 * sizeof(short)))) short __builtin_ia32_vpshrdw256(__attribute__((__vector_size__(16 * sizeof(short)))) short, __attribute__((__vector_size__(16 * sizeof(short)))) short, int);",
+  "__attribute__((__vector_size__(32 * sizeof(short)))) short __builtin_ia32_vpshrdw512(__attribute__((__vector_size__(32 * sizeof(short)))) short, __attribute__((__vector_size__(32 * sizeof(short)))) short, int);",
+  "unsigned short __builtin_ia32_vpshufbitqmb128_mask(__attribute__((__vector_size__(16 * sizeof(char)))) char, __attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned short);",
+  "unsigned int __builtin_ia32_vpshufbitqmb256_mask(__attribute__((__vector_size__(32 * sizeof(char)))) char, __attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned int);",
+  "unsigned long long __builtin_ia32_vpshufbitqmb512_mask(__attribute__((__vector_size__(64 * sizeof(char)))) char, __attribute__((__vector_size__(64 * sizeof(char)))) char, unsigned long long);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vrcpbf16128_mask(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_vrcpbf16256_mask(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_vrcpbf16512_mask(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, unsigned int);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vreducebf16128_mask(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, int, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_vreducebf16256_mask(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, int, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_vreducebf16512_mask(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, int, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, unsigned int);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vrndscalebf16_128_mask(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, int, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_vrndscalebf16_256_mask(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, int, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_vrndscalebf16_mask(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, int, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, unsigned int);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vrsqrtbf16128_mask(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_vrsqrtbf16256_mask(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_vrsqrtbf16512_mask(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, unsigned int);",
+  "__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16 __builtin_ia32_vscalefbf16128_mask(__attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(8 * sizeof(__bf16)))) __bf16, unsigned char);",
+  "__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16 __builtin_ia32_vscalefbf16256_mask(__attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(16 * sizeof(__bf16)))) __bf16, unsigned short);",
+  "__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16 __builtin_ia32_vscalefbf16512_mask(__attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, __attribute__((__vector_size__(32 * sizeof(__bf16)))) __bf16, unsigned int);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long __builtin_ia32_vsha512msg1(__attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long, __attribute__((__vector_size__(2 * sizeof(unsigned long long)))) unsigned long long);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long __builtin_ia32_vsha512msg2(__attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long, __attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long __builtin_ia32_vsha512rnds2(__attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long, __attribute__((__vector_size__(4 * sizeof(unsigned long long)))) unsigned long long, __attribute__((__vector_size__(2 * sizeof(unsigned long long)))) unsigned long long);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vsm3msg1(__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vsm3msg2(__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vsm3rnds2(__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, unsigned int);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vsm4key4128(__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vsm4key4256(__attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vsm4key4512(__attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int);",
+  "__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vsm4rnds4128(__attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(4 * sizeof(unsigned int)))) unsigned int);",
+  "__attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vsm4rnds4256(__attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(8 * sizeof(unsigned int)))) unsigned int);",
+  "__attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int __builtin_ia32_vsm4rnds4512(__attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int, __attribute__((__vector_size__(16 * sizeof(unsigned int)))) unsigned int);",
+  "int __builtin_ia32_vtestcpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_vtestcpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "int __builtin_ia32_vtestcps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_vtestcps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "int __builtin_ia32_vtestnzcpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_vtestnzcpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "int __builtin_ia32_vtestnzcps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_vtestnzcps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "int __builtin_ia32_vtestzpd(__attribute__((__vector_size__(2 * sizeof(double)))) double, __attribute__((__vector_size__(2 * sizeof(double)))) double);",
+  "int __builtin_ia32_vtestzpd256(__attribute__((__vector_size__(4 * sizeof(double)))) double, __attribute__((__vector_size__(4 * sizeof(double)))) double);",
+  "int __builtin_ia32_vtestzps(__attribute__((__vector_size__(4 * sizeof(float)))) float, __attribute__((__vector_size__(4 * sizeof(float)))) float);",
+  "int __builtin_ia32_vtestzps256(__attribute__((__vector_size__(8 * sizeof(float)))) float, __attribute__((__vector_size__(8 * sizeof(float)))) float);",
+  "__attribute__((__vector_size__(16 * sizeof(char)))) char __builtin_ia32_vunpackb128(__attribute__((__vector_size__(16 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(32 * sizeof(char)))) char __builtin_ia32_vunpackb256(__attribute__((__vector_size__(32 * sizeof(char)))) char, unsigned char);",
+  "__attribute__((__vector_size__(64 * sizeof(char)))) char __builtin_ia32_vunpackb512(__attribute__((__vector_size__(64 * sizeof(char)))) char, unsigned char);",
+  "void __builtin_ia32_vzeroall(void);",
+  "void __builtin_ia32_vzeroupper(void);",
+  "void __builtin_ia32_wbinvd(void);",
+  "void __builtin_ia32_wbnoinvd(void);",
+  "void __builtin_ia32_wrfsbase32(unsigned int);",
+  "void __builtin_ia32_wrfsbase64(unsigned long long);",
+  "void __builtin_ia32_wrgsbase32(unsigned int);",
+  "void __builtin_ia32_wrgsbase64(unsigned long long);",
+  "void __builtin_ia32_writeeflags_u32(unsigned int);",
+  "void __builtin_ia32_writeeflags_u64(unsigned long long);",
+  "void __builtin_ia32_wrpkru(unsigned int);",
+  "void __builtin_ia32_wrssd(unsigned int, void *);",
+  "void __builtin_ia32_wrssq(unsigned long long, void *);",
+  "void __builtin_ia32_wrussd(unsigned int, void *);",
+  "void __builtin_ia32_wrussq(unsigned long long, void *);",
+  "void __builtin_ia32_xabort(char);",
+  "int __builtin_ia32_xbegin(void);",
+  "void __builtin_ia32_xend(void);",
+  "unsigned long long __builtin_ia32_xgetbv(unsigned int);",
+  "void __builtin_ia32_xresldtrk(void);",
+  "void __builtin_ia32_xrstor(void *, unsigned long long);",
+  "void __builtin_ia32_xrstor64(void *, unsigned long long);",
+  "void __builtin_ia32_xrstors(void *, unsigned long long);",
+  "void __builtin_ia32_xrstors64(void *, unsigned long long);",
+  "void __builtin_ia32_xsave(void *, unsigned long long);",
+  "void __builtin_ia32_xsave64(void *, unsigned long long);",
+  "void __builtin_ia32_xsavec(void *, unsigned long long);",
+  "void __builtin_ia32_xsavec64(void *, unsigned long long);",
+  "void __builtin_ia32_xsaveopt(void *, unsigned long long);",
+  "void __builtin_ia32_xsaveopt64(void *, unsigned long long);",
+  "void __builtin_ia32_xsaves(void *, unsigned long long);",
+  "void __builtin_ia32_xsaves64(void *, unsigned long long);",
+  "void __builtin_ia32_xsetbv(unsigned int, unsigned long long);",
+  "void __builtin_ia32_xsusldtrk(void);",
+  "int __builtin_ia32_xtest(void);",
+  "double __builtin_inf(void);",
+  "float __builtin_inff(void);",
+  "long __builtin_labs(long);",
+  "double __builtin_ldexp(double, int);",
+  "float __builtin_ldexpf(float, int);",
+  "long long __builtin_llabs(long long);",
+  "float __builtin_log10f(float);",
+  "float __builtin_log2f(float);",
+  "double __builtin_logb(double);",
+  "float __builtin_logbf(float);",
+  "float __builtin_logf(float);",
+  "void * __builtin_memcpy(void *, const void *, unsigned long);",
+  "void * __builtin_memset(void *, int, unsigned long);",
+  "float __builtin_nanf(const char *);",
+  "double __builtin_nans(const char *);",
+  "float __builtin_nansf(const char *);",
+  "long double __builtin_nansl(const char *);",
+  "double __builtin_nearbyint(double);",
+  "float __builtin_nearbyintf(float);",
+  "int __builtin_popcount(unsigned int);",
+  "int __builtin_popcountll(unsigned long long);",
+  "void __builtin_prefetch(const void *, ...);",
+  "void * __builtin_ptrauth_auth(void *, int, void *);",
+  "void * __builtin_ptrauth_auth_and_resign(void *, int, void *, int, void *);",
+  "void * __builtin_ptrauth_auth_load_relative_and_sign(void *, int, void *, int, void *, long);",
+  "void * __builtin_ptrauth_auth_with_pc_and_resign(void *, int, void *, void *, int, void *);",
+  "unsigned long __builtin_ptrauth_blend_discriminator(void *, int);",
+  "void * __builtin_ptrauth_sign_constant(void *, int, void *);",
+  "unsigned long __builtin_ptrauth_sign_generic_data(void *, void *);",
+  "void * __builtin_ptrauth_sign_unauthenticated(void *, int, void *);",
+  "unsigned long __builtin_ptrauth_string_discriminator(const char *);",
+  "void * __builtin_ptrauth_strip(void *, int);",
+  "unsigned long long __builtin_readcyclecounter(void);",
+  "unsigned long long __builtin_readsteadycounter(void);",
+  "void * __builtin_return_address(unsigned int);",
+  "double __builtin_rint(double);",
+  "float __builtin_rintf(float);",
+  "unsigned short __builtin_rotateleft16(unsigned short, unsigned short);",
+  "unsigned int __builtin_rotateleft32(unsigned int, unsigned int);",
+  "unsigned long __builtin_rotateleft64(unsigned long, unsigned long);",
+  "unsigned char __builtin_rotateleft8(unsigned char, unsigned char);",
+  "unsigned short __builtin_rotateright16(unsigned short, unsigned short);",
+  "unsigned int __builtin_rotateright32(unsigned int, unsigned int);",
+  "unsigned long __builtin_rotateright64(unsigned long, unsigned long);",
+  "unsigned char __builtin_rotateright8(unsigned char, unsigned char);",
+  "double __builtin_round(double);",
+  "double __builtin_roundeven(double);",
+  "float __builtin_roundevenf(float);",
+  "float __builtin_roundf(float);",
+  "double __builtin_scalbn(double, int);",
+  "float __builtin_scalbnf(float, int);",
+  "int __builtin_signbitf(float);",
+  "double __builtin_sqrt(double);",
+  "float __builtin_sqrtf(float);",
+  "void __builtin_trap(void);",
+  "double __builtin_trunc(double);",
+  "float __builtin_truncf(float);",
+  "void __builtin_unreachable(void);",
+  NULL
+};
+/* END builtins */
+
+
+/* The declarations of a unit, in order: each one typed and printed, and its names kept for the bodies that follow. */
+static void ta_parse_unit(ta_P *p) {
+  while (ta_pk(p)->kind != ta_TK_EOF) {
+    if (ta_isp(p, ";")) {
+      ta_adv(p);
+      continue;
+    }
+    if (ta_isp(p, "_Static_assert") || ta_isp(p, "static_assert")) {
+      while (!ta_isp(p, ";") && ta_pk(p)->kind != ta_TK_EOF)
+        ta_adv(p);
+      ta_adv(p);
+      continue;
+    }
+    if (ta_isp(p, "__extension__")) {
+      ta_adv(p);
+      continue;
+    }
+    if (ta_isp(p, "__asm__") || ta_isp(p, "__asm") || ta_isp(p, "asm")) {
+      while (!ta_isp(p, ";") && ta_pk(p)->kind != ta_TK_EOF) {
+        if (ta_isp(p, "(")) {
+          ta_skip_balanced(p);
+          continue;
+        }
+        ta_adv(p);
+      }
+      ta_adv(p);
+      continue;
+    }
+    ta_declaration(p);
+  }
+}
+
+/* clears the analyzer's state: the memory of its last run is freed, and every file-scope variable it keeps
+ * is zeroed, so the next run starts as the first did */
+static void ta_reset(void) {
+  ta_free_all();
+  memset(&ta_files, 0, sizeof ta_files);
+  memset(&ta_nfiles, 0, sizeof ta_nfiles);
+  memset(&ta_body_jb, 0, sizeof ta_body_jb);
+  memset(&ta_body_active, 0, sizeof ta_body_active);
+  memset(&ta_body_why, 0, sizeof ta_body_why);
+  memset(&ta_try_jb, 0, sizeof ta_try_jb);
+  memset(&ta_trying, 0, sizeof ta_trying);
+  memset(&ta_toks, 0, sizeof ta_toks);
+  memset(&ta_ntoks, 0, sizeof ta_ntoks);
+  memset(&ta_captoks, 0, sizeof ta_captoks);
+  memset(&ta_srcs, 0, sizeof ta_srcs);
+  memset(&ta_nsrcs, 0, sizeof ta_nsrcs);
+  memset(&ta_pending_mode, 0, sizeof ta_pending_mode);
+  memset(&ta_pending_packed, 0, sizeof ta_pending_packed);
+  memset(&ta_pending_transparent, 0, sizeof ta_pending_transparent);
+  memset(&ta_pending_vector, 0, sizeof ta_pending_vector);
+  memset(&ta_pending_aligned, 0, sizeof ta_pending_aligned);
+  memset(&ta_typedefs, 0, sizeof ta_typedefs);
+  memset(&ta_protos, 0, sizeof ta_protos);
+  memset(&ta_vars, 0, sizeof ta_vars);
+  memset(&ta_tagtab, 0, sizeof ta_tagtab);
+  memset(&ta_cur_fn, 0, sizeof ta_cur_fn);
+  memset(&ta_cur_fn_name, 0, sizeof ta_cur_fn_name);
+  memset(&ta_decls_out, 0, sizeof ta_decls_out);
+  memset(&ta_quiet, 0, sizeof ta_quiet);
+  memset(&ta_enumerators, 0, sizeof ta_enumerators);
+  memset(&ta_nenum, 0, sizeof ta_nenum);
+  memset(&ta_cenum, 0, sizeof ta_cenum);
+  memset(&ta_neg_enums, 0, sizeof ta_neg_enums);
+  memset(&ta_nneg_enums, 0, sizeof ta_nneg_enums);
+  memset(&ta_cneg_enums, 0, sizeof ta_cneg_enums);
+  memset(&ta_locals, 0, sizeof ta_locals);
+  memset(&ta_nlocals, 0, sizeof ta_nlocals);
+  memset(&ta_clocals, 0, sizeof ta_clocals);
+  memset(&ta_scope_mark, 0, sizeof ta_scope_mark);
+  memset(&ta_nscope, 0, sizeof ta_nscope);
+  memset(&ta_cur_ret, 0, sizeof ta_cur_ret);
+  memset(&ta_cur_switch, 0, sizeof ta_cur_switch);
+  memset(&ta_body_rows, 0, sizeof ta_body_rows);
+  memset(&ta_str_target, 0, sizeof ta_str_target);
+  memset(&ta_str_elem, 0, sizeof ta_str_elem);
+  memset(&ta_body_gaps, 0, sizeof ta_body_gaps);
+}
+
+/* ta_analyze analyzes one preprocessed file, printing its rows to out. ctypes spells the types as C names. */
+static int ta_analyze(const char *path, FILE *out, int ctypes) {
+  FILE *f;
+  char *src;
+  long n;
+  ta_P p;
+  ta_reset();
+  ta_decls_out = out;
+  ta_c_types = ctypes;
+  f = fopen(path, "rb");
+  if (!f) {
+    perror(path);
+    return 1;
+  }
+  fseek(f, 0, SEEK_END);
+  n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  src = ta_xmalloc((size_t)n + 1);
+  if (fread(src, 1, (size_t)n, f) != (size_t)n) {
+    fprintf(stderr, "decls: read failed\n");
+    return 1;
+  }
+  fclose(f);
+  ta_typedef_builtins();
+  ta_builtin_fns();
+  {
+    /* the prototypes as one unit: tokenize ends each piece with an end-of-file token */
+    size_t total = 1, at = 0;
+    int i;
+    char *all;
+    for (i = 0; ta_builtins_prelude[i]; i++)
+      total += strlen(ta_builtins_prelude[i]) + 1;
+    all = ta_xmalloc(total);
+    for (i = 0; ta_builtins_prelude[i]; i++) {
+      size_t len = strlen(ta_builtins_prelude[i]);
+      memcpy(all + at, ta_builtins_prelude[i], len);
+      at += len;
+      all[at++] = '\n';
+    }
+    all[at] = 0;
+    ta_tokenize(all, at);
+    free(all);
+  }
+  p.t = ta_toks;
+  p.i = 0;
+  p.end = ta_ntoks - 1;
+  ta_quiet = 1;
+  ta_parse_unit(&p);
+  ta_quiet = 0;
+  ta_ntoks = 0;
+  ta_tokenize(src, (size_t)n);
+  ta_assign_columns();
+  p.t = ta_toks;
+  p.i = 0;
+  p.end = ta_ntoks - 1;
+  ta_parse_unit(&p);
+  return 0;
+}
+
+/* ta_run analyzes one preprocessed file, printing its rows to out, and frees what the run allocated */
+static int ta_run(const char *path, FILE *out, int ctypes) {
+  int rc = ta_analyze(path, out, ctypes);
+  ta_reset();
+  return rc;
+}
+
+
+
+#undef malloc
+#undef realloc
+#undef free
+
+
 /* ---- the types pass: the argument types of the calls to a manual function's dispatch symbol ----
  * A manual function has its own type argument, so its copies can't be told apart by the type of the
  * owner's argument alone: the copy for option_map(T, U) depends on U, which the call's argument fixes. The
- * hub reads those types with the analyzer (types/decls.c). A child process does it, before the parent
+ * hub reads those types with the analyzer, in this file. A child process does it, before the parent
  * generates anything. It writes the header without dispatch symbols, to .automod/types, and probes each
  * manual function's parameter types for each owner instance, with its own type arguments as placeholder
  * structs. Each call's argument types are matched to the probes: the owner instance by its parameters, and
@@ -7661,8 +14796,6 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir);
  * parameter. The parent reads the tuples as if the source named them. Only POSIX: elsewhere the types pass
  * is skipped. */
 #if !defined(_WIN32)
-int decls_main(int argc, char **argv);
-
 
 typedef struct {
   size_t mi;      /* the manual function */
@@ -7739,26 +14872,15 @@ static char **lines_of(const char *path, size_t *nout) {
   return rows;
 }
 
-/* the analyzer on the preprocessed file in, its rows to out. A child process: the analyzer's state is global */
+/* the analyzer on the preprocessed file in, its rows to out: the C type names, as the hub writes them */
 static int run_decls(const char *in, const char *out) {
-  pid_t pid = fork();
-  int st = 0;
-  if (pid < 0)
-    die("cannot start the type analyzer", NULL);
-  if (pid == 0) {
-    int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644), rc;
-    char *av[] = {(char *)"decls", (char *)in, NULL};
-    if (fd < 0)
-      _exit(2);
-    dup2(fd, 1);
-    setenv("DECLS_C", "1", 1);
-    rc = decls_main(2, av);
-    fflush(stdout);
-    _exit(rc);
-  }
-  if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+  FILE *f = fopen(out, "w");
+  int rc;
+  if (!f)
     return -1;
-  return 0;
+  rc = ta_run(in, f, 1);
+  fclose(f);
+  return rc;
 }
 
 /* the source preprocessed, with the given folders for its includes: the analyzer reads preprocessed text */
@@ -13362,6 +20484,8 @@ static void vendor_refresh(const char *confdir, VCopies *vc) {
 }
 
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "types"))
+    return ta_run(argv[2], stdout, 0);
   const char *cmd, *root = "", *out = NULL, *ext = NULL;
   if (argc == 2 && (!strcmp(argv[1], "help") || !strcmp(argv[1], "--help") ||
                     !strcmp(argv[1], "-h"))) {

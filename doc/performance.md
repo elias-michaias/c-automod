@@ -11,7 +11,7 @@ Measured with `bench/lsp.py` on the plain test projects, with each edit an unsav
 | 50 | 0.6 ms | 13 ms | 12 ms | 0.2 ms |
 | 200 | 0.6 ms | 52 ms | 51 ms | 0.8 ms |
 
-Each edit regenerates the whole header, so the edit time follows the header's size. The server is the generator's own binary: about 940 KiB on Linux x86-64 with `-O2`, since it links the type analyzer, and only against the C library. A project with dispatch on and a function with its own type argument runs the types pass, a second build that calls the system preprocessor on each caller file, so its edits are slower than with dispatch off.
+Each edit regenerates the whole header, so the edit time follows the header's size. The server is the generator's own binary: about 940 KiB on Linux x86-64 with `-O2`, most of it the analyzer's table of builtin declarations, and only against the C library. A project with dispatch on and a function with its own type argument runs the types pass, a second build that calls the system preprocessor on each caller file, so its edits are slower than with dispatch off.
 
 ## The hub
 
