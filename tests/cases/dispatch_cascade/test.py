@@ -19,7 +19,7 @@ def run(p):
         std = '-std=gnu99' if mode == 'builtin' else '-std=c11'
         q = harness.Project(harness.case('dispatch_cascade'), name)
         q.write('automod.conf', f'out=mod.h\ndispatch={mode}\n{extra}')
-        q.hub('vec.c', 'app.c', 'run.c', 'bad.c', 'shape.c')
+        q.hub('vec.c', 'app.c', 'run.c')
         objs = []
         for src in (sources or []):
             obj = src.split('/')[-1][:-2] + '.o'
@@ -29,6 +29,9 @@ def run(p):
             q.cc(std, '-Wpedantic', '-Wall', '-Wextra', '-Werror', '-I.', '-c', f, '-o', f[:-2] + '.o')
         q.link('demo', ['app.o', 'run.o'] + objs)
         q.check(q.output('demo') == '13', f'{name} should print 13')
-        q.cc(std, '-I.', '-c', 'bad.c', '-o', 'bad.o', ok=False)
-        q.cc(std, '-I.', '-c', 'shape.c', '-o', 'shape.o', ok=False)
-        p.note(f'{name}: a mixed pair and a wrong shape are refused')
+        # a mixed pair, and a wrong shape, match no instance: the hub refuses each at its call
+        for bad in ('bad.c', 'shape.c'):
+            b = harness.Project(harness.case('dispatch_cascade'), f'cascade-{mode}-{bad}')
+            b.write('automod.conf', f'out=mod.h\ndispatch={mode}\n{extra}')
+            b.hub('vec.c', bad, ok=False, msg='no instance of vec_join_ takes these argument types')
+        p.note(f'{name}: a mixed pair and a wrong shape are refused by the hub')

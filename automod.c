@@ -9029,6 +9029,16 @@ static void ta_norm_ctype(const char *s, char *out, size_t cap) {
       i += 5;
       continue;
     }
+    /* a template's name applied to its arguments is the instance's: vec(int) is vec_int */
+    if (s[i] == '(' || s[i] == ',') {
+      out[o++] = '_';
+      i++;
+      continue;
+    }
+    if (s[i] == ')') {
+      i++;
+      continue;
+    }
     out[o++] = s[i++];
   }
   out[o] = 0;
@@ -9036,7 +9046,71 @@ static void ta_norm_ctype(const char *s, char *out, size_t cap) {
 
 /* The return type of the dispatch candidate that the arguments select: the first whose dispatch types are the
  * arguments' types, and whose function the analysis has declared. The call's own type when none does. */
-static ta_Type *ta_dispatch_result(const char *name, ta_Type **raws, size_t nraws, ta_Type *fallback) {
+static int ta_unres;             /* a dispatch call has no candidate yet: its caller is typed again */
+static char *ta_unres_name;
+static int ta_unres_line;
+
+static int ta_is_dispatch_name(const char *name) {
+  size_t g;
+  for (g = 0; g < g_ndn; g++)
+    if (!strcmp(g_dnames[g], name))
+      return 1;
+  return 0;
+}
+
+/* A candidate's parameter type with its typedef names replaced by what they name: parse_err_t is enum parse_error,
+ * as the analyzer spells the argument. */
+static void ta_canon_candidate(const char *ty, char *out, size_t cap) {
+  size_t i = 0, o = 0;
+  int tag = 0; /* the word after struct, union or enum is a tag, not a typedef */
+  while (ty[i] && o + 1 < cap) {
+    if (idchar((unsigned char)ty[i])) {
+      size_t st = i, len;
+      char word[128];
+      ta_Type *td;
+      while (ty[i] && idchar((unsigned char)ty[i]))
+        i++;
+      len = i - st;
+      if (tag) {
+        tag = 0;
+        if (o + len + 1 < cap) {
+          memcpy(out + o, ty + st, len);
+          o += len;
+        }
+        continue;
+      }
+      if (len == 6 && !memcmp(ty + st, "struct", 6))
+        tag = 1;
+      else if (len == 5 && !memcmp(ty + st, "union", 5))
+        tag = 1;
+      else if (len == 4 && !memcmp(ty + st, "enum", 4))
+        tag = 1;
+      if (len < sizeof word && !tag) {
+        memcpy(word, ty + st, len);
+        word[len] = 0;
+        td = ta_typedef_find(word);
+        if (td) {
+          char *sp = ta_cspell(td);
+          size_t l = strlen(sp);
+          if (o + l + 1 < cap) {
+            memcpy(out + o, sp, l);
+            o += l;
+          }
+          continue;
+        }
+      }
+      if (o + len + 1 < cap) {
+        memcpy(out + o, ty + st, len);
+        o += len;
+      }
+      continue;
+    }
+    out[o++] = ty[i++];
+  }
+  out[o] = 0;
+}
+
+static ta_Type *ta_dispatch_result(const char *name, int line, ta_Type **raws, size_t nraws, ta_Type *fallback) {
   size_t e, d;
   for (e = 0; e < g_ndtab; e++) {
     const DTEntry *en = &g_dtab[e];
@@ -9044,7 +9118,7 @@ static ta_Type *ta_dispatch_result(const char *name, ta_Type **raws, size_t nraw
     if (strcmp(en->name, name))
       continue;
     for (d = 0; d < en->ndpos && ok; d++) {
-      char got[512], want[512];
+      char got[512], want[512], canon[512];
       char *gs;
       if (en->dpos[d] >= nraws) {
         ok = 0;
@@ -9052,7 +9126,8 @@ static ta_Type *ta_dispatch_result(const char *name, ta_Type **raws, size_t nraw
       }
       gs = ta_cspell(ta_adjust(raws[en->dpos[d]]));
       ta_norm_ctype(gs, got, sizeof got);
-      ta_norm_ctype(en->ty[d], want, sizeof want);
+      ta_canon_candidate(en->ty[d], canon, sizeof canon);
+      ta_norm_ctype(canon, want, sizeof want);
       ok = !strcmp(got, want);
     }
     if (ok) {
@@ -9061,7 +9136,20 @@ static ta_Type *ta_dispatch_result(const char *name, ta_Type **raws, size_t nraw
         return ta_unq(f)->inner;
     }
   }
+  /* no instance this round: the call's type is the instance's, which the next round declares. Until then the
+   * caller is unresolved, rather than typed with a guess. */
+  if (ta_is_dispatch_name(name) && !ta_unres) {
+    ta_unres = 1;
+    ta_unres_name = xstrdup(name);
+    ta_unres_line = line;
+  }
   return fallback;
+}
+
+int ta_unresolved(const char **name, int *line) {
+  *name = ta_unres_name;
+  *line = ta_unres_line;
+  return ta_unres;
 }
 
 static ta_Type *ta_typedef_find(const char *name) {
@@ -11931,7 +12019,7 @@ static ta_Ex *ta_ex_postfix_rest(ta_P *p, ta_Ex *e) {
       ta_adv(p);
       rt = fn->inner;
       if (named)
-        rt = ta_dispatch_result(named->text, raws, nraws, rt);
+        rt = ta_dispatch_result(named->text, named->line, raws, nraws, rt);
       e = ta_emit_node("CallExpr", callee->pos, rt, 0);
       continue;
     }
@@ -15486,7 +15574,9 @@ static int ta_analyze(const char *path, FILE *out, int ctypes) {
 
 /* ta_run analyzes one preprocessed file, printing its rows to out, and frees what the run allocated */
 static int ta_run(const char *path, FILE *out, int ctypes) {
-  int rc = ta_analyze(path, out, ctypes);
+  int rc;
+  ta_unres = 0;
+  rc = ta_analyze(path, out, ctypes);
   ta_reset();
   return rc;
 }
@@ -16152,6 +16242,18 @@ static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
     die("the system preprocessor failed on the instance bodies", dir);
   if (run_decls(ip.p, rp.p) != 0)
     die("the type analyzer failed on the instance bodies", dir);
+  {
+    const char *un = NULL;
+    int ul = 0;
+    if (ta_unresolved(&un, &ul)) {
+      PendCall pc;
+      pc.path = xstrdup("");
+      pc.callee = xstrdup(un);
+      pc.k = n;
+      pc.line = ul;
+      PUSH(g_pend, g_npend, g_cpend, pc);
+    }
+  }
   cr = call_rows(rp.p, NULL, &nr);
   while (x < nr) {
     size_t y, na, j, k, owner = n;
@@ -16281,6 +16383,20 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
     }
     if (run_decls(ip.p, rp.p) != 0)
       die("the type analyzer failed on a caller", ms[k].path);
+    {
+      const char *un = NULL;
+      int ul = 0;
+      if (ta_unresolved(&un, &ul)) {
+        /* a dispatch call here has no instance yet: its arguments still name the instance it needs, so the caller's
+         * other calls are typed as usual, and the next round types this one, with the instance it makes */
+        PendCall pc;
+        pc.path = xstrdup(ms[k].path);
+        pc.callee = xstrdup(un);
+        pc.k = k;
+        pc.line = ul;
+        PUSH(g_pend, g_npend, g_cpend, pc);
+      }
+    }
     base = strrchr(cp.p, '/') ? strrchr(cp.p, '/') + 1 : cp.p;
     cr = call_rows(rp.p, base, &nr);
     {
@@ -16388,6 +16504,8 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
   if (g_npend && g_types_round && g_nireq == g_loaded_ireq && g_newtup == 0) {
     Buf msg = {0};
     bfmt(&msg, "no instance of %s takes these argument types", g_pend[0].callee);
+    if (g_pend[0].k >= n)
+      die(msg.p, "an instance's body");
     fail_at(&ms[g_pend[0].k], g_pend[0].line, msg.p);
   }
   /* round 2: every tuple, the explicit ones too, probed with its types spelled, for the dispatch table */
