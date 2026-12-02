@@ -3735,6 +3735,13 @@ static void reject_templates(const Mod *ms, size_t n) {
  * on its own names, before any application, and the signatures are parsed by then. */
 static Mod **g_fshadow;
 static size_t g_nfs, g_cfs;
+/* in the types pass's child: the templates, copied before the expansion drops them, so an instance a round asks for
+ * has its text made from its template */
+static Mod *g_tmods;
+static size_t g_ntmods, g_ctmods;
+static int g_closed;      /* the round's units ask for nothing they can't type: the round is the last one */
+static size_t g_uninst;   /* the requests of the round that have no text to type: a manual copy, or no template */
+static int g_gaps;        /* the bodies the round's last pass skipped: a skipped body may ask for an instance it lacks */
 
 static const Mod *find_sig(const Mod *ms, size_t n, const char *name);
 
@@ -5221,6 +5228,10 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
   {
     Mod *ms = *msp;
     size_t w = 0;
+    if (g_infer == 1)
+      for (i = 0; i < *np; i++)
+        if (ms[i].npar)
+          PUSH(g_tmods, g_ntmods, g_ctmods, ms[i]);
     for (i = 0; i < *np; i++)
       if (!ms[i].npar)
         ms[w++] = ms[i];
@@ -8247,7 +8258,7 @@ static void types_pass(const char *ad) {
     return;
   bfmt(&tp, "%s/types/tuples.txt", ad);
   for (round = 0;; round++) {
-    size_t asked, pending;
+    size_t asked, pending, closed;
     pid_t pid;
     int st = 0;
     if (round == 8)
@@ -8265,8 +8276,9 @@ static void types_pass(const char *ad) {
       exit(1);
     asked = count_prefix_lines(tp.p, "@inst");
     pending = count_prefix_lines(tp.p, "@pending");
+    closed = count_prefix_lines(tp.p, "@closed");
     g_tuples_path = tp.p;
-    if (round > 0 && asked == g_asked_before && !pending)
+    if (!pending && (closed || (round > 0 && asked == g_asked_before)))
       break;
     g_asked_before = asked;
   }
@@ -15822,7 +15834,7 @@ static PFn *run_probes(const char *dir, const char *name, const Buf *body, const
   bputs(&text, "#define module automod_types\n");
   if (imports->n)
     bfmt(&text, "#define import (%s)\n", imports->p);
-  bputs(&text, "#include \"mod.h\"\n");
+  bputs(&text, "#include \"mod.h\"\n#include \"synth.h\"\n");
   bput(&text, body->p ? body->p : "", body->n);
   write_str(path.p, &text);
   bfmt(&ipath, "%s/%s.i", dir, name);
@@ -16189,6 +16201,8 @@ static void write_inst_requests(const char *path) {
       fprintf(f, "%s%s", a ? "," : "", g_ireq[r].args[a]);
     fprintf(f, "\t%s\t%d\t%s\n", g_ireq[r].file, g_ireq[r].line, g_ireq[r].owner);
   }
+  if (g_closed)
+    fprintf(f, "@closed\n");
   for (r = 0; r < g_npend; r++)
     fprintf(f, "@pending\t%s\t%d\t%s\n", g_pend[r].path, g_pend[r].line, g_pend[r].callee);
   fclose(f);
@@ -16476,25 +16490,364 @@ static void synth_source(Buf *sb, const char *src, size_t len, int with_synth) {
   }
 }
 
-/* The instances a caller asked for since req0, declared, and the file that declares them written */
-static void synth_requests(const char *dir, size_t req0) {
+/* The instances the requests name that the header doesn't have yet, declared, and synth.h written with them */
+static void synth_requests(const Mod *ms, size_t n, const char *dir) {
   size_t r;
   Buf path = {0};
-  for (r = req0; r < g_nireq; r++)
-    synth_instance(g_ireq[r].tmpl, g_ireq[r].args, g_ireq[r].nargs);
+  for (r = 0; r < g_nireq; r++)
+    if (!instance_exists(ms, n, g_ireq[r].tmpl, g_ireq[r].args, g_ireq[r].nargs))
+      synth_instance(g_ireq[r].tmpl, g_ireq[r].args, g_ireq[r].nargs);
   bfmt(&path, "%s/synth.h", dir);
   write_str(path.p, &g_synth);
   free(path.p);
 }
 
-/* The instance bodies: the header's functions, typed like a caller. A dispatch call in an instance's body needs
- * the instances its argument types name, as a call in a file does, and the body's instance is the owner. */
+/* The text of the instance tmpl(args), made from its template as the expansion makes it; path is the template's */
+static char *instance_text(const char *tmpl, char **args, size_t nargs, size_t *len, const char **path) {
+  size_t t, x;
+  Inst in;
+  Buf nm = {0};
+  char *text;
+  for (t = 0; t < g_ntmods && !(g_tmods[t].modname && !strcmp(g_tmods[t].modname, tmpl)); t++)
+    ;
+  if (t == g_ntmods)
+    return NULL;
+  bputs(&nm, tmpl);
+  for (x = 0; x < nargs; x++)
+    bfmt(&nm, "_%s", args[x]);
+  memset(&in, 0, sizeof in);
+  in.tmpl = &g_tmods[t];
+  in.inst = nm.p;
+  in.arg = args;
+  text = instantiate(&g_tmods[t], &in, len);
+  *path = g_tmods[t].path;
+  free(nm.p);
+  return text;
+}
+
+/* A unit's text, typed: written as stem.c in dir, preprocessed with the includes of cdir, and analyzed. Its rows are
+ * those of the file base. A call the analyzer can't type yet is unres: its name is in un, its line in ul. */
+static CRow *unit_rows(const char *dir, const char *stem, Buf *text, const char *cdir, const char *base, size_t *nr,
+                       const char **un, int *ul, int *unres) {
+  Buf cp = {0}, ip = {0}, rp = {0};
+  CRow *cr;
+  bfmt(&cp, "%s/%s.c", dir, stem);
+  bfmt(&ip, "%s/%s.i", dir, stem);
+  bfmt(&rp, "%s/%s.rows", dir, stem);
+  write_str(cp.p, text);
+  if (preprocess_for_types(cp.p, ip.p, dir, cdir) != 0)
+    die("the system preprocessor failed on a unit", base);
+  if (run_decls(ip.p, rp.p) != 0)
+    die("the type analyzer failed on a unit", base);
+  g_gaps += ta_body_gaps;
+  *unres = ta_unresolved(un, ul);
+  cr = call_rows(rp.p, base, nr);
+  free(cp.p);
+  free(ip.p);
+  free(rp.p);
+  return cr;
+}
+
 static int xtup_args_same(const XTup *x, const TupT *t) {
   size_t v;
   for (v = 0; v < t->nargs; v++)
     if (strcmp(x->args[v], t->args[v]))
       return 0;
   return 1;
+}
+
+/* The requests and tuples of a unit's calls to the dispatch symbols, from its rows. A call to a plain dispatch symbol
+ * asks for its instance, from file (a caller) or owner (an instance's body). A manual one is matched to the probes, and
+ * is pending when none matches. path names the unit in the tuples and in the pending calls; pk is its index. */
+static void unit_requests(const Mod *ms, size_t n, CRow *cr, size_t nr, const char *path, const char *file,
+                          const char *owner, size_t pk, PFn *pf, size_t npm) {
+  size_t x = 0, j;
+  while (x < nr) {
+    size_t y = x, na, mx;
+    char **args;
+    for (y = x + 1; y < nr && cr[y].idx != 0; y++)
+      ;
+    na = y - x;
+    args = xrealloc(NULL, (na ? na : 1) * sizeof *args);
+    for (j = 0; j < na; j++)
+      args[j] = cr[x + j].type;
+    {
+      int isman = 0;
+      for (mx = 0; mx < g_nmi; mx++)
+        if (dispatch_is(g_mi[mx].name, cr[x].callee))
+          isman = 1;
+      if (!isman) {
+        request_instance(ms, n, cr[x].callee, args, na, file, cr[x].line, owner);
+        free(args);
+        x = y;
+        continue;
+      }
+    }
+    for (mx = 0; mx < g_nmi; mx++) {
+      const MItem *mi = &g_mi[mx];
+      size_t e;
+      if (!dispatch_is(mi->name, cr[x].callee))
+        continue;
+      for (e = 0; e < g_npm; e++) {
+        PFn *f;
+        char **own;
+        size_t nown = 0;
+        TupT t;
+        size_t r;
+        if (g_pm[e].mi != mx)
+          continue;
+        f = probe_find(pf, npm, e);
+        if (!f)
+          continue;
+        own = match_call(mi, f, args, na, &nown);
+        if (!own)
+          continue;
+        t.mi = mx;
+        t.file = path;
+        t.line = cr[x].line;
+        t.nargs = g_pm[e].nowner + nown;
+        t.args = xrealloc(NULL, (t.nargs ? t.nargs : 1) * sizeof *t.args);
+        for (r = 0; r < g_pm[e].nowner; r++)
+          t.args[r] = xstrdup(g_pm[e].owner[r]);
+        for (r = 0; r < nown; r++)
+          t.args[g_pm[e].nowner + r] = own[r];
+        {
+          int dup = 0;
+          size_t d, xd;
+          for (d = 0; d < g_ntup && !dup; d++)
+            dup = tup_same(&g_tup[d], &t);
+          for (xd = 0; xd < g_nxtup && !dup; xd++)
+            dup = !strcmp(g_xtup[xd].name, mi->name) && g_xtup[xd].nargs == t.nargs && xtup_args_same(&g_xtup[xd], &t);
+          if (!dup) {
+            PUSH(g_tup, g_ntup, g_ctup, t);
+            g_newtup++;
+          }
+        }
+        goto matched;
+      }
+      continue;
+    matched:
+      break;
+    }
+    if (mx == g_nmi) {
+      PendCall pc;
+      pc.path = xstrdup(path);
+      pc.callee = xstrdup(cr[x].callee);
+      pc.k = pk;
+      pc.line = cr[x].line;
+      PUSH(g_pend, g_npend, g_cpend, pc);
+    }
+    free(args);
+    x = y;
+  }
+}
+
+/* A caller, typed with the declarations of the instances it calls */
+static void caller_unit(const Mod *ms, size_t n, size_t k, const char *dir, PFn *pf, size_t npm) {
+  Buf sb = {0}, base = {0}, stem = {0};
+  const char *un = NULL;
+  char *cdir;
+  CRow *cr;
+  size_t nr = 0, j, occ = 0, g, groups = 0, d2;
+  int ul = 0, unres = 0;
+  if (!ms[k].modname || ms[k].npar || ms[k].is_inst || !ms[k].tok)
+    return;
+  for (j = 0; j + 1 < ms[k].ntok; j++)
+    if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '('))
+      for (g = 0; g < g_ndn; g++)
+        if (strlen(g_dnames[g]) == ms[k].tok[j].len && !strncmp(g_dnames[g], ms[k].tok[j].s, ms[k].tok[j].len))
+          occ++;
+  if (!occ)
+    return;
+  synth_source(&sb, ms[k].src, ms[k].srclen, 1);
+  bfmt(&stem, "c%lu", (unsigned long)k);
+  bfmt(&base, "%s.c", stem.p);
+  cdir = dirof(ms[k].path);
+  cr = unit_rows(dir, stem.p, &sb, *cdir ? cdir : ".", base.p, &nr, &un, &ul, &unres);
+  free(cdir);
+  free(sb.p);
+  if (unres) {
+    PendCall pc;
+    pc.path = xstrdup(ms[k].path);
+    pc.callee = xstrdup(un);
+    pc.k = k;
+    pc.line = ul;
+    PUSH(g_pend, g_npend, g_cpend, pc);
+  }
+  for (j = 0; j < nr; j++)
+    if (cr[j].idx == 0)
+      for (d2 = 0; d2 < g_ndn; d2++)
+        if (!strcmp(g_dnames[d2], cr[j].callee))
+          groups++;
+  if (groups != occ && !unres) {
+    size_t line = 0;
+    for (j = 0; j + 1 < ms[k].ntok && !line; j++)
+      if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '('))
+        for (g = 0; g < g_ndn; g++)
+          if (strlen(g_dnames[g]) == ms[k].tok[j].len && !strncmp(g_dnames[g], ms[k].tok[j].s, ms[k].tok[j].len))
+            line = (size_t)ms[k].tok[j].line;
+    fail_at(&ms[k], (int)line, "the type analyzer couldn't type every call of a dispatch symbol here");
+  }
+  unit_requests(ms, n, cr, nr, ms[k].path, ms[k].path, NULL, k, pf, npm);
+  free(base.p);
+  free(stem.p);
+  free(cr);
+}
+
+/* A request of an instance, unless the header has it or the same request is made already. The args are the request's. */
+static void add_request(const Mod *ms, size_t n, const char *tmpl, char **args, size_t nargs, const char *file, int line,
+                        const char *owner) {
+  size_t r, x2;
+  int dup = 0;
+  if (instance_exists(ms, n, tmpl, args, nargs)) {
+    for (x2 = 0; x2 < nargs; x2++)
+      free(args[x2]);
+    free(args);
+    return;
+  }
+  for (r = 0; r < g_nireq && !dup; r++) {
+    dup = !strcmp(g_ireq[r].tmpl, tmpl) && !strcmp(g_ireq[r].file, file) && !strcmp(g_ireq[r].owner, owner) &&
+          g_ireq[r].nargs == nargs;
+    for (x2 = 0; dup && x2 < nargs; x2++)
+      dup = !strcmp(g_ireq[r].args[x2], args[x2]);
+  }
+  if (dup) {
+    for (x2 = 0; x2 < nargs; x2++)
+      free(args[x2]);
+    free(args);
+    return;
+  }
+  {
+    InstReq rq;
+    rq.tmpl = xstrdup(tmpl);
+    rq.file = xstrdup(file);
+    rq.owner = xstrdup(owner);
+    rq.args = args;
+    rq.nargs = rq.cargs = nargs;
+    rq.line = line;
+    PUSH(g_ireq, g_nireq, g_cireq, rq);
+  }
+}
+
+/* The instances an instance's text names in its types, as the expansion finds them in an instance module: a type
+ * struct option(T) asks for its instance, which the body's declarations need */
+static void inst_text_uses(const Mod *ms, size_t n, char *text, size_t len, const char *path, const char *owner) {
+  Mod m, *all;
+  size_t N = n + g_ntmods, u;
+  Use *uv = NULL;
+  size_t nu = 0, cu = 0;
+  all = xrealloc(NULL, (N ? N : 1) * sizeof *all);
+  memcpy(all, ms, n * sizeof *all);
+  memcpy(all + n, g_tmods, g_ntmods * sizeof *all);
+  m = load_text_off(path, text, len, "", 1);
+  m.is_inst = 1;
+  find_uses(&m, all, N, &uv, &nu, &cu);
+  add_inst_uses(&m, all, N, &uv, &nu, &cu);
+  for (u = 0; u < nu; u++) {
+    char **ua = xrealloc(NULL, (uv[u].narg ? uv[u].narg : 1) * sizeof *ua);
+    size_t x;
+    for (x = 0; x < uv[u].narg; x++)
+      ua[x] = xstrdup(uv[u].arg[x]);
+    add_request(ms, n, all[uv[u].tmpl].modname, ua, uv[u].narg, "", uv[u].line, owner);
+  }
+  free(all);
+}
+
+/* An instance the requests name that the header doesn't have: its text is typed as a unit of its own, and its calls
+ * are requests of the instance. A request with no template to make its text from is counted in g_uninst. */
+static void inst_unit(const Mod *ms, size_t n, size_t r, const char *dir, PFn *pf, size_t npm) {
+  const char *tmpl = g_ireq[r].tmpl, *path = NULL;
+  char **args = g_ireq[r].args;
+  size_t nargs = g_ireq[r].nargs, len = 0, nr = 0;
+  char *text, *key, *cdir;
+  Buf sb = {0}, stem = {0};
+  const char *un = NULL;
+  CRow *cr;
+  int ul = 0, unres = 0;
+  if (instance_exists(ms, n, tmpl, args, nargs))
+    return;
+  text = instance_text(tmpl, args, nargs, &len, &path);
+  if (!text) {
+    g_uninst++;
+    return;
+  }
+  key = call_key(tmpl, args, nargs);
+  inst_text_uses(ms, n, text, len, path, key);
+  synth_source(&sb, text, len, 1);
+  bfmt(&stem, "u%lu", (unsigned long)r);
+  cdir = dirof(path);
+  cr = unit_rows(dir, stem.p, &sb, *cdir ? cdir : ".", path, &nr, &un, &ul, &unres);
+  free(cdir);
+  free(sb.p);
+  if (unres) {
+    PendCall pc;
+    pc.path = xstrdup(path);
+    pc.callee = xstrdup(un);
+    pc.k = n;
+    pc.line = ul;
+    PUSH(g_pend, g_npend, g_cpend, pc);
+  }
+  unit_requests(ms, n, cr, nr, path, NULL, key, n, pf, npm);
+  free(key);
+  free(text);
+  free(stem.p);
+  free(cr);
+}
+
+/* The probes: each manual function's parameters for each owner instance, the ones the header has and the ones the
+ * requests name, with its own types as placeholders. The probe file includes the declarations, so the owners' types
+ * are there. */
+static PFn *build_probes(const Mod *ms, size_t n, const char *dir, const Buf *imports, size_t *npm) {
+  Buf body = {0};
+  PFn *pf;
+  size_t i, k, r;
+  g_npm = 0;
+  for (i = 0; i < g_nmi; i++) {
+    for (k = 0; k < n; k++) {
+      size_t na = 0, q2;
+      char **owner, **ownv;
+      if (!ms[k].is_inst || strcmp(ms[k].tmpl, g_mi[i].tmpl))
+        continue;
+      owner = key_args(ms[k].ispec, &na);
+      if (!owner || na != g_mi[i].npar)
+        continue;
+      ownv = xrealloc(NULL, (g_mi[i].nown ? g_mi[i].nown : 1) * sizeof *ownv);
+      for (q2 = 0; q2 < g_mi[i].nown; q2++) {
+        Buf ph = {0};
+        bfmt(&ph, "struct automod_%s_%s", g_mi[i].name, g_mi[i].own[q2]);
+        ownv[q2] = ph.p;
+      }
+      probe_block(&body, &g_mi[i], g_npm, owner, ownv);
+      PUSH(g_pm, g_npm, g_cpm, ((PMap){i, owner, na}));
+      for (q2 = 0; q2 < g_mi[i].nown; q2++)
+        free(ownv[q2]);
+      free(ownv);
+    }
+    for (r = 0; r < g_nireq; r++) {
+      size_t na = g_ireq[r].nargs, q2;
+      char **owner, **ownv;
+      if (strcmp(g_ireq[r].tmpl, g_mi[i].tmpl) || na != g_mi[i].npar ||
+          instance_exists(ms, n, g_ireq[r].tmpl, g_ireq[r].args, na))
+        continue;
+      owner = xrealloc(NULL, (na ? na : 1) * sizeof *owner);
+      for (q2 = 0; q2 < na; q2++)
+        owner[q2] = xstrdup(g_ireq[r].args[q2]);
+      ownv = xrealloc(NULL, (g_mi[i].nown ? g_mi[i].nown : 1) * sizeof *ownv);
+      for (q2 = 0; q2 < g_mi[i].nown; q2++) {
+        Buf ph = {0};
+        bfmt(&ph, "struct automod_%s_%s", g_mi[i].name, g_mi[i].own[q2]);
+        ownv[q2] = ph.p;
+      }
+      probe_block(&body, &g_mi[i], g_npm, owner, ownv);
+      PUSH(g_pm, g_npm, g_cpm, ((PMap){i, owner, na}));
+      for (q2 = 0; q2 < g_mi[i].nown; q2++)
+        free(ownv[q2]);
+      free(ownv);
+    }
+  }
+  pf = run_probes(dir, "probe1", &body, imports, npm);
+  free(body.p);
+  return pf;
 }
 
 static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
@@ -16518,7 +16871,7 @@ static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
       bfmt(&sb, "%s%s", nimp ? ", " : "", ms[k2].modname);
       nimp++;
     }
-  bputs(&sb, ")\n#include \"mod.h\"\n");
+  bputs(&sb, ")\n#include \"mod.h\"\n#include \"synth.h\"\n");
   write_str(cp.p, &sb);
   free(sb.p);
   bfmt(&ip, "%s/bodies.i", dir);
@@ -16527,6 +16880,7 @@ static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
     die("the system preprocessor failed on the instance bodies", dir);
   if (run_decls(ip.p, rp.p) != 0)
     die("the type analyzer failed on the instance bodies", dir);
+  g_gaps += ta_body_gaps;
   {
     const char *un = NULL;
     int ul = 0;
@@ -16574,7 +16928,8 @@ static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
 static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
   Buf dirb = {0}, hdr = {0}, body = {0}, imports = {0};
   char *dir;
-  size_t i, k, npf = 0, npm = 0;
+  size_t i, k, npf = 0, npm = 0, probed = (size_t)-1;
+  int iter;
   PFn *pf = NULL;
   free(g_synth.p);
   memset(&g_synth, 0, sizeof g_synth);
@@ -16605,209 +16960,32 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
     if (!seen)
       bfmt(&imports, "%s%s", imports.n ? ", " : "", g_mi[i].tmpl);
   }
-  /* round 1: each manual function's parameters for each owner instance, own types as placeholders */
-  for (i = 0; i < g_nmi; i++) {
-    for (k = 0; k < n; k++) {
-      size_t na = 0, q2;
-      char **owner, **ownv;
-      if (!ms[k].is_inst || strcmp(ms[k].tmpl, g_mi[i].tmpl))
-        continue;
-      owner = key_args(ms[k].ispec, &na);
-      if (!owner || na != g_mi[i].npar)
-        continue;
-      ownv = xrealloc(NULL, (g_mi[i].nown ? g_mi[i].nown : 1) * sizeof *ownv);
-      for (q2 = 0; q2 < g_mi[i].nown; q2++) {
-        Buf ph = {0};
-        bfmt(&ph, "struct automod_%s_%s", g_mi[i].name, g_mi[i].own[q2]);
-        ownv[q2] = ph.p;
-      }
-      probe_block(&body, &g_mi[i], g_npm, owner, ownv);
-      PUSH(g_pm, g_npm, g_cpm, ((PMap){i, owner, na}));
-      for (q2 = 0; q2 < g_mi[i].nown; q2++)
-        free(ownv[q2]);
-      free(ownv);
-    }
-  }
-  pf = run_probes(dir, "probe1", &body, &imports, &npf);
-  npm = npf;
-  free(body.p);
-  memset(&body, 0, sizeof body);
   g_loaded_ireq = g_nireq;
   g_newtup = 0;
   load_pending_paths(g_tuples_path);
-  infer_bodies(ms, n, dir);
-  /* each caller's calls to the dispatch symbols, matched to the probes. Every round types them again: a
-   * dispatch call's result has the type of the instance it selects, and a round adds instances */
-  for (k = 0; k < n; k++) {
-    Buf cp = {0}, ip = {0}, rp = {0};
-    size_t nr = 0, j, occ = 0, g, x = 0, req0, pend0;
-    CRow *cr;
-    char *base;
-    int any = 0, pass, unres;
-    if (!ms[k].modname || ms[k].npar || ms[k].is_inst || !ms[k].tok)
-      continue;
-    for (j = 0; j + 1 < ms[k].ntok; j++)
-      if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '(')) {
-        for (g = 0; g < g_ndn; g++)
-          if (strlen(g_dnames[g]) == ms[k].tok[j].len && !strncmp(g_dnames[g], ms[k].tok[j].s, ms[k].tok[j].len))
-            occ++, any = 1;
-      }
-    if (!any)
-      continue;
-    pend0 = g_npend;
-    pass = 0;
-    req0 = g_nireq;
-  caller_pass:
-    bfmt(&cp, "%s/c%lu.c", dir, (unsigned long)k);
-    {
-      Buf sb = {0};
-      synth_source(&sb, ms[k].src, ms[k].srclen, pass != 0);
-      write_str(cp.p, &sb);
-      free(sb.p);
+  /* the units are typed again while a pass asks for an instance: a unit's calls have the types of the instances
+   * declared before it, so a pass that asks for nothing new has typed every call with its instance */
+  for (iter = 0;; iter++) {
+    size_t before = g_nireq, r;
+    if (iter == 8)
+      die("the instances of the dispatch calls don't settle: an instance's body keeps needing another", dir);
+    g_npend = 0;
+    g_uninst = 0;
+    g_gaps = 0;
+    synth_requests(ms, n, dir);
+    if (probed != g_nireq) {
+      pf = build_probes(ms, n, dir, &imports, &npm);
+      probed = g_nireq;
     }
-    bfmt(&ip, "%s/c%lu.i", dir, (unsigned long)k);
-    bfmt(&rp, "%s/c%lu.rows", dir, (unsigned long)k);
-    {
-      char *cdir = dirof(ms[k].path);
-      if (preprocess_for_types(cp.p, ip.p, dir, *cdir ? cdir : ".") != 0)
-        die("the system preprocessor failed on a caller", ms[k].path);
-      free(cdir);
-    }
-    if (run_decls(ip.p, rp.p) != 0)
-      die("the type analyzer failed on a caller", ms[k].path);
-    {
-      const char *un = NULL;
-      int ul = 0;
-      unres = ta_unresolved(&un, &ul);
-      if (unres) {
-        /* a dispatch call here has no instance yet: its arguments still name the instance it needs, so the caller's
-         * other calls are typed as usual, and the next round types this one, with the instance it makes */
-        PendCall pc;
-        pc.path = xstrdup(ms[k].path);
-        pc.callee = xstrdup(un);
-        pc.k = k;
-        pc.line = ul;
-        PUSH(g_pend, g_npend, g_cpend, pc);
-      }
-    }
-    base = strrchr(cp.p, '/') ? strrchr(cp.p, '/') + 1 : cp.p;
-    cr = call_rows(rp.p, base, &nr);
-    {
-      size_t groups = 0, d2;
-      for (x = 0; x < nr; x++)
-        if (cr[x].idx == 0)
-          for (d2 = 0; d2 < g_ndn; d2++)
-            if (!strcmp(g_dnames[d2], cr[x].callee))
-              groups++;
-      if (groups != occ && !unres) {
-        size_t line = 0;
-        for (j = 0; j + 1 < ms[k].ntok && !line; j++)
-          if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '('))
-            for (g = 0; g < g_ndn; g++)
-              if (strlen(g_dnames[g]) == ms[k].tok[j].len && !strncmp(g_dnames[g], ms[k].tok[j].s, ms[k].tok[j].len))
-                line = (size_t)ms[k].tok[j].line;
-        fail_at(&ms[k], (int)line, "the type analyzer couldn't type every call of a dispatch symbol here");
-      }
-    }
-    x = 0;
-    while (x < nr) {
-      size_t y = x, na, mx;
-      char **args;
-      for (y = x + 1; y < nr && cr[y].idx != 0; y++)
-        ;
-      na = y - x;
-      args = xrealloc(NULL, (na ? na : 1) * sizeof *args);
-      for (j = 0; j < na; j++)
-        args[j] = cr[x + j].type;
-      {
-        int isman = 0;
-        for (mx = 0; mx < g_nmi; mx++)
-          if (dispatch_is(g_mi[mx].name, cr[x].callee))
-            isman = 1;
-        if (!isman) {
-          request_instance(ms, n, cr[x].callee, args, na, ms[k].path, cr[x].line, NULL);
-          free(args);
-          x = y;
-          continue;
-        }
-      }
-      for (mx = 0; mx < g_nmi; mx++) {
-        const MItem *mi = &g_mi[mx];
-        size_t e;
-        if (!dispatch_is(mi->name, cr[x].callee))
-          continue;
-        for (e = 0; e < g_npm; e++) {
-          PFn *f;
-          char **own;
-          size_t nown = 0;
-          TupT t;
-          size_t r;
-          if (g_pm[e].mi != mx)
-            continue;
-          f = probe_find(pf, npm, e);
-          if (!f)
-            continue;
-          own = match_call(mi, f, args, na, &nown);
-          if (!own)
-            continue;
-          t.mi = mx;
-          t.file = ms[k].path;
-          t.line = cr[x].line;
-          t.nargs = g_pm[e].nowner + nown;
-          t.args = xrealloc(NULL, (t.nargs ? t.nargs : 1) * sizeof *t.args);
-          for (r = 0; r < g_pm[e].nowner; r++)
-            t.args[r] = xstrdup(g_pm[e].owner[r]);
-          for (r = 0; r < nown; r++)
-            t.args[g_pm[e].nowner + r] = own[r];
-          {
-            int dup = 0;
-            size_t d, xd;
-            for (d = 0; d < g_ntup && !dup; d++)
-              dup = tup_same(&g_tup[d], &t);
-            for (xd = 0; xd < g_nxtup && !dup; xd++)
-              dup = !strcmp(g_xtup[xd].name, mi->name) && g_xtup[xd].nargs == t.nargs &&
-                    xtup_args_same(&g_xtup[xd], &t);
-            if (!dup) {
-              PUSH(g_tup, g_ntup, g_ctup, t);
-              g_newtup++;
-            }
-          }
-          goto matched;
-        }
-        continue;
-      matched:
-        break;
-      }
-      if (mx == g_nmi) {
-        PendCall pc;
-        pc.path = xstrdup(ms[k].path);
-        pc.callee = xstrdup(cr[x].callee);
-        pc.k = k;
-        pc.line = cr[x].line;
-        PUSH(g_pend, g_npend, g_cpend, pc);
-      }
-      free(args);
-      x = y;
-    }
-    if (unres && g_nireq > req0 && pass < 4) {
-      /* the instances this pass asked for are declared, and the caller is typed again with them: a call's type
-       * can need the next instance, which the call after it asks for, so the passes go on while they ask */
-      free(cp.p);
-      free(ip.p);
-      free(rp.p);
-      memset(&cp, 0, sizeof cp);
-      memset(&ip, 0, sizeof ip);
-      memset(&rp, 0, sizeof rp);
-      g_npend = pend0;
-      synth_requests(dir, req0);
-      req0 = g_nireq;
-      pass++;
-      goto caller_pass;
-    }
-    free(cp.p);
-    free(ip.p);
-    free(rp.p);
+    infer_bodies(ms, n, dir);
+    for (r = 0; r < g_nireq; r++)
+      inst_unit(ms, n, r, dir, pf, npm);
+    for (k = 0; k < n; k++)
+      caller_unit(ms, n, k, dir, pf, npm);
+    if (g_nireq == before)
+      break;
   }
+  g_closed = g_npend == 0 && g_uninst == 0 && g_gaps == 0;
   /* a round that asked for nothing new can't match a pending call either: that's the call's error */
   if (g_npend && g_types_round && g_nireq == g_loaded_ireq && g_newtup == 0) {
     Buf msg = {0};
