@@ -578,6 +578,13 @@ static size_t g_npend, g_cpend;
 static char **g_pend_paths; /* the callers the last round left a call pending in */
 static size_t g_npend_paths, g_cpend_paths;
 static size_t g_loaded_ireq; /* the instance requests the round started with */
+typedef struct {
+  char *tmpl, *inst; /* the template, and the instance's name and struct */
+  char **args;
+  size_t nargs;
+} SInst;
+static SInst *g_sinst;    /* the instances declared this run, so a call's argument type names its arguments */
+static size_t g_nsinst, g_csinst;
 static size_t g_newtup;      /* the tuples this round matched that the tuples file didn't already name */
 /* a template's function that dispatches, as the types pass needs it: the templates are dropped after the
  * expansion, so their functions are kept here */
@@ -6670,6 +6677,8 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
   /* the types pass's header has the configuration's macros, but no dispatch symbols: the types are read from calls */
   if (g_dispatch == DISP_OFF)
     return;
+  if (g_infer == 2)
+    g_ndtab = 0;
   if (g_infer != 2)
     bputs(h, "extern int automod_no_instance;\n");
   else {
@@ -13140,6 +13149,8 @@ static void ta_function_body(ta_P *p, ta_Type *fn, const char *name) {
     ta_body_gaps++;
     if (getenv("DECLS_TRACE") && ta_body_why)
       fprintf(stderr, "decls: skipped a body of %s: %s\n", name, ta_body_why);
+    /* the calls typed before the failure are right: their rows are kept, and their requests with them */
+    fwrite(ta_body_rows.s, 1, ta_body_rows.n, ta_decls_out);
     p->i = start;
     ta_skip_balanced(p);
   }
@@ -16081,9 +16092,9 @@ static void request_instance(const Mod *ms, size_t n, const char *callee, char *
         if (a + 1 < pe[p2] && tis(&tk[a], "struct") && tk[a + 1].kind == T_ID) {
           /* struct X(a, b) names another template's instance: the argument's type is that instance */
           char *ctype = ctype_base(args[p2]);
-          size_t xi, nx = 0, ap = a + 3, cxa = 0;
+          size_t xi, nx = 0, ap = a + 3, cxa = 0, sx;
           char **xa = NULL;
-          long xs = -1;
+          long xs = -1, sinst = -1;
           if (!ctype || ap - 1 >= pe[p2] || !tp(&tk[a + 2], '(')) {
             free(ctype);
             ok = 0;
@@ -16103,12 +16114,17 @@ static void request_instance(const Mod *ms, size_t n, const char *callee, char *
                 !memcmp(ms[xi].tmpl, tk[a + 1].s, tk[a + 1].len) && !strcmp(ms[xi].modname, ctype) &&
                 ms[xi].ntargs == nx)
               xs = (long)xi;
-          if (xs < 0)
+          /* an instance declared this run, not yet made, names its arguments the same way */
+          for (sx = 0; ok && xs < 0 && sx < g_nsinst; sx++)
+            if (strlen(g_sinst[sx].tmpl) == tk[a + 1].len && !memcmp(g_sinst[sx].tmpl, tk[a + 1].s, tk[a + 1].len) &&
+                !strcmp(g_sinst[sx].inst, ctype) && g_sinst[sx].nargs == nx)
+              sinst = (long)sx;
+          if (xs < 0 && sinst < 0)
             ok = 0;
           for (q = 0; ok && q < nx; q++) {
             long pi = name_index(it->par, it->npar, xa[q], strlen(xa[q]));
             if (pi >= 0 && !known[pi]) {
-              own[pi] = xstrdup(ms[xs].targs[q]);
+              own[pi] = xstrdup(xs >= 0 ? ms[xs].targs[q] : g_sinst[sinst].args[q]);
               known[pi] = 1;
             }
           }
@@ -16202,6 +16218,275 @@ static void load_pending_paths(const char *path) {
   free(text);
 }
 
+/* The declarations of the instances a round asks for, written before the callers are typed again: an instance
+ * that doesn't exist yet has its signatures declared, so a call to it has its return type in the same pass. The
+ * instance's own definitions come in the next round, with the instance. */
+static Buf g_synth;       /* the synthesized declarations of this run, in synth.h */
+static char **g_skeys;    /* the instances already declared this run */
+static size_t g_nskeys, g_cskeys;
+
+/* The words of a template's tokens a..b, with the template's parameters replaced by the instance's arguments: a
+ * parameter is its argument, and a template applied to arguments, vec(T), is the instance's name, vec_int. */
+static void decl_words(const Tok *t, size_t a, size_t b, const DFn *d, char **args, char ***out, size_t *nout,
+                       size_t *cout) {
+  size_t i = a;
+  while (i < b) {
+    long q;
+    if (t[i].kind != T_ID) {
+      PUSH(*out, *nout, *cout, xstrndup(t[i].s, t[i].len));
+      i++;
+      continue;
+    }
+    q = name_index(d->par, d->npar, t[i].s, t[i].len);
+    if (q >= 0) {
+      PUSH(*out, *nout, *cout, xstrdup(args[q]));
+      i++;
+      continue;
+    }
+    if (i + 1 < b && tp(&t[i + 1], '(')) {
+      size_t j = i + 2;
+      int ok = 1;
+      Buf nm = {0};
+      bput(&nm, t[i].s, t[i].len);
+      while (j < b && !tp(&t[j], ')')) {
+        long qa;
+        if (tp(&t[j], ',')) {
+          j++;
+          continue;
+        }
+        if (t[j].kind != T_ID) {
+          ok = 0;
+          break;
+        }
+        qa = name_index(d->par, d->npar, t[j].s, t[j].len);
+        bputc(&nm, '_');
+        if (qa >= 0)
+          bputs(&nm, args[qa]);
+        else
+          bput(&nm, t[j].s, t[j].len);
+        j++;
+      }
+      if (ok && j < b) {
+        bputc(&nm, 0);
+        PUSH(*out, *nout, *cout, nm.p);
+        i = j + 1;
+        continue;
+      }
+      free(nm.p);
+    }
+    PUSH(*out, *nout, *cout, xstrndup(t[i].s, t[i].len));
+    i++;
+  }
+}
+
+static int word_is_name(const char *w) {
+  return (w[0] >= 'a' && w[0] <= 'z') || (w[0] >= 'A' && w[0] <= 'Z') || w[0] == '_';
+}
+
+/* The declaration of template function d for the instance with the arguments, under the name fn: its return type,
+ * and each parameter. For each dispatch position, its type (without const and its name), and whether it's a pointer. */
+static void inst_decl(const DFn *d, char **args, const char *fn, Buf *decl, char ***tys, int **ptrs, size_t *ntys) {
+  size_t cnt = 0, i, depth = 0, h, q, pstart, np = 0, cp = 0, nret = 0, cret = 0, nd = 0, cd = 0;
+  size_t *pa = NULL, *pb = NULL, ctys = 0, nptrs = 0, cptrs = 0;
+  char **ret = NULL;
+  Tok *t = lex(d->text, strlen(d->text), &cnt);
+  Buf dl = {0};
+  for (i = 0; i + 1 < cnt; i++)
+    if (t[i].kind == T_ID && t[i].len == strlen(d->name) && !memcmp(t[i].s, d->name, t[i].len) && tp(&t[i + 1], '('))
+      break;
+  if (i + 1 >= cnt)
+    goto done;
+  for (h = i + 1; h < cnt; h++) {
+    if (tp(&t[h], '('))
+      depth++;
+    else if (tp(&t[h], ')') && --depth == 0)
+      break;
+  }
+  if (h + 1 >= cnt || !tp(&t[h + 1], '('))
+    goto done;
+  pstart = h + 2;
+  depth = 0;
+  for (q = pstart; q < cnt; q++) {
+    if (tp(&t[q], '('))
+      depth++;
+    else if (tp(&t[q], ')') && depth > 0)
+      depth--;
+    else if ((tp(&t[q], ')') && depth == 0) || (depth == 0 && tp(&t[q], ','))) {
+      PUSH(pa, np, cp, pstart);
+      PUSH(pb, nd, cd, q);
+      pstart = q + 1;
+      if (tp(&t[q], ')'))
+        break;
+    }
+  }
+  decl_words(t, 0, i, d, args, &ret, &nret, &cret);
+  for (q = 0; q < nret; q++)
+    if (strcmp(ret[q], "static") && strcmp(ret[q], "inline")) {
+      bputs(&dl, ret[q]);
+      bputc(&dl, ' ');
+    }
+  bputs(&dl, fn);
+  bputc(&dl, '(');
+  for (q = 0; q < np; q++) {
+    char **pw = NULL;
+    size_t npw = 0, cpw = 0, w, dpi;
+    decl_words(t, pa[q], pb[q], d, args, &pw, &npw, &cpw);
+    if (q)
+      bputs(&dl, ", ");
+    for (w = 0; w < npw; w++) {
+      bputs(&dl, pw[w]);
+      if (w + 1 < npw)
+        bputc(&dl, ' ');
+    }
+    for (dpi = 0; dpi < d->ndpos; dpi++)
+      if ((size_t)d->dpos[dpi] == q) {
+        /* the parameter's type: its words without const, and without the name, which is a word after a '*' or a type */
+        char **tw = NULL;
+        size_t ntw = 0, ctw = 0, w2;
+        Buf ty = {0};
+        int isptr = 0;
+        for (w2 = 0; w2 < npw; w2++)
+          if (strcmp(pw[w2], "const"))
+            PUSH(tw, ntw, ctw, pw[w2]);
+        if (ntw >= 2 && word_is_name(tw[ntw - 1]) &&
+            (!strcmp(tw[ntw - 2], "*") ||
+             (word_is_name(tw[ntw - 2]) && strcmp(tw[ntw - 2], "struct") && strcmp(tw[ntw - 2], "union") &&
+              strcmp(tw[ntw - 2], "enum"))))
+          ntw--;
+        for (w2 = 0; w2 < ntw; w2++) {
+          if (!strcmp(tw[w2], "*"))
+            isptr = 1;
+          bputs(&ty, tw[w2]);
+          if (w2 + 1 < ntw)
+            bputc(&ty, ' ');
+        }
+        bputc(&ty, 0);
+        PUSH(*tys, *ntys, ctys, ty.p);
+        PUSH(*ptrs, nptrs, cptrs, isptr);
+        free(tw);
+      }
+    free(pw);
+  }
+  bputs(&dl, ");\n");
+  bputc(&dl, 0);
+  bputs(decl, dl.p);
+done:
+  for (q = 0; q < nret; q++)
+    free(ret[q]);
+  free(ret);
+  free(dl.p);
+  free(pa);
+  free(pb);
+  free(t);
+}
+
+/* A dispatch candidate for the instance: its function fn, selected by the parameter types in tys */
+static void dtab_add_synth(const char *name, const char *fn, const DFn *d, char **tys, int *ptrs) {
+  DTEntry en;
+  size_t x;
+  en.name = join3p(name, "_");
+  en.fn = xstrdup(fn);
+  en.ndpos = d->ndpos;
+  en.dpos = xrealloc(NULL, (d->ndpos ? d->ndpos : 1) * sizeof *en.dpos);
+  en.ty = xrealloc(NULL, (d->ndpos ? d->ndpos : 1) * sizeof *en.ty);
+  en.ptr = xrealloc(NULL, (d->ndpos ? d->ndpos : 1) * sizeof *en.ptr);
+  for (x = 0; x < d->ndpos; x++) {
+    en.dpos[x] = (size_t)d->dpos[x];
+    en.ty[x] = xstrdup(tys[x]);
+    en.ptr[x] = ptrs[x];
+  }
+  PUSH(g_dtab, g_ndtab, g_cdtab, en);
+}
+
+/* The instance tmpl(args): its struct, declared, and each of the template's dispatch functions, declared and made
+ * a candidate. Each instance is declared once per run. Returns 1 if it wasn't declared before. */
+static int synth_instance(const char *tmpl, char **args, size_t nargs) {
+  Buf inst = {0};
+  size_t x, r;
+  char *ks;
+  bputs(&inst, tmpl);
+  for (x = 0; x < nargs; x++) {
+    bputc(&inst, '_');
+    bputs(&inst, args[x]);
+  }
+  bputc(&inst, 0);
+  ks = call_key(tmpl, args, nargs);
+  for (r = 0; r < g_nskeys; r++)
+    if (!strcmp(g_skeys[r], ks)) {
+      free(ks);
+      free(inst.p);
+      return 0;
+    }
+  PUSH(g_skeys, g_nskeys, g_cskeys, ks);
+  {
+    SInst si;
+    si.tmpl = xstrdup(tmpl);
+    si.inst = xstrdup(inst.p);
+    si.nargs = nargs;
+    si.args = xrealloc(NULL, (nargs ? nargs : 1) * sizeof *si.args);
+    for (x = 0; x < nargs; x++)
+      si.args[x] = xstrdup(args[x]);
+    PUSH(g_sinst, g_nsinst, g_csinst, si);
+  }
+  bfmt(&g_synth, "struct %s;\n", inst.p);
+  for (r = 0; r < g_ndfn; r++) {
+    const DFn *d = &g_dfn[r];
+    Buf fb = {0}, decl = {0};
+    char **tys = NULL;
+    int *ptrs = NULL;
+    size_t ntys = 0;
+    if (strcmp(d->tmpl, tmpl) || d->npar != nargs)
+      continue;
+    bputs(&fb, inst.p);
+    bputs(&fb, d->name + strlen(tmpl));
+    bputc(&fb, 0);
+    inst_decl(d, args, fb.p, &decl, &tys, &ptrs, &ntys);
+    if (decl.p) {
+      bputs(&g_synth, decl.p);
+      free(decl.p);
+    }
+    if (ntys == d->ndpos)
+      dtab_add_synth(d->name, fb.p, d, tys, ptrs);
+    free(fb.p);
+  }
+  free(inst.p);
+  return 1;
+}
+
+/* A caller's source, copied: with synth included after its own include of mod.h, when with_synth is set. The
+ * declarations come after the header and before the caller's calls. */
+static void synth_source(Buf *sb, const char *src, size_t len, int with_synth) {
+  const char *inc = "#include \"mod.h\"";
+  size_t il = strlen(inc), i, cut = 0;
+  int found = 0;
+  if (with_synth)
+    for (i = 0; !found && i + il <= len; i++)
+      if (!memcmp(src + i, inc, il)) {
+        found = 1;
+        cut = i + il;
+        while (cut < len && src[cut] != '\n')
+          cut++;
+        if (cut < len)
+          cut++;
+      }
+  for (i = 0; i < len; i++) {
+    bputc(sb, src[i]);
+    if (found && i + 1 == cut)
+      bputs(sb, "#include \"synth.h\"\n");
+  }
+}
+
+/* The instances a caller asked for since req0, declared, and the file that declares them written */
+static void synth_requests(const char *dir, size_t req0) {
+  size_t r;
+  Buf path = {0};
+  for (r = req0; r < g_nireq; r++)
+    synth_instance(g_ireq[r].tmpl, g_ireq[r].args, g_ireq[r].nargs);
+  bfmt(&path, "%s/synth.h", dir);
+  write_str(path.p, &g_synth);
+  free(path.p);
+}
+
 /* The instance bodies: the header's functions, typed like a caller. A dispatch call in an instance's body needs
  * the instances its argument types name, as a call in a file does, and the body's instance is the owner. */
 static int xtup_args_same(const XTup *x, const TupT *t) {
@@ -16291,6 +16576,9 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
   char *dir;
   size_t i, k, npf = 0, npm = 0;
   PFn *pf = NULL;
+  free(g_synth.p);
+  memset(&g_synth, 0, sizeof g_synth);
+  g_nskeys = 0;
   bfmt(&dirb, "%s/types", ad);
   dir = dirb.p ? dirb.p : dirb.p;
   mkdirs(dir);
@@ -16352,10 +16640,10 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
    * dispatch call's result has the type of the instance it selects, and a round adds instances */
   for (k = 0; k < n; k++) {
     Buf cp = {0}, ip = {0}, rp = {0};
-    size_t nr = 0, j, occ = 0, g, x = 0;
+    size_t nr = 0, j, occ = 0, g, x = 0, req0, pend0;
     CRow *cr;
     char *base;
-    int any = 0;
+    int any = 0, pass, unres;
     if (!ms[k].modname || ms[k].npar || ms[k].is_inst || !ms[k].tok)
       continue;
     for (j = 0; j + 1 < ms[k].ntok; j++)
@@ -16366,10 +16654,14 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
       }
     if (!any)
       continue;
+    pend0 = g_npend;
+    pass = 0;
+    req0 = g_nireq;
+  caller_pass:
     bfmt(&cp, "%s/c%lu.c", dir, (unsigned long)k);
     {
       Buf sb = {0};
-      bput(&sb, ms[k].src, ms[k].srclen);
+      synth_source(&sb, ms[k].src, ms[k].srclen, pass != 0);
       write_str(cp.p, &sb);
       free(sb.p);
     }
@@ -16386,7 +16678,8 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
     {
       const char *un = NULL;
       int ul = 0;
-      if (ta_unresolved(&un, &ul)) {
+      unres = ta_unresolved(&un, &ul);
+      if (unres) {
         /* a dispatch call here has no instance yet: its arguments still name the instance it needs, so the caller's
          * other calls are typed as usual, and the next round types this one, with the instance it makes */
         PendCall pc;
@@ -16406,7 +16699,7 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
           for (d2 = 0; d2 < g_ndn; d2++)
             if (!strcmp(g_dnames[d2], cr[x].callee))
               groups++;
-      if (groups != occ) {
+      if (groups != occ && !unres) {
         size_t line = 0;
         for (j = 0; j + 1 < ms[k].ntok && !line; j++)
           if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '('))
@@ -16495,6 +16788,21 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
       }
       free(args);
       x = y;
+    }
+    if (unres && g_nireq > req0 && pass < 4) {
+      /* the instances this pass asked for are declared, and the caller is typed again with them: a call's type
+       * can need the next instance, which the call after it asks for, so the passes go on while they ask */
+      free(cp.p);
+      free(ip.p);
+      free(rp.p);
+      memset(&cp, 0, sizeof cp);
+      memset(&ip, 0, sizeof ip);
+      memset(&rp, 0, sizeof rp);
+      g_npend = pend0;
+      synth_requests(dir, req0);
+      req0 = g_nireq;
+      pass++;
+      goto caller_pass;
     }
     free(cp.p);
     free(ip.p);
