@@ -16334,6 +16334,8 @@ static PFn *probe_fns(const char *rows_path, size_t *nout) {
 }
 
 /* writes the probe file, with the header, and returns the probes the analyzer typed */
+static int unit_decls(const char *dir, const char *stem, const Buf *text, const char *cdir, const char *base,
+                      const char *rp, const char *hdr, int *unres, char **un, int *ul);
 static PFn *run_probes(const char *dir, const char *name, const Buf *body, const Buf *imports, size_t *npf) {
   Buf path = {0}, text = {0}, ipath = {0}, rpath = {0};
   PFn *f;
@@ -16346,15 +16348,17 @@ static PFn *run_probes(const char *dir, const char *name, const Buf *body, const
   bputs(&text, "#define module automod_types\n");
   if (imports->n)
     bfmt(&text, "#define import (%s)\n", imports->p);
-  bputs(&text, "#include \"mod.h\"\n#include \"synth.h\"\n");
+  bputs(&text, "#include \"decls.h\"\n#include \"synth.h\"\n");
   bput(&text, body->p ? body->p : "", body->n);
-  write_str(path.p, &text);
-  bfmt(&ipath, "%s/%s.i", dir, name);
-  bfmt(&rpath, "%s/%s.rows", dir, name);
-  if (preprocess_for_types(path.p, ipath.p, dir, dir) != 0)
-    die("the system preprocessor failed on the types probe", path.p);
-  if (run_decls(ipath.p, rpath.p) != 0)
-    die("the type analyzer failed on the types probe", path.p);
+  /* a probe is a unit like the others: its rows come from the cache when its inputs are the same */
+  {
+    int unres = 0, ul = 0;
+    char *un = NULL;
+    bfmt(&rpath, "%s/%s.rows", dir, name);
+    if (unit_decls(dir, name, &text, dir, path.p, rpath.p, "decls.h", &unres, &un, &ul) != 0)
+      die("the type analyzer failed on the types probe", path.p);
+    free(un);
+  }
   f = probe_fns(rpath.p, npf);
   free(path.p);
   free(text.p);
@@ -16996,23 +17000,27 @@ static int synth_instance(const char *tmpl, char **args, size_t nargs) {
  * declarations come after the header and before the caller's calls. */
 static void synth_source(Buf *sb, const char *src, size_t len, int with_synth) {
   const char *inc = "#include \"mod.h\"";
-  size_t il = strlen(inc), i, cut = 0;
+  size_t il = strlen(inc), i, cut = 0, at = 0;
   int found = 0;
   if (with_synth)
     for (i = 0; !found && i + il <= len; i++)
       if (!memcmp(src + i, inc, il)) {
         found = 1;
+        at = i;
         cut = i + il;
         while (cut < len && src[cut] != '\n')
           cut++;
         if (cut < len)
           cut++;
       }
-  for (i = 0; i < len; i++) {
-    bputc(sb, src[i]);
-    if (found && i + 1 == cut)
-      bputs(sb, "#include \"synth.h\"\n");
+  if (!found) {
+    bput(sb, src, len);
+    return;
   }
+  /* the unit reads the header's declarations, not its bodies: decls.h stands for mod.h, and synth.h follows it */
+  bput(sb, src, at);
+  bputs(sb, "#include \"decls.h\"\n#include \"synth.h\"\n");
+  bput(sb, src + cut, len - cut);
 }
 
 /* The instances the requests name that the header doesn't have yet, declared, and synth.h written with them. An
@@ -17097,7 +17105,8 @@ static uint64_t dir_headers_key(const char *cdir) {
     size_t l = strlen(e->d_name), n = 0;
     char *t;
     Buf path = {0};
-    if (l < 3 || strcmp(e->d_name + l - 2, ".h"))
+    /* the project's own headers; the generated mod.h is this build's output, which the next build would read back */
+    if (l < 3 || strcmp(e->d_name + l - 2, ".h") || !strcmp(e->d_name, "mod.h"))
       continue;
     bfmt(&path, "%s/%s", *cdir ? cdir : ".", e->d_name);
     t = slurp(path.p, &n);
@@ -17109,9 +17118,9 @@ static uint64_t dir_headers_key(const char *cdir) {
   return sum;
 }
 
-static uint64_t unit_key(const char *dir, const char *stem, const Buf *text, const char *cdir) {
+static uint64_t unit_key(const char *dir, const char *stem, const Buf *text, const char *cdir, const char *hdr) {
   uint64_t h = 1469598103934665603ULL, e = exe_key(), hd;
-  static const char *const beside[] = {"mod.h", "synth.h"};
+  const char *const beside[] = {hdr, "synth.h"};
   size_t i;
   h = fnv_add(h, &e, sizeof e);
   h = fnv_add(h, stem, strlen(stem));
@@ -17182,14 +17191,14 @@ static void cache_prune(const char *dir) {
  * Returns nonzero if the analyzer failed (the error is g_unit_err). unres, un, and ul are its first unresolved call,
  * if any; un is the caller's to free. The unit's skipped bodies are counted in g_gaps. */
 static int unit_decls(const char *dir, const char *stem, const Buf *text, const char *cdir, const char *base,
-                      const char *rp, int *unres, char **un, int *ul) {
+                      const char *rp, const char *hdr, int *unres, char **un, int *ul) {
   Buf cf = {0}, cp = {0}, ip = {0};
-  uint64_t key = unit_key(dir, stem, text, cdir);
+  uint64_t key = unit_key(dir, stem, text, cdir, hdr);
   int rc = 0;
   *unres = 0;
   *un = NULL;
   *ul = 0;
-  bfmt(&cf, "%s/cache/%016llx.rows", dir, (unsigned long long)key);
+  bfmt(&cf, "%s/cache/%s-%016llx.rows", dir, stem, (unsigned long long)key);
   {
     size_t n = 0;
     char *c = slurp(cf.p, &n);
@@ -17258,7 +17267,7 @@ static CRow *unit_rows(const char *dir, const char *stem, Buf *text, const char 
   CRow *cr;
   bfmt(&rp, "%s/%s.rows", dir, stem);
   *nr = 0;
-  if (unit_decls(dir, stem, text, cdir, base, rp.p, unres, un, ul) != 0) {
+  if (unit_decls(dir, stem, text, cdir, base, rp.p, "decls.h", unres, un, ul) != 0) {
     *failed = 1;
     g_gaps++;
     free(rp.p);
@@ -17608,7 +17617,7 @@ static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
     int unres = 0, ul = 0;
     char *un = NULL;
     bfmt(&rp, "%s/bodies.rows", dir);
-    if (unit_decls(dir, "bodies", &sb, dir, dir, rp.p, &unres, &un, &ul) != 0) {
+    if (unit_decls(dir, "bodies", &sb, dir, dir, rp.p, "mod.h", &unres, &un, &ul) != 0) {
       free(sb.p);
       g_gaps++;
       return;
@@ -17672,16 +17681,26 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
   /* the header without dispatch symbols; the dispatch names are declared, so the callers parse */
   bfmt(&hdr, "%s/mod.h", dir);
   run_hub(ms, n, hdr.p, dir);
+  /* the dispatch names and their forwarders end both headers: the units read decls.h, and the bodies read mod.h */
   {
-    FILE *f = fopen(hdr.p, "ab");
-    if (!f)
-      die("cannot write the types header", hdr.p);
-    for (k = 0; k < g_ndn; k++)
-      fprintf(f, "int %s();\n", g_dnames[k]);
-    fwrite(g_fwd.p, 1, g_fwd.n, f);
+    Buf dp = {0};
+    static const char *const hs[] = {"mod.h", "decls.h"};
+    size_t hi2;
+    for (hi2 = 0; hi2 < 2; hi2++) {
+      FILE *f;
+      bfmt(&dp, "%s/%s", dir, hs[hi2]);
+      f = fopen(dp.p, "ab");
+      if (!f)
+        die("cannot write the types header", dp.p);
+      for (k = 0; k < g_ndn; k++)
+        fprintf(f, "int %s();\n", g_dnames[k]);
+      fwrite(g_fwd.p, 1, g_fwd.n, f);
+      fclose(f);
+      dp.n = 0;
+    }
     free(g_fwd.p);
     memset(&g_fwd, 0, sizeof g_fwd);
-    fclose(f);
+    free(dp.p);
   }
   /* the templates the probes use, imported as the callers import theirs */
   for (i = 0; i < g_nmi; i++) {
@@ -17777,6 +17796,109 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
   }
 }
 #endif
+
+/* The declarations in a header: each function definition becomes its prototype, and everything else is kept, the
+ * types, the macros, the variables. The types pass's units are analyzed against these: a unit reads a function's
+ * type, not its body, so a change to a body doesn't change what the units read. A function's body is recognized by
+ * the ')' before its '{', in a statement with no '=' (a compound literal's ')' isn't one). */
+static void header_decls(Buf *out, const char *s, size_t n) {
+  size_t cnt = 0, i, pos = 0, last = 0;
+  Tok *t = lex(s, n, &cnt);
+  for (i = 0; i < cnt; i++) {
+    size_t p, q;
+    int isf = 0;
+    if (t[i].kind == T_PP)
+      continue;
+    if (tp(&t[i], ';') || tp(&t[i], '}')) {
+      last = i + 1;
+      continue;
+    }
+    if (!tp(&t[i], '{')) {
+      continue;
+    }
+    p = i;
+    while (p > 0 && t[p - 1].kind == T_PP)
+      p--;
+    if (p > last && tp(&t[p - 1], ')')) {
+      isf = 1;
+      for (q = last; q < p; q++)
+        if (tp(&t[q], '='))
+          isf = 0;
+    }
+    if (isf) {
+      size_t depth = 0, m = i;
+      for (; m < cnt; m++) {
+        if (tp(&t[m], '{'))
+          depth++;
+        else if (tp(&t[m], '}') && --depth == 0)
+          break;
+      }
+      if (m >= cnt)
+        break;
+      bput(out, s + pos, t[i].off - pos);
+      bputs(out, ";\n");
+      pos = t[m].off + t[m].len;
+      i = m;
+      last = m + 1;
+      continue;
+    }
+    last = i + 1;
+  }
+  bput(out, s + pos, n - pos);
+  free(t);
+}
+
+/* The declarations' text without comments and without #line directives. A comment in a module moves the lines after it,
+ * and the units read the declarations, which need neither, so a moved line or an edited comment mustn't change their
+ * keys. Literals are kept whole, so a // in a string stays. */
+static void strip_lines(Buf *b) {
+  size_t i = 0, o = 0, n = b->n;
+  char *p = b->p;
+  int bol = 1;
+  while (i < n) {
+    if (bol) {
+      size_t q = i;
+      while (q < n && (p[q] == ' ' || p[q] == '\t'))
+        q++;
+      if (n - q >= 5 && !memcmp(p + q, "#line", 5)) {
+        while (i < n && p[i] != '\n')
+          i++;
+        if (i < n)
+          i++;
+        continue;
+      }
+    }
+    if (p[i] == '/' && i + 1 < n && p[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(p[i] == '*' && p[i + 1] == '/'))
+        i++;
+      i = i + 2 < n ? i + 2 : n;
+      p[o++] = ' ';
+      continue;
+    }
+    if (p[i] == '/' && i + 1 < n && p[i + 1] == '/') {
+      while (i < n && p[i] != '\n')
+        i++;
+      continue;
+    }
+    if (p[i] == '"' || p[i] == '\'') {
+      char qc = p[i];
+      p[o++] = p[i++];
+      while (i < n && p[i] != qc && p[i] != '\n') {
+        if (p[i] == '\\' && i + 1 < n)
+          p[o++] = p[i++];
+        p[o++] = p[i++];
+      }
+      if (i < n && p[i] == qc)
+        p[o++] = p[i++];
+      bol = 0;
+      continue;
+    }
+    bol = p[i] == '\n';
+    p[o++] = p[i++];
+  }
+  b->n = o;
+}
 
 static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   Buf h = {0};
@@ -18069,6 +18191,17 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
        g_mname, g_tname, g_iname, g_mname, g_tname, g_hub);
   bputs(&h, "#endif /* AUTOMOD_SCAN */\n");
   write_str(out, &h);
+  if (g_infer == 2) {
+    /* the types pass's units read the declarations: the header without the function bodies */
+    Buf d = {0};
+    Buf dp = {0};
+    header_decls(&d, h.p, h.n);
+    strip_lines(&d);
+    bfmt(&dp, "%s/decls.h", autodir);
+    write_str(dp.p, &d);
+    free(d.p);
+    free(dp.p);
+  }
 
   if (!g_lsp) {
     Edges E = {0};
