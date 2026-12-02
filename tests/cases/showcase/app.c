@@ -18,6 +18,7 @@ int app_explicit(int *r) {
     struct option(long) lo;
     struct pair(int, float) p;
     struct pair(int, long) sw;
+    struct pair(float, int) sw2;
     struct trio(int, float, long) t;
     int i;
     for (i = 1; i <= 5; i++)
@@ -44,9 +45,12 @@ int app_explicit(int *r) {
     sw = pair_remap(int, float, long)(p, to_long);
     r[12] = sw.first;
     r[13] = (int)sw.second;
+    sw2 = pair_swap(int, float)(p);
+    r[15] = (int)(sw2.first * 2);
+    r[16] = sw2.second;
     t = trio_make(int, float, long)(1, 2.0f, 3L);
     r[14] = (int)trio_pick(int, float, long, double)(&t, dsum3);
-    return 15;
+    return 17;
 }
 
 #if !AUTOMOD_CONFIG_DISPATCH_OFF
@@ -60,6 +64,7 @@ int app_dispatch(int *r) {
     struct option(long) lo;
     struct pair(int, float) p;
     struct pair(int, long) sw;
+    struct pair(float, int) sw2;
     struct trio(int, float, long) t;
     int i;
     for (i = 1; i <= 5; i++)
@@ -86,8 +91,11 @@ int app_dispatch(int *r) {
     sw = pair_remap_(p, to_long);
     r[12] = sw.first;
     r[13] = (int)sw.second;
+    sw2 = pair_swap_(p);
+    r[15] = (int)(sw2.first * 2);
+    r[16] = sw2.second;
     t = trio_make(int, float, long)(1, 2.0f, 3L);
     r[14] = (int)trio_pick_(&t, dsum3);
-    return 15;
+    return 17;
 }
 #endif

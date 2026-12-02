@@ -131,7 +131,7 @@ The header also keeps each module's code once. Each module has a `CMOD_PUB_<name
 
 ## Building only what changed
 
-Each module writes its public surface to a signature file, `.automod/mods/<name>.pub.sig`, or to a fragment with `fragments=on`. The object for a file depends on the signature files of the modules it sees, which the hub works out from the imports and exports. So:
+The header has two parts, in this order: every module's types (typedefs, struct, union and enum definitions, and their forward declarations), then every module's functions and variables. A function of one module can use a struct of another, whatever the order of the modules, and a struct that refers to another by its pointer doesn't wait for it. A template instance whose source includes a local header of its own, such as a trait's, is kept whole in the code part: that header's expansion defines functions that use the instance's own. Each module writes its public surface to a signature file, `.automod/mods/<name>.pub.sig`, or to a fragment with `fragments=on`. The object for a file depends on the signature files of the modules it sees, which the hub works out from the imports and exports. So:
 
 - An edit that changes only a function's body recompiles that file.
 - An edit that changes a public declaration recompiles the files that see it, and no others.

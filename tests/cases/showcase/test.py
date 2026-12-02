@@ -15,11 +15,11 @@ import harness
 PROJECT = None
 MODULES = ['vec.c', 'option.c', 'pair.c', 'trio.c', 'app.c', 'run.c']
 # the values app_explicit computes, by hand: the sizes, the sums, the folds, the callbacks, the parametrics
-EXPECT = [5, 3, 15, 12, 15, 114, 15, 25, 1, 7, 42, 9, 3, 9, 6]
+EXPECT = [5, 3, 15, 12, 15, 114, 15, 25, 1, 7, 42, 9, 3, 9, 6, 9, 3]
 # instances made by the templates and their copies, each named in the header
 INSTANCES = ['vec_int_fold_from_int', 'vec_float_fold_float', 'vec_double_sum', 'vec_int_map_float',
              'option_int_map_float', 'option_int_from_long', 'pair_int_float_remap_long',
-             'trio_int_float_long_pick_double']
+             'trio_int_float_long_pick_double', 'pair_int_float_swap', 'pair_float_int_swap']
 MODES = [('off', '-std=c11'), ('c11', '-std=c11'), ('builtin', '-std=gnu99')]
 
 

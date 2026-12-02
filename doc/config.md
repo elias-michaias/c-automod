@@ -40,7 +40,7 @@ The header goes where `out` says: `mod.h` in the project's root by default. Ever
 |---|---|---|
 | `.automod/deps.mk`, `.automod/automod.ninja`, `.automod/automod.cmake`, `.automod/automod.json`, `.automod/automod.just` | build files | per `build=` |
 | `.automod/meson/meson.build` | the meson build file | `build=meson` |
-| `.automod/mods/<name>.pub.sig`, or `.automod/mods/<name>.h` with `fragments=on` | a module's signature, or its code | always |
+| `.automod/mods/<name>.pub.sig`, or `.automod/mods/<name>.h` and `.automod/mods/<name>.code.h` with `fragments=on` | a module's signature, or its types and its code | always |
 | `.automod/stamps/<template>.stamp`, `.automod/stamps/package-<NAME>.stamp` | a hash of a template's instances, or a package's modules, for the build's dependencies | when a dependency uses one |
 | `.automod/unity/group<k>.c` | the unity groups | `unity=on` |
 | `.automod/gen/<name>.c` (or the folder `gen=` names) | instance sources | `templates=source` |
@@ -54,7 +54,7 @@ The hub removes its own files there when they go stale, and leaves a file that d
 Two settings change where code lives in the output. Neither is a speed setting. They're there for projects that need a particular layout.
 
 - **`templates=inline`** (default) puts each instance's code in the header, so every file that sees an instance compiles its own copy. **`templates=source`** writes each instance as `.automod/gen/<name>.c` and you compile those files once. The default needs no extra build step, and `source` gives one copy of each instance's code, at the cost of more files. Both produce the same program.
-- **`fragments=off`** (default) keeps each module's code in `mod.h`. **`fragments=on`** writes it to `.automod/mods/<name>.h`, and `mod.h` includes those files. In the functor benchmark, where every file sees every instance, `fragments=on` was about 7% slower. Use it when you want the code of each module in its own file.
+- **`fragments=off`** (default) keeps each module's code in `mod.h`. **`fragments=on`** writes its types to `.automod/mods/<name>.h` and its functions to `.automod/mods/<name>.code.h`, and `mod.h` includes those files. In the functor benchmark, where every file sees every instance, `fragments=on` was about 7% slower. Use it when you want the code of each module in its own file.
 
 ## Commands
 

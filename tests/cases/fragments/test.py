@@ -22,8 +22,8 @@ def run(p):
     mod_h = p.read('mod.h')
     p.check('#include ".automod/mods/vec_int.h"' in mod_h, 'on: the header includes the fragment')
     p.check('int vec_int_push(struct vec_int *v, int x);' not in mod_h, 'on: the text is not in the header')
-    p.check(has_line(p.read('.automod/mods/vec_int.h'), 'int vec_int_push(struct vec_int *v, int x);'),
-            'on: the fragment holds the text')
+    p.check(has_line(p.read('.automod/mods/vec_int.code.h'), 'int vec_int_push(struct vec_int *v, int x);'),
+            'on: the code fragment holds the text')
     p.check(p.read('.automod/mods/vec_int.h').startswith('/* automod: fragment of mod.h,'), 'on: the fragment is marked')
     p.check('.automod/mods/vec_int.h' in p.read('.automod/deps.mk'), 'on: deps.mk names the fragment')
     p.check('pub.sig' not in p.read('.automod/deps.mk'), 'on: deps.mk names no signature')

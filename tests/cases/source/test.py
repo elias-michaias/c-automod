@@ -8,9 +8,9 @@ def run(p):
     p.hub('vec.c', 'app.c', 'main.c')
     p.check(p.path('.automod/gen/vec_int.c').exists(), 'the instance should be a source in .automod/gen')
     p.check('#include ".automod/mods/vec_int.h"' in p.read('mod.h'), 'the header includes the instance\'s fragment')
-    p.check(has_line(p.read('.automod/mods/vec_int.h'), 'int vec_int_push(struct vec_int *v, int x);'),
-            'the fragment declares the function')
-    p.check('static inline' not in p.read('mod.h') + p.read('.automod/mods/vec_int.h'), 'no inline code')
+    p.check(has_line(p.read('.automod/mods/vec_int.code.h'), 'int vec_int_push(struct vec_int *v, int x);'),
+            'the code fragment declares the function')
+    p.check('static inline' not in p.read('mod.h') + p.read('.automod/mods/vec_int.h') + p.read('.automod/mods/vec_int.code.h'), 'no inline code')
     p.check(not p.path('vec_int.c').exists(), 'the source is in .automod/gen, not beside the headers')
     p.cc('-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.', '-c', '.automod/gen/vec_int.c', '-o', 'vec_int.o')
     for f in ['app.c', 'main.c']:

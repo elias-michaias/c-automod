@@ -5273,48 +5273,42 @@ static void inst_stmt(const Mod *m, const Tok *t, size_t a, size_t e, int fn,
           "its own copy");
 }
 
-/* An instance's header text: its source, with the module and import lines and the hub
- * include left out, the other includes rewritten for the header's directory, and
- * each definition made static (see inst_stmt). The source's own lines are kept, so
- * the #line marker still maps errors to the template. */
-static void inst_paste(Buf *o, const Mod *m, const char *hdir) {
-  size_t n = 0, i, st = (size_t)-1, prev = (size_t)-1, pos = 0;
-  Tok *t = lex(m->src, m->srclen, &n);
-  unsigned char *mark = calloc(n ? n : 1, 1);
-  int brc = 0, par = 0, brk = 0, fn = 0;
-  if (!mark)
-    die("out of memory", NULL);
+/* the class of the statement from a to e: 1 for a type (typedef, struct, union, enum, a forward declaration),
+ * 2 for code (a function, a prototype, a static); its tokens get it in cls */
+static void inst_cls_set(const Tok *t, size_t a, size_t e, int fn, const unsigned char *mark, unsigned char *cls) {
+  unsigned char c = 1;
+  size_t x;
+  if (a == (size_t)-1 || a > e)
+    return;
+  if (fn || mark[a] || tis(&t[a], "static") || tis(&t[a], "_Static_assert") || tis(&t[a], "static_assert"))
+    c = 2;
+  for (x = a; x <= e; x++)
+    if (t[x].kind != T_PP)
+      cls[x] = c;
+}
+
+/* The instance's source as one copy: the statements of class keep (1: types, 2: code) are written, and the
+ * others are left out, with the preprocessor lines and the gaps between statements kept in both. */
+static void inst_emit(Buf *o, const Mod *m, Tok *t, size_t n, const unsigned char *mark,
+                      const unsigned char *cls, int keep, int local, const char *hdir) {
+  size_t i, pos = 0;
   for (i = 0; i < n; i++) {
-    if (t[i].kind == T_PP)
+    /* an instance with a local include of its own (a trait's header, say) is written whole as code: the
+     * include's expansion defines functions that use the instance's own functions */
+    if (local && keep == 1 && t[i].kind == T_PP) {
+      bput(o, m->src + pos, t[i].off - pos);
+      pos = t[i].off + t[i].len;
       continue;
-    if (st == (size_t)-1) {
-      st = i;
-      fn = 0;
     }
-    if (tp(&t[i], '('))
-      par++;
-    else if (tp(&t[i], ')'))
-      par--;
-    else if (tp(&t[i], '['))
-      brk++;
-    else if (tp(&t[i], ']'))
-      brk--;
-    else if (tp(&t[i], '{')) {
-      if (brc == 0 && par == 0 && prev != (size_t)-1 && tp(&t[prev], ')'))
-        fn = 1;
-      brc++;
-    } else if (tp(&t[i], '}')) {
-      if (brc > 0 && --brc == 0 && fn) {
-        inst_stmt(m, t, st, i, 1, mark);
-        st = (size_t)-1;
-      }
-    } else if (tp(&t[i], ';') && brc == 0 && par == 0 && brk == 0) {
-      inst_stmt(m, t, st, i, 0, mark);
-      st = (size_t)-1;
+    if (cls[i] && cls[i] != keep) {
+      size_t j = i;
+      bput(o, m->src + pos, t[i].off - pos);
+      while (j + 1 < n && cls[j + 1] == cls[i])
+        j++;
+      pos = t[j].off + t[j].len;
+      i = j;
+      continue;
     }
-    prev = i;
-  }
-  for (i = 0; i < n; i++) {
     const Tok *k = &t[i];
     size_t end = k->off + k->len;
     if (k->kind == T_PP) {
@@ -5360,7 +5354,75 @@ static void inst_paste(Buf *o, const Mod *m, const char *hdir) {
     }
   }
   bput(o, m->src + pos, m->srclen - pos);
+}
+
+static void inst_paste(Buf *o, Buf *oc, const Mod *m, const char *hdir) {
+  size_t n = 0, i, st = (size_t)-1, prev = (size_t)-1;
+  Tok *t = lex(m->src, m->srclen, &n);
+  unsigned char *mark = calloc(n ? n : 1, 1);
+  unsigned char *cls = calloc(n ? n : 1, 1);
+  int brc = 0, par = 0, brk = 0, fn = 0;
+  if (!mark || !cls)
+    die("out of memory", NULL);
+  for (i = 0; i < n; i++) {
+    if (t[i].kind == T_PP)
+      continue;
+    if (st == (size_t)-1) {
+      st = i;
+      fn = 0;
+    }
+    if (tp(&t[i], '('))
+      par++;
+    else if (tp(&t[i], ')'))
+      par--;
+    else if (tp(&t[i], '['))
+      brk++;
+    else if (tp(&t[i], ']'))
+      brk--;
+    else if (tp(&t[i], '{')) {
+      if (brc == 0 && par == 0 && prev != (size_t)-1 && tp(&t[prev], ')'))
+        fn = 1;
+      brc++;
+    } else if (tp(&t[i], '}')) {
+      if (brc > 0 && --brc == 0 && fn) {
+        inst_stmt(m, t, st, i, 1, mark);
+        inst_cls_set(t, st, i, 1, mark, cls);
+        st = (size_t)-1;
+      }
+    } else if (tp(&t[i], ';') && brc == 0 && par == 0 && brk == 0) {
+      inst_stmt(m, t, st, i, 0, mark);
+      inst_cls_set(t, st, i, 0, mark, cls);
+      st = (size_t)-1;
+    }
+    prev = i;
+  }
+  {
+    int local = 0;
+    size_t q;
+    for (q = 0; q < n; q++) {
+      const Tok *k = &t[q];
+      const char *ps;
+      if (k->kind != T_PP)
+        continue;
+      ps = k->s + 1;
+      while (ps < k->s + k->len && (*ps == ' ' || *ps == '\t'))
+        ps++;
+      if (k->s + k->len - ps >= 7 && !memcmp(ps, "include", 7)) {
+        const char *qs = memchr(ps + 7, '"', (size_t)(k->s + k->len - ps - 7));
+        const char *qe = qs ? memchr(qs + 1, '"', (size_t)(k->s + k->len - qs - 1)) : NULL;
+        if (qs && qe && ((size_t)(qe - qs - 1) != strlen(g_hub) || strncmp(qs + 1, g_hub, strlen(g_hub))))
+          local = 1;
+      }
+    }
+    if (local)
+      for (q = 0; q < n; q++)
+        if (cls[q] == 1)
+          ((unsigned char *)cls)[q] = 2;
+    inst_emit(o, m, t, n, mark, cls, 1, local, hdir);
+    inst_emit(oc, m, t, n, mark, cls, 2, 0, hdir);
+  }
   free(mark);
+  free(cls);
   free(t);
 }
 
@@ -5585,8 +5647,10 @@ static void emit_param_names(Buf *pub, const Mod *m, const Mod *ms, size_t n) {
     bputs(pub, "#endif\n");
 }
 
+static size_t g_nmods; /* the modules of the header being written: build_module names their aliases */
+
 static void build_module(const Mod *ms, size_t lo, size_t hi,
-                         const char *hdir, Buf *pub) {
+                         const char *hdir, Buf *pub, Buf *code, Buf *alias) {
   char **seen = NULL;
   size_t ns = 0, cs = 0, f, i, k, j, no = 0, nL = 0, cL = 0;
   const Item **L = NULL;
@@ -5614,9 +5678,19 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
     }
   for (f = lo; !inst && f < hi; f++)
     for (i = 0; i < ms[f].nit; i++)
-      if (ms[f].it[i].kind == I_MACRO && !ms[f].it[i].priv)
-        bputs(pub, ms[f].it[i].text);
+      if (ms[f].it[i].kind == I_MACRO && !ms[f].it[i].priv) {
+        /* an alias of a module's name, #define IntSet Set(IntOrd), is written last: the gates name the module,
+         * and an earlier alias would be expanded in them */
+        const char *dn = ms[f].it[i].def1;
+        size_t k2;
+        int is_mod = 0;
+        for (k2 = 0; dn && k2 < g_nmods; k2++)
+          if (ms[k2].modname && !strcmp(ms[k2].modname, dn))
+            is_mod = 1;
+        bputs(is_mod ? alias : pub, ms[f].it[i].text);
+      }
   bputs(pub, "#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
+  bputs(code, "#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
   for (f = lo; f < hi; f++)
     for (k = 0; k < ms[f].ntag; k++)
       if (!in_list(seen, ns, ms[f].tag[k])) {
@@ -5691,7 +5765,7 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
     free(cond.p);
   }
   if (inst)
-    inst_paste(pub, &ms[lo], hdir);
+    inst_paste(pub, code, &ms[lo], hdir);
   for (f = lo; !inst && f < hi; f++) {
     int title = 0;
     for (i = 0; i < ms[f].nit; i++) {
@@ -5699,13 +5773,14 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
       if (it->kind != I_BODY || it->priv || it->is_type)
         continue;
       if (!title) {
-        bfmt(pub, "/* %s */\n", ms[f].path);
+        bfmt(code, "/* %s */\n", ms[f].path);
         title = 1;
       }
-      append_aliased(pub, it->text, ms, lo, hi);
+      append_aliased(code, it->text, ms, lo, hi);
     }
   }
   bputs(pub, "#ifdef __cplusplus\n}\n#endif\n");
+  bputs(code, "#ifdef __cplusplus\n}\n#endif\n");
   for (k = 0; k < ns; k++)
     free(seen[k]);
   free(seen);
@@ -15635,39 +15710,90 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
     }
     for (g = 0; g < ng; g++)
       order_groups(ms, gl, gh, ng, g, state, ord, &no);
-    for (g = 0; g < no; g++) {
-      const char *M;
-      Buf pub = {0}, fp = {0}, frag = {0}, sp = {0};
-      lo = gl[ord[g]];
-      hi = gh[ord[g]];
-      M = ms[lo].modname;
-      build_module(ms, lo, hi, g_fragments == FRAG_ON ? mdir : hd, &pub);
-      bfmt(&h, "/* ===== module %s ===== */\n", M);
-      {
+    {
+      /* every module's types come first, then every module's code: a function of one module can use a type of
+       * another, and a type can't be used before it's defined, while a function may come after every type */
+      Buf *PB = calloc(no ? no : 1, sizeof *PB), *CB = calloc(no ? no : 1, sizeof *CB),
+           *AB = calloc(no ? no : 1, sizeof *AB);
+      size_t *GL = calloc(no ? no : 1, sizeof *GL);
+      if (!PB || !CB || !AB || !GL)
+        die("out of memory", NULL);
+      g_nmods = n;
+      for (g = 0; g < no; g++) {
+        GL[g] = gl[ord[g]];
+        build_module(ms, gl[ord[g]], gh[ord[g]], g_fragments == FRAG_ON ? mdir : hd, &PB[g], &CB[g], &AB[g]);
+      }
+      for (g = 0; g < no; g++) {
+        const char *M = ms[GL[g]].modname;
+        Buf fp = {0}, frag = {0}, sp = {0};
         Buf gate = {0};
+        bfmt(&h, "/* ===== module %s types ===== */\n", M);
         gate_of(&gate, ms, uses, n, first, M, 0);
         bfmt(&h, "#if %s\n#ifndef CMOD_PUB_%s\n#define CMOD_PUB_%s\n", gate.p, M, M);
         free(gate.p);
+        if (g_fragments == FRAG_ON) {
+          bfmt(&h, "#include \"%s/mods/%s.h\"\n", frel, M);
+          bfmt(&frag, "/* automod: fragment of %s, generated: do not edit */\n", g_hub);
+          bput(&frag, PB[g].p, PB[g].n);
+          bfmt(&fp, "%s/%s.h", mdir, M);
+          write_if_changed(fp.p, frag.p, frag.n);
+          mh[GL[g]] = fnv_add(CMOD_FNV_BASIS, frag.p, frag.n);
+        } else {
+          bput(&h, PB[g].p, PB[g].n);
+          bfmt(&sp, "%s/mods/%s.pub.sig", dir, M);
+          if (!g_lsp) {
+            Buf both = {0};
+            bput(&both, PB[g].p, PB[g].n);
+            bput(&both, CB[g].p, CB[g].n);
+            write_str(sp.p, &both);
+            free(both.p);
+          }
+          mh[GL[g]] = fnv_add(CMOD_FNV_BASIS, PB[g].p, PB[g].n);
+        }
+        bputs(&h, "#endif\n#endif\n");
+        free(sp.p);
+        free(fp.p);
+        free(frag.p);
       }
-      if (g_fragments == FRAG_ON) {
-        bfmt(&h, "#include \"%s/mods/%s.h\"\n", frel, M);
-        bfmt(&frag, "/* automod: fragment of %s, generated: do not edit */\n", g_hub);
-        bputs(&frag, pub.p);
-        bfmt(&fp, "%s/%s.h", mdir, M);
-        write_if_changed(fp.p, frag.p, frag.n);
-        mh[lo] = fnv_add(CMOD_FNV_BASIS, frag.p, frag.n);
-      } else {
-        bputs(&h, pub.p);
-        bfmt(&sp, "%s/mods/%s.pub.sig", dir, M);
-        if (!g_lsp)
-          write_str(sp.p, &pub);
-        mh[lo] = fnv_add(CMOD_FNV_BASIS, pub.p, pub.n);
+      for (g = 0; g < no; g++) {
+        const char *M = ms[GL[g]].modname;
+        Buf fp = {0}, frag = {0}, gate = {0};
+        bfmt(&h, "/* ===== module %s code ===== */\n", M);
+        gate_of(&gate, ms, uses, n, first, M, 0);
+        bfmt(&h, "#if %s\n#ifndef CMOD_CODE_%s\n#define CMOD_CODE_%s\n", gate.p, M, M);
+        free(gate.p);
+        if (g_fragments == FRAG_ON) {
+          bfmt(&h, "#include \"%s/mods/%s.code.h\"\n", frel, M);
+          bfmt(&frag, "/* automod: code of %s, generated: do not edit */\n", g_hub);
+          bput(&frag, CB[g].p, CB[g].n);
+          bfmt(&fp, "%s/%s.code.h", mdir, M);
+          write_if_changed(fp.p, frag.p, frag.n);
+        } else
+          bput(&h, CB[g].p, CB[g].n);
+        mh[GL[g]] = fnv_add(mh[GL[g]], CB[g].p, CB[g].n);
+        bputs(&h, "#endif\n#endif\n");
+        free(fp.p);
+        free(frag.p);
       }
-      bputs(&h, "#endif\n#endif\n");
-      free(sp.p);
-      free(fp.p);
-      free(frag.p);
-      free(pub.p);
+      /* the module-name aliases come last, under their modules' gates: user code sees them, and no gate is affected */
+      for (g = 0; g < no; g++)
+        if (AB[g].n) {
+          Buf gate = {0};
+          gate_of(&gate, ms, uses, n, first, ms[GL[g]].modname, 0);
+          bfmt(&h, "#if %s\n", gate.p);
+          bput(&h, AB[g].p, AB[g].n);
+          bputs(&h, "#endif\n");
+          free(gate.p);
+        }
+      for (g = 0; g < no; g++) {
+        free(PB[g].p);
+        free(CB[g].p);
+        free(AB[g].p);
+      }
+      free(PB);
+      free(CB);
+      free(AB);
+      free(GL);
     }
     free(mdir);
     free(frel);
