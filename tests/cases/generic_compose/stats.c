@@ -1,7 +1,7 @@
 #define module stats
 #define import (vec, option)
 #include "mod.h"
-#define template stats, (T: type)
+// -- private
 #define T int
 // -- private end
 

@@ -4,7 +4,7 @@ uses T without naming it is refused. A head that uses no template type is a gene
 to name, and is accepted as written."""
 import harness
 
-OPTION_H = ('#define template option, (T: type)\n#include "mod.h"\n#define T int\n'
+OPTION_H = ('#define module option\n#include "mod.h"\n// -- private\n#define T int\n'
             'struct option(T) { int has; T value; };\n')
 APP = ('#define module app\n#define import (option)\n#include "mod.h"\n'
        'int app_run(void) { option(int) a = {1, 1}; return option_map(int, int)(&a, 0).has; }\n')

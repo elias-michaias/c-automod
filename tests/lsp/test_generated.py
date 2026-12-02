@@ -12,7 +12,7 @@ def run(p):
     s = Server(p.dir)
     texts = {n: p.read(n) for n in ('option.c', 'app.c')}
     check_definition('option (the template macro)', s.definition('app.c', 'option(int) a', 'option'),
-                     'option.c', '#define template option, (T: type)', texts)
+                     'option.c', 'struct option(T)', texts)
     check_definition('option_none (the constructor macro)',
                      s.definition('app.c', 'option_none(int)()', 'option_none'),
                      'option.c', 'option_none(T)(void)', texts)

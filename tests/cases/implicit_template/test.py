@@ -1,4 +1,4 @@
-"""Templates without #define template. A parameterized struct, union, or enum named as its module declares
+"""Templates declared by their heads. A parameterized struct, union, or enum named as its module declares
 the template, and so does a typedef of a type that uses its parameters, typedef const T *CPtr(T);. The
 typedef of a template's own struct, typedef struct pair(T) {...} pair(T);, is the struct's typedef, written out.
 The parameters come from the declaration. app prints values worked out by hand."""

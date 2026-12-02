@@ -4,6 +4,6 @@
 #include <stdio.h>
 
 int main(void) {
-    printf("%d\n", app_run());
-    return 0;
+  printf("%d\n", app_run());
+  return 0;
 }

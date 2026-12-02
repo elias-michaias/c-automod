@@ -18,6 +18,7 @@ def run(p):
         p.write(f, harness.case('sig_functor_compose', f).read_text())
     p.write('automod.conf', 'out=mod.h\n')
     p.hub(*FILES)
+    p.cc(*FLAGS, '-fsyntax-only', 'store.c')
     p.cc(*FLAGS, '-c', 'app.c', '-o', 'app.o')
     p.link('demo', ['app.o'])
     p.check(p.output('demo').strip() == '33', 'the program should print 33: 3 for each application of Index')

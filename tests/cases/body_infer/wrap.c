@@ -1,7 +1,7 @@
 #define module wrap
 #define import (pick)
 #include "mod.h"
-#define template wrap, (T: type)
+// -- private
 #define T int
 // -- private end
 

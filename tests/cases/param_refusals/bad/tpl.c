@@ -1,4 +1,4 @@
-#define template vec, (T: type)
+#define module vec
 // -- private
 #define T int
 struct vec(T) { T items[4]; };

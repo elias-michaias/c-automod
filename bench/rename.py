@@ -21,7 +21,7 @@ def write_package(root, n, funcs):
     pkg.mkdir(parents=True)
     names = []
     (pkg / 'box.c').write_text(
-        '#define module box\n#include "mod.h"\n#define template box, (T: type)\n'
+        '#define module box\n#include "mod.h"\n'
         '// -- private\n#define T int\n'
         'struct box(T) { T items[4]; int len; };\n'
         'int box_push(T)(struct box(T) *b, T x) { if (b->len == 4) return 0; b->items[b->len++] = x; return 1; }\n'

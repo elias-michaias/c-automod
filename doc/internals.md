@@ -28,7 +28,7 @@ A template is a type constructor, declared inside a module by its head, `struct 
 
 - a parameter, such as `T`, becomes its argument, `int`;
 - a name the template declares is renamed with the instance's prefix, so `vec_push` becomes `vec_int_push`, and `struct vec(T)` becomes `struct vec_int`;
-- the template's own `#define template` line, if it has one, and its private defaults, are dropped. A module's other declarations go to the module's own unit, which the build compiles.
+- the template's private defaults are dropped. A module's other declarations go to the module's own unit, which the build compiles.
 
 A declaration goes to the template when it uses the template's parameter, or a name that a template declaration uses. A `#define` whose body uses the parameter, such as `#define For vec(T)`, is one of those names: when a file has one, all its declarations go to the template, since automod can't see what a macro expands to.
 
@@ -125,7 +125,7 @@ The header also guards itself:
 
 ## Macros are data
 
-Each automod keyword is a macro, and its value is a token stream the hub reads: `#define template vec, (T: type)`, `#define import (even, odd)`, `#define export (geom)`, `#define signature Ordered`. The lexer keeps each directive as a single token, so the hub can read the arguments however it likes, including the comma form that separates a module's name from its parameters.
+Each automod keyword is a macro, and its value is a token stream the hub reads: `#define module Set, (O: Ordered)`, `#define import (even, odd)`, `#define export (geom)`, `#define signature Ordered`. The lexer keeps each directive as a single token, so the hub can read the arguments however it likes, including the comma form that separates a functor's name from its signature parameters.
 
 Because these are real macros, the same lines work in an editor. clangd, or any C preprocessor, reads `#define import (even, odd)` as an ordinary macro that nothing uses. A template is therefore valid C to the editor as well, with the default `#define T int` in its private region, so the editor can parse and check the file.
 

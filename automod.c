@@ -771,7 +771,18 @@ static size_t g_nvnames, g_cvnames;
 static Vendor *g_vendor;
 static size_t g_nvendor, g_cvendor;
 
-static const char *g_mname = "module", *g_tname = "template", *g_iname = "import", *g_hub = "mod.h";
+/* the hub writes a template's own text with a template directive in place of the module's line; the marker says so,
+ * and the text is lexed again for each pass, so the directive is only accepted with it */
+static const char *const g_tmark = "automod: the template's own directive";
+static int tmpl_marked(const Mod *m) {
+  size_t i, l = strlen(g_tmark);
+  for (i = 0; m->src && i + l <= m->srclen; i++)
+    if (!memcmp(m->src + i, g_tmark, l))
+      return 1;
+  return 0;
+}
+static const char *g_mname = "module", *g_tname = "template", *g_iname = "import", *g_sname = "signature",
+                  *g_hub = "mod.h";
 
 enum { TD_EXPAND, TD_C11, TD_FORBID };
 static int g_typedefs = TD_EXPAND;
@@ -1767,11 +1778,11 @@ static const char *tmpl_owner(const Mod *m) {
  * signatures the module asserts, ": Sig, Sig". A parameter's kind is type for a type,
  * or a signature for a module. */
 static void module_head(Mod *m, const Tok *k, const char *r, const char *e, int tmpl) {
-  const char *bad = "a parameter is a name and a kind: vec, (t: type) or Set, (O: Ordered)";
+  const char *bad = "a parameter is a name and a kind: #define module Set, (O: Ordered)";
   r = dir_skip(r, e, 0);
-  /* The parameters follow a comma: #define template vec, (T: type) for types, and
-   * #define module Set, (O: Ordered) for signatures. That's the form an editor's preprocessor
-   * reads inside the header's gates (see CMOD_THIS in the header). The keyword follows the kind. */
+  /* The parameters of a functor follow a comma: #define module Set, (O: Ordered). That's the form an editor's
+   * preprocessor reads inside the header's gates (see CMOD_THIS in the header). A template's parameters are not in
+   * the directive: its head declares them. */
   if (r < e && *r == ',') {
     r++;
     r = dir_skip(r, e, 0);
@@ -1780,7 +1791,7 @@ static void module_head(Mod *m, const Tok *k, const char *r, const char *e, int 
   } else if (r < e && *r == '(')
     fail_at(m, k->line, bad);
   else if (tmpl)
-    fail_at(m, k->line, "a template needs parameters: #define template vec, (T: type)");
+    fail_at(m, k->line, "a template needs parameters: its head declares them, struct vec(T) {...}");
   if (r < e && *r == '(') {
     r++;
     m->aline = k->line;
@@ -1824,14 +1835,14 @@ static void module_head(Mod *m, const Tok *k, const char *r, const char *e, int 
           nt++;
       }
       if (nt && ns)
-        fail_at(m, k->line, "a parameter list is all types, #define template vec, (T: type), or all "
-                            "signatures, #define module Set, (O: Ordered), not both");
+        fail_at(m, k->line, "a parameter list is all types, or all signatures, #define module Set, (O: Ordered), "
+                            "not both");
       if (tmpl && ns)
-        fail_at(m, k->line, "a signature parameter needs #define module: a parametric module is "
+        fail_at(m, k->line, "a template's parameters are types: a parametric module is "
                             "#define module Set, (O: Ordered)");
       if (!tmpl && nt)
-        fail_at(m, k->line, "a type parameter needs #define template: a type constructor is "
-                            "#define template vec, (T: type)");
+        fail_at(m, k->line, "a type parameter is declared by a head or a function's type list, not by "
+                            "#define module: write struct vec(T) {...}");
     }
     r = dir_skip(r, e, 0);
   }
@@ -1923,8 +1934,13 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
       if (r - s2 == 4 && !memcmp(s2, "type", 4))
         fail_at(m, k->line, "'type' is reserved: it's the kind of a template parameter");
       m->signame = xstrndup(s2, (size_t)(r - s2));
+    } else if (nl == strlen(g_tname) && !memcmp(q, g_tname, nl) && !tmpl_marked(m)) {
+      fail_at(m, k->line, "#define template is gone: declare a template by its head, struct vec(T) {...}, or by its "
+                          "functions' type lists, vec_push(T)(...), and delete this line");
     } else if ((nl == strlen(g_mname) && !memcmp(q, g_mname, nl)) ||
                (nl == strlen(g_tname) && !memcmp(q, g_tname, nl))) {
+      /* a module's directive, or the one the hub writes for a template's own text (tmpl_marked): that one takes the
+       * module's line, and its parameters are its head's */
       const char *s2;
       int tmpl = nl == strlen(g_tname) && !memcmp(q, g_tname, nl);
       r = ne;
@@ -1936,10 +1952,6 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         m->modname = xstrndup(s2, (size_t)(r - s2));
         no_dots(m, k->line, r, e);
         module_head(m, k, r, e, tmpl);
-      } else if (r > s2 && tmpl) {
-        /* a template in a module comes with the module: an import of the module gives its templates, and any
-         * number of them can be in one file */
-        add_mem(m, k->line, k->off, k->len, xstrndup(k->s, k->len));
       }
     } else if (nl == strlen(g_iname) && !memcmp(q, g_iname, nl)) {
       r = ne;
@@ -2631,7 +2643,7 @@ static void define_macro(Pp *pp, const Tok *dt, size_t dn) {
   size_t bi = 1, i;
   if (dn == 0 || dt[0].kind != T_ID)
     return;
-  if (name_is(&dt[0], g_mname) || name_is(&dt[0], g_tname) || name_is(&dt[0], g_iname) ||
+  if (name_is(&dt[0], g_mname) || name_is(&dt[0], g_iname) ||
       name_is(&dt[0], "fileid") || name_is(&dt[0], "export"))
     return;
   m = calloc(1, sizeof *m);
@@ -4231,7 +4243,7 @@ static char *default_type_name(const Mod *tm) {
 
 /* whether s[0..n) is one of the directive words automod reads (module, template, ...) */
 static int name_is_keyword(const char *s, size_t n) {
-  static const char *const kw[] = {"module", "template", "import", "export", "fileid", "signature", "type"};
+  static const char *const kw[] = {"module", "import", "export", "fileid", "signature", "type"};
   size_t i;
   for (i = 0; i < sizeof kw / sizeof kw[0]; i++)
     if (strlen(kw[i]) == n && !memcmp(s, kw[i], n))
@@ -4343,18 +4355,70 @@ static int head_list(const Tok *t, size_t n, size_t open, size_t *close, size_t 
   return 1;
 }
 
-/* The templates a module declares without #define template: each parameterized head, as `struct option(T) {...}`,
- * `union u(T, U) {...}`, or `typedef const T *CPtr(T);`, whose parameters are the names in its parentheses. A
- * parameter is a name the head's type uses. Each name is a template member of the module, at the head's line, as
- * #define template NAME, (P: type, ...) would make it. A name declared twice is one template, if its parameters
- * are the same. */
-static void detect_template(Mod *m) {
-  const Tok *t = m->tok;
-  size_t n = m->ntok, i;
-  if (!t || m->nmems || (!m->modname && !m->signame))
-    return;
+static void head_mem(void *ctx, const Tok *t, size_t pos, const char *name, size_t nlen, const char *kind,
+                     size_t first, size_t close) {
+  Mod *m = ctx;
+    /* the parameters, in order: a name is a type */
+    Buf b = {0};
+    size_t cnt = 0, j;
+    char *key = NULL;
+    size_t d;
+    int dup = 0;
+    bfmt(&b, "#define template %.*s, (", (int)nlen, name);
+    for (j = first; j < close; j++) {
+      if (t[j].kind != T_ID)
+        continue;
+      if (cnt)
+        bputs(&b, ", ");
+      bfmt(&b, "%.*s: type", (int)t[j].len, t[j].s);
+      cnt++;
+    }
+    bputs(&b, ")");
+    key = xstrndup(name, nlen);
+    if (m->signame) {
+      /* a signature's template: its module must declare one with the same name suffix and parameter count */
+      for (d = 0; d < m->nsigt && !dup; d++)
+        dup = strlen(m->sigt[d].name) == nlen && !memcmp(m->sigt[d].name, name, nlen);
+      if (!dup) {
+        struct SigT st;
+        st.name = xstrndup(name, nlen);
+        st.npar = cnt;
+        st.kind = xstrdup(kind);
+        PUSH(m->sigt, m->nsigt, m->csigt, st);
+      }
+      free(b.p);
+      free(key);
+      return;
+    }
+    for (d = 0; d < m->nmems && !dup; d++) {
+      const char *x = m->mems[d].text;
+      const char *nm = strstr(x, "template") + 8;
+      size_t nl2;
+      while (*nm == ' ')
+        nm++;
+      nl2 = strcspn(nm, ", ");
+      if (nl2 == nlen && !memcmp(nm, name, nlen)) {
+        dup = 1;
+        if (strcmp(x + strcspn(x, "("), b.p + strcspn(b.p, "(")))
+          fail_at(m, t[pos].line, "a template is declared twice with different parameters");
+      }
+    }
+      if (!dup) {
+      add_mem(m, t[pos].line, 0, 0, b.p);
+      m->mems[m->nmems - 1].kind = xstrdup(kind);
+    } else
+      free(b.p);
+    free(key);
+}
+
+/* Each head that declares a template: struct NAME(P, ...) {...}, union, enum, or typedef ...NAME(P, ...);. fn is
+ * called with the token of the name at pos, its text and kind, and the parameter list t[first..close). */
+typedef void (*HeadFn)(void *ctx, const Tok *t, size_t pos, const char *name, size_t nlen, const char *kind,
+                       size_t first, size_t close);
+static void each_head(const Tok *t, size_t n, HeadFn fn, void *ctx) {
+  size_t i;
   for (i = 0; i < n; i++) {
-    size_t close = 0, first = 0, nid = 0, pos = 0, j, q;
+    size_t close = 0, first = 0, nid = 0, pos = 0, q;
     const char *name = NULL, *kind = "typedef";
     size_t nlen = 0;
     if (tis(&t[i], "struct") || tis(&t[i], "union") || tis(&t[i], "enum")) {
@@ -4402,62 +4466,101 @@ static void detect_template(Mod *m) {
       continue;
     if (!name)
       continue;
-    {
-      /* the parameters, in order: a name is a type */
-      Buf b = {0};
-      size_t k2, cnt = 0;
-      char *key = NULL;
-      size_t d;
-      int dup = 0;
-      bfmt(&b, "#define template %.*s, (", (int)nlen, name);
-      for (j = first; j < close; j++) {
-        if (t[j].kind != T_ID)
-          continue;
-        if (cnt)
-          bputs(&b, ", ");
-        bfmt(&b, "%.*s: type", (int)t[j].len, t[j].s);
-        cnt++;
-      }
-      bputs(&b, ")");
-      key = xstrndup(name, nlen);
-      if (m->signame) {
-        /* a signature's template: its module must declare one with the same name suffix and parameter count */
-        for (d = 0; d < m->nsigt && !dup; d++)
-          dup = strlen(m->sigt[d].name) == nlen && !memcmp(m->sigt[d].name, name, nlen);
-        if (!dup) {
-          struct SigT st;
-          st.name = xstrndup(name, nlen);
-          st.npar = cnt;
-          st.kind = xstrdup(kind);
-          PUSH(m->sigt, m->nsigt, m->csigt, st);
-        }
-        free(b.p);
-        free(key);
-        goto next;
-      }
-      for (d = 0; d < m->nmems && !dup; d++) {
-        const char *x = m->mems[d].text;
-        const char *nm = strstr(x, "template") + 8;
-        size_t nl2;
-        while (*nm == ' ')
-          nm++;
-        nl2 = strcspn(nm, ", ");
-        if (nl2 == nlen && !memcmp(nm, name, nlen)) {
-          dup = 1;
-          if (strcmp(x + strcspn(x, "("), b.p + strcspn(b.p, "(")))
-            fail_at(m, t[pos].line, "a template is declared twice with different parameters");
-        }
-      }
-      (void)k2;
-      if (!dup) {
-        add_mem(m, t[pos].line, 0, 0, b.p);
-        m->mems[m->nmems - 1].kind = xstrdup(kind);
-      } else
-        free(b.p);
-      free(key);
-    }
+    fn(ctx, t, pos, name, nlen, kind, first, close);
   next:;
   }
+}
+
+/* A module whose functions declare its template: NAME(T, ...)(...), where NAME is the module's name followed by '_',
+ * as pick_has(T)(T x) is in pick. The functions' lists name the template's parameters, in order, and they must all be
+ * the same. The template is the module's own, named by the module, and it has no type of its own. */
+static int fn_c_keyword(const Tok *t) {
+  static const char *const kw[] = {"void", "int", "char", "long", "short", "float", "double", "unsigned", "signed",
+                                   "const", "struct", "union", "enum", "static", "inline", "extern", "volatile",
+                                   "sizeof", "_Bool", "typedef"};
+  size_t i;
+  for (i = 0; i < sizeof kw / sizeof *kw; i++)
+    if (tis(t, kw[i]))
+      return 1;
+  return 0;
+}
+
+static void detect_fn_template(Mod *m) {
+  const Tok *t = m->tok;
+  size_t n = m->ntok, i, dp = 0, db = 0, nlen = strlen(m->modname), npar = 0, cpar = 0;
+  char **par = NULL;
+  size_t line = 0;
+  int found = 0;
+  for (i = 0; i < n; i++) {
+    size_t k, np = 0;
+    if (tp(&t[i], '{'))
+      db++;
+    else if (tp(&t[i], '}') && db)
+      db--;
+    else if (tp(&t[i], '('))
+      dp++;
+    else if (tp(&t[i], ')') && dp)
+      dp--;
+    if (db || dp || t[i].kind != T_ID || i + 1 >= n || !tp(&t[i + 1], '('))
+      continue;
+    if (t[i].len <= nlen + 1 || memcmp(t[i].s, m->modname, nlen) || t[i].s[nlen] != '_')
+      continue;
+    for (k = i + 2; k < n && t[k].kind == T_ID && !fn_c_keyword(&t[k]); k++) {
+      np++;
+      if (k + 1 < n && tp(&t[k + 1], ',')) {
+        k++;
+        continue;
+      }
+      break;
+    }
+    if (!np || k + 1 >= n || !tp(&t[k + 1], ')') || k + 2 >= n || !tp(&t[k + 2], '('))
+      continue;
+    if (!found) {
+      size_t q;
+      found = 1;
+      line = t[i].line;
+      for (q = i + 2; q < k + 1 && q < n; q++)
+        if (t[q].kind == T_ID) {
+          PUSH(par, npar, cpar, xstrndup(t[q].s, t[q].len));
+        }
+    } else {
+      size_t q, same = 0, j = 0;
+      for (q = i + 2; q < k + 1 && q < n; q++)
+        if (t[q].kind == T_ID) {
+          if (j >= npar || strlen(par[j]) != t[q].len || memcmp(par[j], t[q].s, t[q].len))
+            same = 1;
+          j++;
+        }
+      if (same || j != npar)
+        fail_at(m, t[i].line, "the functions of a template name the same type parameters, in the same order");
+    }
+  }
+  if (!found)
+    return;
+  {
+    Buf b = {0};
+    size_t q;
+    bfmt(&b, "#define template %s, (", m->modname);
+    for (q = 0; q < npar; q++) {
+      if (q)
+        bputs(&b, ", ");
+      bfmt(&b, "%s: type", par[q]);
+    }
+    bputs(&b, ")");
+    add_mem(m, (int)line, 0, 0, b.p);
+    m->mems[m->nmems - 1].kind = xstrdup("typedef");
+  }
+}
+
+/* The templates a module declares by its heads: each parameterized head, as `struct option(T) {...}`, `union u(T, U)
+ * {...}`, or `typedef const T *CPtr(T);`, whose parameters are the names in its parentheses. A parameter is a name the
+ * head's type uses. A module with no such head may declare its template by its functions (detect_fn_template). */
+static void detect_template(Mod *m) {
+  if (!m->tok || m->nmems || (!m->modname && !m->signame))
+    return;
+  each_head(m->tok, m->ntok, head_mem, m);
+  if (!m->nmems && m->modname && !m->signame)
+    detect_fn_template(m);
 }
 
 static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t srclen, const char *root,
@@ -4604,7 +4707,7 @@ static void split_members_multi(Mod **msp, size_t *np, size_t *cp, const char *r
       dl = strcspn(d, "\n");
       blank_span(ttext, ds, ds + dl);
       bput(&nb, ttext, ds);
-      bputs(&nb, src->mems[j].text);
+      bfmt(&nb, "%s /* %s */", src->mems[j].text, g_tmark);
       bput(&nb, ttext + ds + dl, srclen - ds - dl);
       free(ttext);
       ttext = nb.p;
@@ -4829,7 +4932,7 @@ static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, c
       blank_span(ttext, ds, ds + dl);
       blank_span(ttext, (*msp)[i].mem_off, (*msp)[i].mem_off + (*msp)[i].mem_len);
       bput(&nb, ttext, ds);
-      bputs(&nb, (*msp)[i].mem_text);
+      bfmt(&nb, "%s /* %s */", (*msp)[i].mem_text, g_tmark);
       bput(&nb, ttext + ds + dl, srclen - ds - dl);
       free(ttext);
       ttext = nb.p;
@@ -6115,7 +6218,7 @@ static void inst_emit(Buf *o, const Mod *m, Tok *t, size_t n, const unsigned cha
         if (q)
           qe = memchr(q + 1, '"', (size_t)(e - q - 1));
       }
-      if (w && (wis(w, wl, g_mname) || wis(w, wl, g_tname) || wis(w, wl, g_iname) ||
+      if (w && (wis(w, wl, g_mname) || wis(w, wl, g_iname) ||
                 wis(w, wl, "fileid") || wis(w, wl, "export"))) {
         bput(o, m->src + pos, k->off - pos);
         put_newlines(o, k->s, k->len);
@@ -8020,8 +8123,8 @@ static void write_unity(const char *dir, const Mod *ms, size_t ng, const long *u
         continue;
       src = member_src(m, gd);
       rel = unity_rel(udir, src);
-      bfmt(&body, "#include \"%s\"\n#undef %s\n#undef %s\n#undef %s\n#undef export\n#undef fileid\n", rel,
-           g_mname, g_tname, g_iname);
+      bfmt(&body, "#include \"%s\"\n#undef %s\n#undef %s\n#undef export\n#undef fileid\n", rel, g_mname,
+           g_iname);
       free(rel);
       free(src);
     }
@@ -18189,10 +18292,11 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   bputs(&h, "\"\n */\n"
             "#if defined(__GNUC__)\n#pragma GCC diagnostic push\n#pragma GCC "
             "diagnostic ignored \"-Wundef\"\n#endif\n");
+  /* a signature file includes the header too: it is C on its own, for the editor and the compiler */
   bfmt(&h,
        "#if defined(%s) || defined(%s)\n#ifndef %s\n#define %s ()\n#define "
        "CMOD_AUTO_IMPORT\n#endif\n",
-       g_mname, g_tname, g_iname, g_iname);
+       g_mname, g_sname, g_iname, g_iname);
   bputs(&h, "#ifndef CMOD_HUB_DEFS\n#define CMOD_HUB_DEFS\n"
             "#define CMOD_EQ(a, b) CMOD_EQ_(a, b)\n"
             "#define CMOD_EQ_(a, b) CMOD_EQ__##a##_##b\n"
@@ -18226,8 +18330,17 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   for (i = first; i < n; i++)
     if (ms[i].is_inst && first_of_tmpl(ms, first, i))
       bfmt(&h, "#define CMOD_EQ__%s_%s 1\n", ms[i].tmpl, ms[i].tmpl);
-  bfmt(&h, "#ifdef %s\n#define CMOD_THIS CMOD_MOD_NAME(%s)\n#else\n#define CMOD_THIS CMOD_MOD_NAME(%s)\n#endif\n",
-       g_tname, g_tname, g_mname);
+  /* a signature file includes the header, so it is C on its own: each template it declares is a macro that names the
+   * type, and the macro is only in that file (signature names it with the signature's name) */
+  for (i = 0; i < first; i++)
+    if (ms[i].signame) {
+      size_t d;
+      bfmt(&h, "#define CMOD_EQ__%s_%s 1\n", ms[i].signame, ms[i].signame);
+      for (d = 0; d < ms[i].nsigt; d++)
+        bfmt(&h, "#if CMOD_EQ(signature, %s)\n#define %s(...) %s\n#endif\n", ms[i].signame, ms[i].sigt[d].name,
+             ms[i].sigt[d].name);
+    }
+  bfmt(&h, "#define CMOD_THIS CMOD_MOD_NAME(%s)\n", g_mname);
   if (g_nvendor) {
     /* package(P) in an import list is the marker CMOD_PKG_P, which the gate of each module
      * of P tests once: a whole package is one test, not a list of its modules */
@@ -18404,12 +18517,12 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   if (g_nvendor)
     bputs(&h, "#undef package\n");
   bfmt(&h,
-       "#undef %s\n#undef %s\n#undef %s\n#undef export\n#ifdef CMOD_AUTO_IMPORT\n#undef "
+       "#undef %s\n#undef %s\n#undef export\n#ifdef CMOD_AUTO_IMPORT\n#undef "
        "CMOD_AUTO_IMPORT\n#endif\n"
        "#define CMOD_HUB_SEEN\n#elif !defined(CMOD_HUB_SEEN)\n"
-       "#error \"automod: #define %s <name> or #define %s <name, (params)> before including %s\"\n#endif\n"
+       "#error \"automod: #define %s <name>, or #define %s <name> before including %s\"\n#endif\n"
        "#if defined(__GNUC__)\n#pragma GCC diagnostic pop\n#endif\n",
-       g_mname, g_tname, g_iname, g_mname, g_tname, g_hub);
+       g_mname, g_iname, g_mname, g_sname, g_hub);
   bputs(&h, "#endif /* AUTOMOD_SCAN */\n");
   write_str(out, &h);
   if (g_infer == 2) {
@@ -19086,9 +19199,6 @@ static int has_module_line(const char *text, size_t len) {
       if (e - k > 6 && (!memcmp(text + k, "module", 6) || !memcmp(text + k, "signature", 9)) &&
           (text[k + 6] == ' ' || text[k + 6] == '\t' || text[k + 6] == '\r' || text[k + 6] == '\0' ||
            (e - k > 9 && text[k + 9] == ' ')))
-        return 1;
-      if (e - k > 8 && !memcmp(text + k, "template", 8) &&
-          (text[k + 8] == ' ' || text[k + 8] == '\t' || text[k + 8] == '\r' || text[k + 8] == '\0'))
         return 1;
     }
     i = e + 1;
@@ -20490,7 +20600,7 @@ static int rn_attr(const Tok *t) {
 }
 /* the directive words that aren't names: automod's own keywords and the type kind */
 static int rn_skipword(const Tok *t) {
-  return tis(t, "module") || tis(t, "template") || tis(t, "import") || tis(t, "export") || tis(t, "fileid") ||
+  return tis(t, "module") || tis(t, "import") || tis(t, "export") || tis(t, "fileid") ||
          tis(t, "signature") || tis(t, "type");
 }
 
@@ -21050,7 +21160,7 @@ static void rn_pp_names(RnFile *f, const Tok *x, int cond) {
     size_t nm = 1;
     if (tis(&sb[1], "signature"))
       f->sigfile = 1;
-    if (tis(&sb[1], "module") || tis(&sb[1], "template") || tis(&sb[1], "signature"))
+    if (tis(&sb[1], "module") || tis(&sb[1], "signature"))
       nm = 2;
     /* An ordinary macro defined under #if isn't renamed: its definition is platform-specific.
      * rn_typedef_guards later renames the X11-style guard that suppresses one of the
@@ -21059,7 +21169,7 @@ static void rn_pp_names(RnFile *f, const Tok *x, int cond) {
       PUSH(rn_cdef.v, rn_cdef.n, rn_cdef.c, xstrndup(sb[1].s, sb[1].len));
     if (nm == 1 && n > 1 && sb[1].kind == T_ID)
       rn_add(&rn_pkg_macros, &sb[1]);
-    if (nm == 2 && (tis(&sb[1], "module") || tis(&sb[1], "template")) && n > 2 && sb[2].kind == T_ID)
+    if (nm == 2 && tis(&sb[1], "module") && n > 2 && sb[2].kind == T_ID)
       rn_add(&rn_modnames, &sb[2]);
     if (n > nm && sb[nm].kind == T_ID && !rn_skipword(&sb[nm]) &&
         (nm == 2 || (!cond && !rn_std_name(&sb[nm])))) {
@@ -21238,6 +21348,34 @@ static void rn_pp_tags(const Tok *x) {
   free(sb);
 }
 
+/* A template declared by its head is renamed as the module's template is: its name is a name to rename, and its
+ * parameters are not names of instances (see rn_add_inst). */
+static void rn_head(void *ctx, const Tok *t, size_t pos, const char *name, size_t nlen, const char *kind, size_t first,
+                    size_t close) {
+  size_t j;
+  (void)ctx;
+  (void)name;
+  (void)nlen;
+  (void)kind;
+  rn_add(&rn_ord, &t[pos]);
+  rn_add(&rn_tmpl, &t[pos]);
+  for (j = first; j < close; j++)
+    if (t[j].kind == T_ID)
+      rn_add(&rn_par, &t[j]);
+}
+
+static void rn_heads(RnFile *f) {
+  Tok *arr;
+  size_t i;
+  if (!f->np)
+    return;
+  arr = xrealloc(NULL, f->np * sizeof *arr);
+  for (i = 0; i < f->np; i++)
+    arr[i] = *f->p[i];
+  each_head(arr, f->np, rn_head, NULL);
+  free(arr);
+}
+
 static void rn_collect(RnFile *f) {
   size_t i;
   int *cond = rn_cond_depth(f);
@@ -21249,6 +21387,7 @@ static void rn_collect(RnFile *f) {
   }
   free(cond);
   rn_collect_tokens(f);
+  rn_heads(f);
 }
 
 static void rn_collect_tokens(RnFile *f) {
@@ -21602,7 +21741,7 @@ static void rn_pp_spans(RnFile *f, const Tok *x, RnSpans *sp) {
   size_t n, nm = 1;
   Tok *sb = lex(x->s + 1, x->len - 1, &n);
   if (n && tis(&sb[0], "define")) {
-    if (n > 1 && (tis(&sb[1], "module") || tis(&sb[1], "template") || tis(&sb[1], "signature")))
+    if (n > 1 && (tis(&sb[1], "module") || tis(&sb[1], "signature")))
       nm = 2;
     if (n > nm && sb[nm].kind == T_ID && !rn_skipword(&sb[nm]) && rn_find(&rn_ord, &sb[nm]))
       rn_span(f, sp, &sb[nm], rn_renamed(&sb[nm]));
@@ -23387,6 +23526,7 @@ int main(int argc, char **argv) {
     vendor_refresh(".", &vc);
     for (j = 0; j < vc.np; j++) {
       Mod m = load(vc.path[j], nroot);
+      detect_template(&m);
       m.pkg = xstrdup(vc.pkg[j]);
       PUSH(ms, n, c, m);
     }
@@ -23447,6 +23587,11 @@ int main(int argc, char **argv) {
     for (k = 0; k < n; k++) {
       Buf o = {0};
       char *path;
+      if (ms[k].nmems) {
+        fprintf(stderr, "automod: %s declares a template: gen doesn't build templates, the hub makes their instances\n",
+                ms[k].path);
+        automod_bail();
+      }
       if (!gen_hdr(&ms[k]))
         continue;
       render(ms, n, &ms[k], &o);

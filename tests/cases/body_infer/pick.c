@@ -1,7 +1,7 @@
 #define module pick
 #define import (option)
 #include "mod.h"
-#define template pick, (T: type)
+// -- private
 #define T int
 // -- private end
 

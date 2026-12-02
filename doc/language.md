@@ -91,7 +91,7 @@ Redefining a typedef with a different type is an error in every mode, reported b
 
 ## Templates
 
-A template is a type constructor, and it lives inside a module: in the file of module `vec`, the declaration `struct vec(T) {...}` declares the template `vec(T)`. The parameters come from the declaration, so no `#define template` line is needed. Importing `vec` gives the importing file `vec(int)` and `vec(cstr)`. `vec` alone is not a type. `vec(int)` is a type, with its own functions, and `vec(cstr)` is another. One definition gives you a family of fully typed instances: `vec(int)` and `vec(cstr)` are separate types with their own functions, all generated into `mod.h`.
+A template is a type constructor, and it lives inside a module: in the file of module `vec`, the declaration `struct vec(T) {...}` declares the template `vec(T)`. The parameters come from the declaration. Importing `vec` gives the importing file `vec(int)` and `vec(cstr)`. `vec` alone is not a type. `vec(int)` is a type, with its own functions, and `vec(cstr)` is another. One definition gives you a family of fully typed instances: `vec(int)` and `vec(cstr)` are separate types with their own functions, all generated into `mod.h`.
 
 ### Defining one
 
@@ -126,13 +126,13 @@ A parameterized head is a template when its name is the module's own. These decl
 - `typedef struct vec(T) {...} vec(T);`, the typedef of the template's own struct, which repeats the typedef each instance gets;
 - `typedef const T *vec(T);`, a typedef of a type that uses the parameters.
 
-A name in the parentheses is a parameter when the declaration's type uses it, as the `T` of `typedef const T *vec(T);` is. A head with another name declares its own template in the same module, as `union box(T)` does in a file named `other`. A module can declare several templates, each from its own declaration, and each one's name can differ from the module's. Each declaration goes to the template it names: one whose name the declaration mentions, or whose name is the prefix of the declaration's own name, so `pair_sum(T)` is `pair`'s. A declaration that names two templates is an error, and so is one that uses a template's parameter but names none. A signature that requires a template isn't supported yet.
+A name in the parentheses is a parameter when the declaration's type uses it, as the `T` of `typedef const T *vec(T);` is. A head with another name declares its own template in the same module, as `union box(T)` does in a file named `other`. A module can declare several templates, each from its own declaration, and each one's name can differ from the module's. Each declaration goes to the template it names: one whose name the declaration mentions, or whose name is the prefix of the declaration's own name, so `pair_sum(T)` is `pair`'s. A declaration that names two templates is an error, and so is one that uses a template's parameter but names none.
 
 Importing a module imports all of its templates, as it imports its other symbols: a template comes with its module, so `#define import (shapes)` gives the file `option(int)`, `pair(int)`, and any other template `shapes` declares.
 
-`#define template vec, (T: type)` still declares the same template, and a file that uses it works as before. It's the form that also gives a parameter its kind, as a [functor](#functors) does.
+A module whose functions name their type parameters also declares a template, with no head and no type of its own. In `pick.c`, `int pick_has(T)(T x)` makes `pick(T)`: the functions' lists name the parameters, in order, and they must all be the same. The template is named by the module, and its functions start with the module's name followed by `_`. A module declares a template one way or the other, by heads or by its functions' lists. `#define template` is no longer a directive: the hub refuses it.
 
-A function that uses a parameter in its head names it in its own parentheses, `vec_push(T)(...)`, as [Explicit type arguments](#explicit-type-arguments) describes. A template comes with its module, so importing the module imports it. A parameter's editor default is a private `#define T int` or a private `typedef int T;`, which names the parameter without a prefix and isn't copied into instances. When the template declares its own type as a struct, union, or enum, the header declares that type for the editor, named by its private defaults (`vec_int` for `#define T int`). A template with no such type, such as a trait, gets only the macro for its name, so `vec(T)` is a type in the template's file without a typedef written by hand. A module has no parameters, so `#define module vec, (T: type)` is an error that points to `template`. The declaration in the file, without the line, is how most templates are written. A template is also not imported as a module's namespace: see [Using one](#using-one). The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
+A function that uses a parameter in its head names it in its own parentheses, `vec_push(T)(...)`, as [Explicit type arguments](#explicit-type-arguments) describes. A template comes with its module, so importing the module imports it. A parameter's editor default is a private `#define T int` or a private `typedef int T;`, which names the parameter without a prefix and isn't copied into instances. When the template declares its own type as a struct, union, or enum, the header declares that type for the editor, named by its private defaults (`vec_int` for `#define T int`). A template with no such type, such as a trait, gets only the macro for its name, so `vec(T)` is a type in the template's file without a typedef written by hand. `#define module vec, (T: type)` is an error: the head, or the functions' lists, declare a template's parameters. A functor's parameters are signatures, as `#define module Set, (O: Ordered)` shows. A template is also not imported as a module's namespace: see [Using one](#using-one). The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
 
 ### Using one
 
@@ -289,11 +289,12 @@ Remove the template line and the unit goes with it.
 
 ## Signatures and functors
 
-A signature states what a module must define. It's declared in a file of its own, which isn't compiled:
+A signature states what a module must define. It's declared in a file of its own, which isn't compiled into the program. The file includes `mod.h`, so it is C on its own: the editor reads it, and `cc -fsyntax-only ordered.c` checks it:
 
 ```c
 /* ordered.c */
 #define signature Ordered
+#include "mod.h"
 typedef struct Ordered_t Ordered_t;
 int Ordered_compare(const Ordered_t *a, const Ordered_t *b);
 ```
@@ -309,13 +310,13 @@ int IntOrd_compare(const IntOrd_t *x, const IntOrd_t *y) { return *x < *y ? -1 :
 
 The hub checks the assertion. The module must define `IntOrd_t` and `IntOrd_compare`, with types that match the signature after its names are mapped. Parameter names don't matter. A mismatch is reported on the assertion line, with the two declarations. The [editor](editor.md#what-the-editor-shows) shows the same error.
 
-A signature can require a template too. In `container.c`, `typedef struct Container_box(T) Container_box(T);` says that a module asserting `Container` declares a template with one type parameter, named by the same suffix rule as the signature's other names: `vec_box(T)`. The hub checks the template's parameter count, not its parameter names, and a missing template is reported at the assertion, as `vec does not define the template 'vec_box' (required by Container)`. A functor whose signature parameter requires a template gets the same check at each application: `Bag(vec)` needs `vec` to declare `vec_box`, and inside `Bag`, `C_box(int)` is then `vec_box(int)`. The template's keyword must match too: a struct template asks for a struct, not a union. Parameter names aren't checked, as for functions, since only the count and the kind are part of the template's shape.
+A signature can require a template too. In `container.c`, `typedef struct Container_box(T) Container_box(T);` says that a module asserting `Container` declares a template with one type parameter, named by the same suffix rule as the signature's other names: `vec_box(T)`. The hub checks the template's parameter count, not its parameter names, and a missing template is reported at the assertion, as `vec does not define the template 'vec_box' (required by Container)`. A functor whose signature parameter requires a template gets the same check at each application: `Bag(vec)` needs `vec` to declare `vec_box`, and inside `Bag`, `C_box(int)` is then `vec_box(int)`. The template's keyword must match too: a struct template asks for a struct, not a union. Parameter names aren't checked, as for functions, since only the count and the kind are part of the template's shape. In the signature's own file, each such name is a macro that names the type, so the declaration compiles there too.
 
 A signature isn't imported. `#define import (Ordered)` is an error.
 
 ### Functors
 
-A functor is a parametric module: `#define module Set, (O: Ordered)` takes modules. A parameter whose kind is a signature accepts any module that satisfies it. The keyword follows the parameters: `template` takes type parameters, `module` takes signature parameters, and one list can't mix them:
+A functor is a parametric module: `#define module Set, (O: Ordered)` takes modules. A parameter whose kind is a signature accepts any module that satisfies it. A functor's parameter list takes signature parameters only, so `module` names the functor, and one list can't mix them:
 
 ```c
 /* set.c */
@@ -378,7 +379,7 @@ Several signatures can be asserted, as in `#define module foo: A, B`.
 ### Limits
 
 - `type` is reserved. It's the kind of a type parameter, so a signature can't be named `type`.
-- A module that asserts a signature can't include `mod.h`. The assertion line reads as a C macro call, so the header's gates fail to compile. Such a module declares what it uses. Parametric modules (templates and functors) can include `mod.h`, and so can any module that doesn't assert a signature.
+- A module that asserts a signature can't include `mod.h`; a signature file can. The assertion line reads as a C macro call, so the header's gates fail to compile. Such a module declares what it uses. Parametric modules (templates and functors) can include `mod.h`, and so can any module that doesn't assert a signature.
 
 ## Names
 

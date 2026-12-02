@@ -17,7 +17,7 @@ def run(p):
     texts = {n: p.read(n) for n in ('vec.c', 'app.c')}
     app = texts['app.c']
     check_definition('vec (the generated macro)', s.definition('app.c', 'vec(int) a', 'vec'),
-                     'vec.c', '#define template vec, (T: type)', texts)
+                     'vec.c', 'struct vec(T)', texts)
     check_definition('vec_int_push', s.definition('app.c', 'vec_int_push(&a, 1)', 'vec_int_push'),
                      'vec.c', 'int vec_push', texts)
 

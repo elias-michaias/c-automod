@@ -83,7 +83,6 @@ def gen_templates(p, n):
     p.add('tpl.c', '\n'.join([
         '#define module tpl',
         '#include "mod.h" // IWYU pragma: keep',
-        '#define template tpl, (t: type)',
         '#include "types.h" // IWYU pragma: keep',
         'struct tpl(t) { t items[8]; int len; };',
         'int tpl_push(t)(struct tpl(t) *v, t x) { if (v->len == 8) return 0; v->items[v->len++] = x; return 1; }',
@@ -164,7 +163,7 @@ def gen_dispatch(p, n):
     p.add('types.h', '#ifndef TYPES_H\n#define TYPES_H\n' +
           ''.join(f'typedef int ty{i};\n' for i in range(n)) + '#endif\n', hub=False)
     body = ['#define module vec', '#include "mod.h" // IWYU pragma: keep',
-            '#define template vec, (t: type)', '#include "types.h" // IWYU pragma: keep',
+            '#include "types.h" // IWYU pragma: keep',
             'struct vec(t) { t items[8]; int len; };']
     p.conf_extra = 'dispatch=builtin\n'
     body += [f'int vec_op{j}(t)(struct vec(t) *v, t x) {{ return (int)x + {j} + v->len; }}'
