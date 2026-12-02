@@ -2769,6 +2769,37 @@ static void define_text(Pp *pp, const char *name, const char *val) {
 static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
                       int depth, int emit, TV *out);
 
+/* The tokens of a file read for the analyzer, kept while the file's text stays the same: the analyzer's units all
+ * include the same headers, and a file is lexed once, not once for each unit. Keyed by path and a hash of the text. */
+static uint64_t fnv_add(uint64_t h, const void *p, size_t n);
+typedef struct {
+  char *path;
+  uint64_t h;
+  Tok *toks;
+  size_t cnt;
+} LexFile;
+static LexFile *g_lexfiles;
+static size_t g_nlexfiles, g_clexfiles;
+
+static Tok *lex_file(const char *path, const char *src, size_t len, size_t *cnt) {
+  uint64_t h = fnv_add(1469598103934665603ULL, src, len);
+  size_t i;
+  for (i = 0; i < g_nlexfiles; i++)
+    if (g_lexfiles[i].h == h && !strcmp(g_lexfiles[i].path, path)) {
+      *cnt = g_lexfiles[i].cnt;
+      return g_lexfiles[i].toks;
+    }
+  {
+    LexFile f;
+    f.path = xstrdup(path);
+    f.h = h;
+    f.toks = lex(src, len, &f.cnt);
+    PUSH(g_lexfiles, g_nlexfiles, g_clexfiles, f);
+    *cnt = f.cnt;
+    return f.toks;
+  }
+}
+
 /* a token that is a marker, "# N \"file\"", for the analyzer's input: it's written as it is */
 static void push_marker(TV *o, const char *text) {
   Tok t;
@@ -2801,7 +2832,10 @@ static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
   }
   if (!src)
     return;
-  toks = lex(src, len, &cnt);
+  if (pp->analysis)
+    toks = lex_file(path, src, len, &cnt);
+  else
+    toks = lex(src, len, &cnt);
   if (pp->analysis) {
     char *sub = dirof(path);
     const char *saved = pp->cur;
@@ -2822,8 +2856,9 @@ static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
     pp_stream(pp, toks, cnt, sub, depth + 1, 0, &junk);
     free(sub);
   }
-  /* src stays: the macros it defines point into its text */
-  free(toks);
+  /* src stays: the macros it defines point into its text, and so do the tokens of a cached file */
+  if (!pp->analysis)
+    free(toks);
   free(junk.v);
   free(path);
   free(name);
@@ -6879,8 +6914,59 @@ static long group_named(const Mod *ms, const size_t *gl, size_t ng, const char *
   return -1;
 }
 
-static void order_groups(const Mod *ms, const size_t *gl, const size_t *gh,
-                         size_t ng, size_t g, int *state, size_t *ord, size_t *no) {
+/* The instances of each template, by template name and then group, for order_groups: a group imports a template's
+ * instances, which must come before it. Sorted, so a name's groups come in the order the groups have. */
+typedef struct {
+  const char *tmpl;
+  size_t g;
+} OgEnt;
+typedef struct {
+  OgEnt *e;
+  size_t n, c;
+} OgIdx;
+
+static int og_cmp(const void *a, const void *b) {
+  const OgEnt *x = a, *y = b;
+  int c = strcmp(x->tmpl, y->tmpl);
+  if (c)
+    return c;
+  return x->g < y->g ? -1 : x->g > y->g;
+}
+
+static OgIdx og_build(const Mod *ms, const size_t *gl, const size_t *gh, size_t ng) {
+  OgIdx ix;
+  size_t g, y, w = 0, k;
+  memset(&ix, 0, sizeof ix);
+  for (g = 0; g < ng; g++)
+    for (y = gl[g]; y < gh[g]; y++)
+      if (ms[y].is_inst && ms[y].tmpl) {
+        OgEnt en;
+        en.tmpl = ms[y].tmpl;
+        en.g = g;
+        PUSH(ix.e, ix.n, ix.c, en);
+      }
+  qsort(ix.e, ix.n, sizeof *ix.e, og_cmp);
+  for (k = 0; k < ix.n; k++)
+    if (w == 0 || strcmp(ix.e[w - 1].tmpl, ix.e[k].tmpl) || ix.e[w - 1].g != ix.e[k].g)
+      ix.e[w++] = ix.e[k];
+  ix.n = w;
+  return ix;
+}
+
+static size_t og_lower(const OgIdx *ix, const char *name) {
+  size_t lo = 0, hi = ix->n;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (strcmp(ix->e[mid].tmpl, name) < 0)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+static void og_visit(const Mod *ms, const size_t *gl, const size_t *gh, size_t ng, size_t g, int *state, size_t *ord,
+                     size_t *no, const OgIdx *ix) {
   size_t x, k;
   if (state[g])
     return;
@@ -6888,22 +6974,25 @@ static void order_groups(const Mod *ms, const size_t *gl, const size_t *gh,
   for (x = gl[g]; x < gh[g]; x++)
     for (k = 0; k < ms[x].nimp; k++) {
       long j = group_named(ms, gl, ng, ms[x].imp[k]);
-      size_t j2;
+      size_t e;
       if (j >= 0 && (size_t)j != g)
-        order_groups(ms, gl, gh, ng, (size_t)j, state, ord, no);
+        og_visit(ms, gl, gh, ng, (size_t)j, state, ord, no, ix);
       /* importing a template means importing its instances, which must come before this group */
-      for (j2 = 0; j2 < ng; j2++) {
-        size_t y;
-        if (j2 == g)
-          continue;
-        for (y = gl[j2]; y < gh[j2]; y++)
-          if (ms[y].is_inst && ms[y].tmpl && !strcmp(ms[y].tmpl, ms[x].imp[k])) {
-            order_groups(ms, gl, gh, ng, j2, state, ord, no);
-            break;
-          }
-      }
+      for (e = og_lower(ix, ms[x].imp[k]); e < ix->n && !strcmp(ix->e[e].tmpl, ms[x].imp[k]); e++)
+        if (ix->e[e].g != g)
+          og_visit(ms, gl, gh, ng, ix->e[e].g, state, ord, no, ix);
     }
   ord[(*no)++] = g;
+}
+
+/* every group, in import order: the imports of each come first */
+static void order_groups_all(const Mod *ms, const size_t *gl, const size_t *gh, size_t ng, int *state, size_t *ord,
+                             size_t *no) {
+  OgIdx ix = og_build(ms, gl, gh, ng);
+  size_t g;
+  for (g = 0; g < ng; g++)
+    og_visit(ms, gl, gh, ng, g, state, ord, no, &ix);
+  free(ix.e);
 }
 
 static void write_str(const char *path, const Buf *b) {
@@ -8200,7 +8289,7 @@ static size_t unity_plan(const Mod *ms, size_t n, size_t first, long *ug, size_t
   size_t *gl = xrealloc(NULL, (n ? n : 1) * sizeof *gl), *gh = xrealloc(NULL, (n ? n : 1) * sizeof *gh);
   size_t *ord = xrealloc(NULL, (n ? n : 1) * sizeof *ord);
   int *state = calloc(n ? n : 1, sizeof *state);
-  size_t i, ng = 0, no = 0, lo, hi, g, p, x, G = g_unity_group, units = 0;
+  size_t i, ng = 0, no = 0, lo, hi, p, x, G = g_unity_group, units = 0;
   if (!state)
     die("out of memory", NULL);
   *seq = xrealloc(NULL, (n ? n : 1) * sizeof **seq);
@@ -8215,8 +8304,7 @@ static size_t unity_plan(const Mod *ms, size_t n, size_t first, long *ug, size_t
       gh[ng] = hi;
       ng++;
     }
-    for (g = 0; g < ng; g++)
-      order_groups(ms, gl, gh, ng, g, state, ord, &no);
+    order_groups_all(ms, gl, gh, ng, state, ord, &no);
     for (p = 0; p < no; p++)
       for (x = gl[ord[p]]; x < gh[ord[p]]; x++)
         if (unity_member(&ms[x]))
@@ -10794,10 +10882,14 @@ static int ta_quiet; /* parsing the builtins' prelude: its declarations are type
 
 static int ta_c_types; /* the types print as C type names, for the hub */
 
+/* the declaration rows (TypedefDecl, FunctionDecl, ParmVarDecl, VarDecl) are read for the probes only: a unit's
+ * analysis turns them off, since its rows are the calls it names */
+static int ta_decl_rows = 1;
+
 static void ta_row(ta_Tok *where, const char *kind, const char *name, ta_Type *t) {
   char *c;
   /* a declaration inside a function body is a local: its type is used, but its row is not printed */
-  if (ta_body_active || ta_quiet)
+  if (ta_body_active || ta_quiet || !ta_decl_rows)
     return;
   c = ta_c_types ? ta_cspell(t) : ta_spell(t);
   fprintf(ta_decls_out, "%s\t%d\t%d\t%s\t%s\t%s\n", ta_basename_of(ta_files[where->file]), where->line, where->col, kind, name, c);
@@ -16670,8 +16762,11 @@ static int run_decls(const char *in, const char *out) {
 static char *g_unit_err;
 static int run_unit_decls(const char *in, const char *out) {
   int rc;
+  const char *base = strrchr(in, '/');
   ta_quiet = 1;
+  ta_decl_rows = base ? strncmp(base + 1, "probe", 5) == 0 : strncmp(in, "probe", 5) == 0;
   rc = run_decls(in, out);
+  ta_decl_rows = 1;
   ta_quiet = 0;
   if (rc != 0) {
     free(g_unit_err);
@@ -17486,6 +17581,7 @@ static void synth_source(Buf *sb, const char *src, size_t len, int with_synth) {
  * instance's own unit doesn't import the template the argument is an instance of. */
 static char **g_argtd;
 static size_t g_nargtd, g_cargtd;
+static void keys_changed(void);
 static void synth_requests(const Mod *ms, size_t n, const char *dir) {
   size_t r, x, k;
   Buf path = {0};
@@ -17508,6 +17604,7 @@ static void synth_requests(const Mod *ms, size_t n, const char *dir) {
       synth_instance(g_ireq[r].tmpl, g_ireq[r].args, g_ireq[r].nargs);
   bfmt(&path, "%s/synth.h", dir);
   write_str(path.p, &g_synth);
+  keys_changed();
   free(path.p);
 }
 
@@ -17576,27 +17673,65 @@ static uint64_t dir_headers_key(const char *cdir) {
   return sum;
 }
 
+/* The parts of a unit's key that every unit of a round shares: the header it reads, synth.h, and the project's headers.
+ * They are hashed once for each state of the files, which keys_changed reports, and not once for each unit. */
+typedef struct {
+  char *dir, *hdr, *cdir;
+  uint64_t hh, sh, dh;
+} KeyMemo;
+static KeyMemo *g_kmemo;
+static size_t g_nkmemo, g_ckmemo;
+
+static void keys_changed(void) {
+  size_t i;
+  for (i = 0; i < g_nkmemo; i++) {
+    free(g_kmemo[i].dir);
+    free(g_kmemo[i].hdr);
+    free(g_kmemo[i].cdir);
+  }
+  g_nkmemo = 0;
+}
+
+static uint64_t key_file(const char *dir, const char *name) {
+  Buf path = {0};
+  size_t n = 0;
+  char *t;
+  uint64_t h;
+  bfmt(&path, "%s/%s", dir, name);
+  t = slurp(path.p, &n);
+  h = fnv_add(fnv_add(1469598103934665603ULL, name, strlen(name)), t ? t : "-", t ? n : 1);
+  free(t);
+  free(path.p);
+  return h;
+}
+
+static const KeyMemo *key_memo(const char *dir, const char *hdr, const char *cdir) {
+  KeyMemo m;
+  size_t i;
+  for (i = 0; i < g_nkmemo; i++)
+    if (!strcmp(g_kmemo[i].dir, dir) && !strcmp(g_kmemo[i].hdr, hdr) && !strcmp(g_kmemo[i].cdir, cdir))
+      return &g_kmemo[i];
+  m.dir = xstrdup(dir);
+  m.hdr = xstrdup(hdr);
+  m.cdir = xstrdup(cdir);
+  m.hh = key_file(dir, hdr);
+  m.sh = key_file(dir, "synth.h");
+  m.dh = dir_headers_key(cdir);
+  PUSH(g_kmemo, g_nkmemo, g_ckmemo, m);
+  return &g_kmemo[g_nkmemo - 1];
+}
+
 static uint64_t unit_key(const char *dir, const char *stem, const Buf *text, const char *cdir, const char *hdr) {
-  uint64_t h = 1469598103934665603ULL, e = exe_key(), hd;
-  const char *const beside[] = {hdr, "synth.h"};
+  uint64_t h = 1469598103934665603ULL, e = exe_key();
+  const KeyMemo *km = key_memo(dir, hdr, cdir);
   size_t i;
   h = fnv_add(h, &e, sizeof e);
   h = fnv_add(h, stem, strlen(stem));
   h = fnv_add(h, cdir, strlen(cdir));
   h = fnv_add(h, text->p ? text->p : "", text->n);
-  for (i = 0; i < 2; i++) {
-    Buf path = {0};
-    size_t n = 0;
-    char *t;
-    bfmt(&path, "%s/%s", dir, beside[i]);
-    t = slurp(path.p, &n);
-    h = fnv_add(h, beside[i], strlen(beside[i]));
-    h = fnv_add(h, t ? t : "-", t ? n : 1);
-    free(t);
-    free(path.p);
-  }
-  hd = dir_headers_key(cdir);
-  h = fnv_add(h, &hd, sizeof hd);
+  h = fnv_add(h, &km->hh, sizeof km->hh);
+  h = fnv_add(h, &km->sh, sizeof km->sh);
+  h = fnv_add(h, &km->dh, sizeof km->dh);
   /* the dispatch table and the dispatch names: the analyzer types a call to a dispatch symbol from them */
   for (i = 0; i < g_ndtab; i++) {
     const DTEntry *en = &g_dtab[i];
@@ -18385,6 +18520,7 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
     free(g_fwd.p);
     memset(&g_fwd, 0, sizeof g_fwd);
     free(dp.p);
+    keys_changed();
   }
   /* the templates the probes use, imported as the callers import theirs */
   for (i = 0; i < g_nmi; i++) {
@@ -18774,8 +18910,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
       gh[ng] = hi;
       ng++;
     }
-    for (g = 0; g < ng; g++)
-      order_groups(ms, gl, gh, ng, g, state, ord, &no);
+    order_groups_all(ms, gl, gh, ng, state, ord, &no);
     {
       /* every module's types come first, then every module's code: a function of one module can use a type of
        * another, and a type can't be used before it's defined, while a function may come after every type */
