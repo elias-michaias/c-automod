@@ -5858,10 +5858,94 @@ static char *hub_include(const Mod *m, const Item *it, const char *hdir) {
 
 /* An instance's source file, for templates=source: its includes are written as paths from
  * the folder it's in, and the hub's header is named by its path from there. */
+/* An instance's own file imports its owner, the module its template comes with: the owner's types and ordinary members
+ * are the instance's, and the file reads them through the import. A file that already imports the owner is unchanged. */
+static char *with_owner_import(const Mod *m, size_t *len) {
+  Buf o = {0};
+  size_t n = 0, i, inc_at = (size_t)-1, inc_line = 0, imp_at = (size_t)-1, imp_close = 0;
+  int owner_in = 0;
+  Tok *t = lex(m->src, m->srclen, &n);
+  for (i = 0; i < n; i++) {
+    const Tok *k = &t[i];
+    const char *p, *e;
+    if (k->kind != T_PP)
+      continue;
+    p = k->s + 1;
+    e = k->s + k->len;
+    while (p < e && (*p == ' ' || *p == '\t'))
+      p++;
+    if (e - p >= 6 && !memcmp(p, "define", 6) && e - p > 6 && (p[6] == ' ' || p[6] == '\t')) {
+      const char *q = p + 6;
+      while (q < e && (*q == ' ' || *q == '\t'))
+        q++;
+      if (e - q >= 6 && !memcmp(q, "import", 6) && (e - q == 6 || !idchar((unsigned char)q[6]))) {
+        const char *c = memchr(q + 6, '(', (size_t)(e - q - 6));
+        const char *cl = c ? memchr(c, ')', (size_t)(e - c)) : NULL;
+        if (c && cl) {
+          imp_at = (size_t)(c - k->s) + k->off + 1;
+          imp_close = (size_t)(cl - k->s) + k->off;
+          {
+            size_t w, tl = strlen(m->towner);
+            for (w = 0; c + w + tl <= cl; w++)
+              if (!memcmp(c + w, m->towner, tl) && (c + w == c || !idchar((unsigned char)c[w - 1])) &&
+                  (c + w + tl == cl || !idchar((unsigned char)c[w + tl])))
+                owner_in = 1;
+          }
+        }
+      }
+    }
+    if (inc_at == (size_t)-1 && e - p >= 7 && !memcmp(p, "include", 7)) {
+      const char *q = memchr(p + 7, '"', (size_t)(e - p - 7));
+      const char *qe = q ? memchr(q + 1, '"', (size_t)(e - q - 1)) : NULL;
+      if (qe) {
+        const char *base = q + 1, *w;
+        for (w = q + 1; w < qe; w++)
+          if (*w == '/')
+            base = w + 1;
+        if (qe - base == (long)strlen(g_hub) && !memcmp(base, g_hub, strlen(g_hub))) {
+          inc_at = k->off;
+          inc_line = (size_t)k->line;
+        }
+      }
+    }
+  }
+  if (owner_in || !m->towner || !strcmp(m->towner, m->modname) || (imp_at == (size_t)-1 && inc_at == (size_t)-1)) {
+    free(t);
+    *len = m->srclen;
+    return xstrndup(m->src, m->srclen);
+  }
+  if (imp_at != (size_t)-1) {
+    bput(&o, m->src, imp_at);
+    /* an empty list takes the owner alone; a list with names takes it first */
+    {
+      size_t empty = 1;
+      for (i = imp_at; i < imp_close; i++)
+        if (m->src[i] != ' ' && m->src[i] != '\t')
+          empty = 0;
+      bputs(&o, m->towner);
+      if (!empty)
+        bputs(&o, ", ");
+    }
+    bput(&o, m->src + imp_at, m->srclen - imp_at);
+  } else {
+    bput(&o, m->src, inc_at);
+    bfmt(&o, "#define import (%s)\n#line %lu ", m->towner, (unsigned long)inc_line);
+    put_c_string(&o, m->path);
+    bputc(&o, '\n');
+    bput(&o, m->src + inc_at, m->srclen - inc_at);
+  }
+  free(t);
+  *len = o.n;
+  return o.p ? o.p : xstrdup("");
+}
+
 static char *instance_source(const Mod *m, const char *gdir, const char *out, size_t *len) {
   Buf o = {0};
-  size_t n = 0, i, pos = 0;
-  Tok *t = lex(m->src, m->srclen, &n);
+  size_t n = 0, i, pos = 0, srclen0 = 0;
+  char *src0 = m->is_inst ? with_owner_import(m, &srclen0) : NULL;
+  const char *src = src0 ? src0 : m->src;
+  size_t srclen = src0 ? srclen0 : m->srclen;
+  Tok *t = lex(src, srclen, &n);
   for (i = 0; i < n; i++) {
     const Tok *k = &t[i];
     const char *p, *e, *q = NULL, *qe = NULL;
@@ -5889,7 +5973,7 @@ static char *instance_source(const Mod *m, const char *gdir, const char *out, si
         free(to);
       } else
         rel = inc_rel(m, name, gdir);
-      bput(&o, m->src + pos, k->off - pos);
+      bput(&o, src + pos, k->off - pos);
       bputs(&o, "#include \"");
       bputs(&o, rel);
       bputc(&o, '"');
@@ -5899,8 +5983,9 @@ static char *instance_source(const Mod *m, const char *gdir, const char *out, si
       free(name);
     }
   }
-  bput(&o, m->src + pos, m->srclen - pos);
+  bput(&o, src + pos, srclen - pos);
   free(t);
+  free(src0);
   *len = o.n;
   return o.p ? o.p : xstrdup("");
 }
