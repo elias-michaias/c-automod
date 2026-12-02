@@ -4105,31 +4105,87 @@ static const char **visible_names(const Mod *ms, size_t n, const Mod *f, size_t 
 }
 
 /* A module's import or export list, with each template replaced by its instances. */
-static void expand_names(Mod *ms, size_t n, char ***lp, size_t *np, size_t *cp) {
+/* A sorted index from a name to the modules with it: a name's entries are the range kidx_range gives, and they
+ * are in module order, so a scan of them finds the modules in the order a scan of ms would. */
+typedef struct {
+  const char *key;
+  size_t v;
+} KIdxE;
+typedef struct {
+  KIdxE *e;
+  size_t n, c;
+} KIdx;
+
+static int kidx_cmp(const void *a, const void *b) {
+  const KIdxE *x = a, *y = b;
+  int c = strcmp(x->key, y->key);
+  if (c)
+    return c;
+  return x->v < y->v ? -1 : x->v > y->v;
+}
+
+static void kidx_add(KIdx *ix, const char *key, size_t v) {
+  KIdxE e;
+  e.key = key;
+  e.v = v;
+  PUSH(ix->e, ix->n, ix->c, e);
+}
+
+static void kidx_sort(KIdx *ix) {
+  qsort(ix->e, ix->n, sizeof *ix->e, kidx_cmp);
+}
+
+static void kidx_range(const KIdx *ix, const char *key, size_t *lo, size_t *hi) {
+  size_t a = 0, b = ix->n;
+  while (a < b) {
+    size_t mid = a + (b - a) / 2;
+    if (strcmp(ix->e[mid].key, key) < 0)
+      a = mid + 1;
+    else
+      b = mid;
+  }
+  *lo = a;
+  while (a < ix->n && !strcmp(ix->e[a].key, key))
+    a++;
+  *hi = a;
+}
+
+/* the indexes expand_names reads, over the modules as they are before the imports are expanded */
+typedef struct {
+  KIdx tn; /* the template modules, by name */
+  KIdx ow; /* the template modules, by their owner's name */
+  KIdx it; /* the instances, by their template's name */
+} ExpIdx;
+
+static void expand_names(Mod *ms, char ***lp, size_t *np, size_t *cp, const ExpIdx *ix) {
   char **ni = NULL;
-  size_t nni = 0, cni = 0, x, j;
+  size_t nni = 0, cni = 0, x, o;
   for (x = 0; x < *np; x++) {
-    size_t t;
-    int tmpl = 0;
+    size_t lo, hi;
+    const char *nm = (*lp)[x];
+    int tmpl;
     /* a module and its template can share a name, so any entry with parameters makes it a template */
-    for (t = 0; t < n; t++)
-      if (ms[t].modname && ms[t].npar && !strcmp(ms[t].modname, (*lp)[x]))
-        tmpl = 1;
+    kidx_range(&ix->tn, nm, &lo, &hi);
+    tmpl = hi > lo;
     /* the name stays: it is the module that holds the template, and its unit is gated by the name */
-    PUSH(ni, nni, cni, xstrdup((*lp)[x]));
+    PUSH(ni, nni, cni, xstrdup(nm));
     /* a module's templates come with it: importing the module imports each of them, and their instances */
-    for (j = 0; j < n; j++)
-      if (ms[j].npar && ms[j].modname && !strcmp(tmpl_owner(&ms[j]), (*lp)[x]) && strcmp(ms[j].modname, (*lp)[x])) {
-        size_t y;
-        PUSH(ni, nni, cni, xstrdup(ms[j].modname));
-        for (y = 0; y < n; y++)
-          if (ms[y].is_inst && !strcmp(ms[y].tmpl, ms[j].modname))
-            PUSH(ni, nni, cni, xstrdup(ms[y].modname));
+    kidx_range(&ix->ow, nm, &lo, &hi);
+    for (o = lo; o < hi; o++) {
+      const Mod *t = &ms[ix->ow.e[o].v];
+      size_t ylo, yhi, y;
+      if (strcmp(t->modname, nm)) {
+        PUSH(ni, nni, cni, xstrdup(t->modname));
+        kidx_range(&ix->it, t->modname, &ylo, &yhi);
+        for (y = ylo; y < yhi; y++)
+          PUSH(ni, nni, cni, xstrdup(ms[ix->it.e[y].v].modname));
       }
-    if (tmpl)
-      for (j = 0; j < n; j++)
-        if (ms[j].is_inst && !strcmp(ms[j].tmpl, (*lp)[x]))
-          PUSH(ni, nni, cni, xstrdup(ms[j].modname));
+    }
+    if (tmpl) {
+      kidx_range(&ix->it, nm, &lo, &hi);
+      for (o = lo; o < hi; o++)
+        PUSH(ni, nni, cni, xstrdup(ms[ix->it.e[o].v].modname));
+    }
   }
   *lp = ni;
   *np = nni;
@@ -5919,58 +5975,91 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
   check_exports(*msp, *np);
   /* an instance whose text names another instance, as pair_swap's copy returns pair(int, float), imports it:
    * its struct is defined in that module, and a struct must be complete where a body uses it */
-  for (i = 0; i < *np; i++) {
-    Mod *ms = *msp;
-    size_t j;
-    if (!ms[i].is_inst)
-      continue;
-    for (j = 0; j + 1 < ms[i].ntok; j++) {
-      Buf key = {0};
-      size_t q, depth = 0, a0;
-      int first = 1, nargs = 0;
-      if (ms[i].tok[j].kind != T_ID || !tp(&ms[i].tok[j + 1], '('))
+  {
+    KIdx sidx;
+    memset(&sidx, 0, sizeof sidx);
+    for (i = 0; i < *np; i++)
+      if ((*msp)[i].is_inst && (*msp)[i].ispec)
+        kidx_add(&sidx, (*msp)[i].ispec, i);
+    kidx_sort(&sidx);
+    for (i = 0; i < *np; i++) {
+      Mod *ms = *msp;
+      size_t j;
+      if (!ms[i].is_inst)
         continue;
-      bfmt(&key, "%.*s(", (int)ms[i].tok[j].len, ms[i].tok[j].s);
-      for (q = j + 2, a0 = q; q < ms[i].ntok; q++) {
-        const Tok *t = &ms[i].tok[q];
-        if (t->kind == T_PP)
+      for (j = 0; j + 1 < ms[i].ntok; j++) {
+        Buf key = {0};
+        size_t q, depth = 0, a0;
+        int first = 1, nargs = 0;
+        if (ms[i].tok[j].kind != T_ID || !tp(&ms[i].tok[j + 1], '('))
           continue;
-        if (tp(t, '(') || tp(t, '['))
-          depth++;
-        else if (tp(t, ')') || tp(t, ']')) {
-          if (depth == 0)
-            break;
-          depth--;
+        bfmt(&key, "%.*s(", (int)ms[i].tok[j].len, ms[i].tok[j].s);
+        for (q = j + 2, a0 = q; q < ms[i].ntok; q++) {
+          const Tok *t = &ms[i].tok[q];
+          if (t->kind == T_PP)
+            continue;
+          if (tp(t, '(') || tp(t, '['))
+            depth++;
+          else if (tp(t, ')') || tp(t, ']')) {
+            if (depth == 0)
+              break;
+            depth--;
+          }
+          if (depth == 0 && tp(t, ',')) {
+            bputs(&key, ", ");
+            first = 1;
+            continue;
+          }
+          if (!first)
+            bputc(&key, ' ');
+          bput(&key, t->s, t->len);
+          first = 0;
+          nargs++;
         }
-        if (depth == 0 && tp(t, ',')) {
-          bputs(&key, ", ");
-          first = 1;
-          continue;
+        bputc(&key, ')');
+        bputc(&key, 0);
+        {
+          size_t lo, hi;
+          kidx_range(&sidx, key.p, &lo, &hi);
+          for (q = lo; q < hi; q++) {
+            size_t y = sidx.e[q].v;
+            if (y != i && name_index(ms[i].imp, ms[i].nimp, ms[y].modname, strlen(ms[y].modname)) < 0)
+              PUSH(ms[i].imp, ms[i].nimp, ms[i].cimp, xstrdup(ms[y].modname));
+          }
         }
-        if (!first)
-          bputc(&key, ' ');
-        bput(&key, t->s, t->len);
-        first = 0;
-        nargs++;
+        free(key.p);
+        (void)nargs;
+        (void)a0;
       }
-      bputc(&key, ')');
-      bputc(&key, 0);
-      for (q = 0; q < *np; q++)
-        if (q != i && ms[q].is_inst && ms[q].ispec && !strcmp(ms[q].ispec, key.p) &&
-            name_index(ms[i].imp, ms[i].nimp, ms[q].modname, strlen(ms[q].modname)) < 0)
-          PUSH(ms[i].imp, ms[i].nimp, ms[i].cimp, xstrdup(ms[q].modname));
-      free(key.p);
-      (void)nargs;
-      (void)a0;
-    }
+  }
+    free(sidx.e);
   }
   /* importing a template means importing each of its instances */
-  for (i = 0; i < *np; i++) {
-    Mod *ms = *msp;
-    if (ms[i].npar)
-      continue;
-    expand_names(ms, *np, &ms[i].imp, &ms[i].nimp, &ms[i].cimp);
-    expand_names(ms, *np, &ms[i].exp, &ms[i].nexp, &ms[i].cexp);
+  {
+    ExpIdx ix;
+    memset(&ix, 0, sizeof ix);
+    for (i = 0; i < *np; i++) {
+      const Mod *m = &(*msp)[i];
+      if (m->npar && m->modname) {
+        kidx_add(&ix.tn, m->modname, i);
+        kidx_add(&ix.ow, tmpl_owner(m), i);
+      }
+      if (m->is_inst && m->tmpl)
+        kidx_add(&ix.it, m->tmpl, i);
+    }
+    kidx_sort(&ix.tn);
+    kidx_sort(&ix.ow);
+    kidx_sort(&ix.it);
+    for (i = 0; i < *np; i++) {
+      Mod *ms = *msp;
+      if (ms[i].npar)
+        continue;
+      expand_names(ms, &ms[i].imp, &ms[i].nimp, &ms[i].cimp, &ix);
+      expand_names(ms, &ms[i].exp, &ms[i].nexp, &ms[i].cexp, &ix);
+    }
+    free(ix.tn.e);
+    free(ix.ow.e);
+    free(ix.it.e);
   }
 
   {
