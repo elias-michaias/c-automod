@@ -614,6 +614,7 @@ static size_t g_nxsym, g_cxsym;
  * makes vec(T) the type vec_int). The header declares it in the template's own file only. */
 typedef struct {
   char *tmpl, *name;
+  char *owner; /* the module the template comes with: the own file is the module's */
   size_t narg; /* the template's parameters: the editor's macro takes as many */
   int tag;     /* the template declares its own type as a struct, union, or enum */
 } TDef;
@@ -683,6 +684,7 @@ typedef struct {
   int line;
   size_t off, len;
   char *text;
+  char *kind; /* the head's keyword: struct, union, enum, or typedef */
 } MemDir;
 typedef struct {
   char *path, *rel, *noext, *src;
@@ -727,11 +729,13 @@ typedef struct {
   struct SigT {
     char *name; /* the template's name in the signature, Ordered_t: the module's is its suffix, t */
     size_t npar;
+    char *kind; /* struct, union, enum, or typedef: the module's template is that kind */
   } *sigt;         /* a signature's templates: each one its module must declare */
   size_t nsigt, csigt;
   MemDir *mems;    /* every template member, in the file's order */
   size_t nmems, cmems;
   char *owner;     /* a template: the module it comes with, which is what an import names. NULL: its own name */
+  char *tkind;     /* a template: the head's keyword, as its declaration has it */
   char *towner;    /* an instance: its template's owner, which the gates test */
   char *unit; /* a split module's generated source, which the build compiles in place of path */
   int is_inst; /* generated from a template */
@@ -1742,6 +1746,7 @@ static void add_mem(Mod *m, int line, size_t off, size_t len, char *text) {
   d.off = off;
   d.len = len;
   d.text = text;
+  d.kind = NULL;
   PUSH(m->mems, m->nmems, m->cmems, d);
   m->has_mem = 1;
   if (m->nmems == 1) {
@@ -4334,7 +4339,7 @@ static void detect_template(Mod *m) {
     return;
   for (i = 0; i < n; i++) {
     size_t close = 0, first = 0, nid = 0, pos = 0, j, q;
-    const char *name = NULL;
+    const char *name = NULL, *kind = "typedef";
     size_t nlen = 0;
     if (tis(&t[i], "struct") || tis(&t[i], "union") || tis(&t[i], "enum")) {
       if (i + 2 < n && t[i + 1].kind == T_ID && tp(&t[i + 2], '(') && head_list(t, n, i + 2, &close, &first, &nid) &&
@@ -4342,9 +4347,12 @@ static void detect_template(Mod *m) {
         name = t[i + 1].s;
         nlen = t[i + 1].len;
         pos = i + 1;
+        kind = tis(&t[i], "struct") ? "struct" : tis(&t[i], "union") ? "union" : "enum";
       }
     } else if (tis(&t[i], "typedef")) {
       size_t semi = i, depth = 0, p;
+      if (i + 1 < n && (tis(&t[i + 1], "struct") || tis(&t[i + 1], "union") || tis(&t[i + 1], "enum")))
+        kind = tis(&t[i + 1], "struct") ? "struct" : tis(&t[i + 1], "union") ? "union" : "enum";
       for (semi = i; semi < n; semi++) {
         if (tp(&t[semi], '{'))
           depth++;
@@ -4404,6 +4412,7 @@ static void detect_template(Mod *m) {
           struct SigT st;
           st.name = xstrndup(name, nlen);
           st.npar = cnt;
+          st.kind = xstrdup(kind);
           PUSH(m->sigt, m->nsigt, m->csigt, st);
         }
         free(b.p);
@@ -4424,9 +4433,10 @@ static void detect_template(Mod *m) {
         }
       }
       (void)k2;
-      if (!dup)
+      if (!dup) {
         add_mem(m, t[pos].line, 0, 0, b.p);
-      else
+        m->mems[m->nmems - 1].kind = xstrdup(kind);
+      } else
         free(b.p);
       free(key);
     }
@@ -4587,6 +4597,7 @@ static void split_members_multi(Mod **msp, size_t *np, size_t *cp, const char *r
     tpls[j] = load_text(path, ttext, tl, root);
     tpls[j].aline = src->mems[j].line;
     tpls[j].owner = xstrdup(src->modname);
+    tpls[j].tkind = xstrdup(src->mems[j].kind ? src->mems[j].kind : "");
     if (src->pkg)
       tpls[j].pkg = xstrdup(src->pkg);
   }
@@ -4812,6 +4823,7 @@ static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, c
     nm_tpl = load_text(path, ttext, srclen_t, root);
     nm_tpl.aline = (*msp)[i].mem_line;
     nm_tpl.owner = xstrdup((*msp)[i].modname);
+    nm_tpl.tkind = xstrdup((*msp)[i].mems[0].kind ? (*msp)[i].mems[0].kind : "");
     if ((*msp)[i].pkg) {
       nm_mod.pkg = xstrdup((*msp)[i].pkg);
       nm_tpl.pkg = xstrdup((*msp)[i].pkg);
@@ -4956,6 +4968,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
       if (dn) {
         TDef td;
         td.tmpl = xstrdup((*msp)[i].modname);
+        td.owner = xstrdup(tmpl_owner(&(*msp)[i]));
         td.name = dn;
         td.narg = (*msp)[i].npar;
         td.tag = declares_own_tag(&(*msp)[i]);
@@ -5046,6 +5059,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         if (!nparam) {
           TDef md;
           md.tmpl = xstrdup(ms[i].modname);
+          md.owner = xstrdup(tmpl_owner(&ms[i]));
           md.name = xstrdup(x.name);
           md.narg = 0;
           PUSH(g_mdef, g_nmdef, g_cmdef, md);
@@ -7199,7 +7213,7 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
           size_t u;
           for (u = 0; u < op->nundis; u++)
             bfmt(&ps, "%sA%lu", u ? ", " : "", (unsigned long)u + 1);
-          bfmt(&g_fwd, "#if !CMOD_EQ(CMOD_THIS, %s)\n#define %s_(%s) %s_\n#endif\n", ms[i].tmpl, op->name, ps.p,
+          bfmt(&g_fwd, "#if !CMOD_EQ(CMOD_THIS, %s)\n#define %s_(%s) %s_\n#endif\n", ms[i].towner ? ms[i].towner : ms[i].tmpl, op->name, ps.p,
                op->name);
           free(ps.p);
         }
@@ -7211,7 +7225,7 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
         bfmt(&params, "%sa%lu", a > 1 ? ", " : "", (unsigned long)a);
         bfmt(&args, "%sa%lu", a > 1 ? ", " : "", (unsigned long)a);
       }
-      bfmt(h, "#if !CMOD_EQ(CMOD_THIS, %s)\n#line %d ", ms[i].tmpl, op->line);
+      bfmt(h, "#if !CMOD_EQ(CMOD_THIS, %s)\n#line %d ", ms[i].towner ? ms[i].towner : ms[i].tmpl, op->line);
       put_c_string(h, ms[i].path);
       bfmt(h, "\n");
       if (op->nundis)
@@ -7571,41 +7585,69 @@ static int has_type(const Mod *m, const char *name) {
   return 0;
 }
 
-/* A module that asserts a signature declares each of its templates: the template Ordered_t(T) is the module's
- * IntOrd_t(T), a template of the module with one parameter per the signature's. Runs where the templates are, in
- * the expansion, before they are dropped. */
+/* Module m meets the templates of signature sg: each one, Sig_x(params), is the module's own m_x with the same number of
+ * parameters, which the module declares as a template. epath and eline say where the requirement is made: the assertion,
+ * or the call that applies a functor. */
+static void meet_sig_templates(const Mod *ms, size_t n, const Mod *m, const Mod *sg, const char *epath, int eline) {
+  size_t st;
+  for (st = 0; st < sg->nsigt; st++) {
+    const char *nm = sg->sigt[st].name;
+    size_t sl = strlen(sg->signame), x;
+    Buf req = {0};
+    int found = 0;
+    if (strncmp(nm, sg->signame, sl) || nm[sl] != '_') {
+      char msg[512];
+      snprintf(msg, sizeof msg, "a signature's template is named with the signature's name: %s_...", sg->signame);
+      fail_path(sg->path, 0, msg);
+    }
+    bfmt(&req, "%s_%s", m->modname, nm + sl + 1);
+    for (x = 0; x < n && !found; x++)
+      found = ms[x].npar && ms[x].modname && !strcmp(ms[x].modname, req.p) && !strcmp(tmpl_owner(&ms[x]), m->modname) &&
+              ms[x].npar == sg->sigt[st].npar;
+    if (!found) {
+      char msg[512];
+      snprintf(msg, sizeof msg, "%s does not define the template '%s' (required by %s)", m->modname, req.p,
+               sg->signame);
+      fail_path(epath, eline, msg);
+    }
+    for (x = 0; x < n; x++)
+      if (ms[x].npar && ms[x].modname && !strcmp(ms[x].modname, req.p) && ms[x].tkind && sg->sigt[st].kind &&
+          strcmp(sg->sigt[st].kind, "typedef") && *ms[x].tkind && strcmp(ms[x].tkind, sg->sigt[st].kind)) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "%s is a %s, but %s asks for a %s", req.p, ms[x].tkind, sg->signame,
+                 sg->sigt[st].kind);
+        fail_path(epath, eline, msg);
+      }
+    free(req.p);
+  }
+}
+
+/* The templates a module must declare for the signatures it asserts, and for the functors it is applied to. Runs in
+ * the expansion, where the templates are. */
 static void check_sig_templates(const Mod *ms, size_t n) {
-  size_t i, a, st;
+  size_t i, a, x;
   for (i = 0; i < n; i++) {
     const Mod *m = &ms[i];
     if (m->npar || m->is_inst || !m->modname || m->signame)
       continue;
     for (a = 0; a < m->nsigs; a++) {
       const Mod *sg = find_sig(ms, n, m->sigs[a]);
+      if (sg)
+        meet_sig_templates(ms, n, m, sg, m->path, m->sigline);
+    }
+  }
+  for (i = 0; i < n; i++) {
+    const Mod *f = &ms[i];
+    if (!f->is_inst)
+      continue;
+    for (x = 0; x < f->nfargs; x++) {
+      const Mod *sg = find_sig(ms, n, f->fsigs[x]);
+      size_t y;
       if (!sg)
         continue;
-      for (st = 0; st < sg->nsigt; st++) {
-        const char *nm = sg->sigt[st].name;
-        size_t sl = strlen(sg->signame), x;
-        Buf req = {0};
-        int found = 0;
-        if (strncmp(nm, sg->signame, sl) || nm[sl] != '_') {
-          char msg[512];
-          snprintf(msg, sizeof msg, "a signature's template is named with the signature's name: %s_...", sg->signame);
-          fail_path(sg->path, 0, msg);
-        }
-        bfmt(&req, "%s_%s", m->modname, nm + sl + 1);
-        for (x = 0; x < n && !found; x++)
-          found = ms[x].npar && ms[x].modname && !strcmp(ms[x].modname, req.p) &&
-                  !strcmp(tmpl_owner(&ms[x]), m->modname) && ms[x].npar == sg->sigt[st].npar;
-        if (!found) {
-          char msg[512];
-          snprintf(msg, sizeof msg, "%s does not define the template '%s' (required by %s)", m->modname, req.p,
-                   sg->signame);
-          fail_path(m->path, m->sigline, msg);
-        }
-        free(req.p);
-      }
+      for (y = 0; y < n; y++)
+        if (!ms[y].npar && !ms[y].is_inst && ms[y].modname && !strcmp(ms[y].modname, f->fargs[x]))
+          meet_sig_templates(ms, n, &ms[y], sg, f->callpath, f->callline);
     }
   }
 }
@@ -17699,7 +17741,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
     for (td = 0; td < g_ntdef; td++) {
       size_t a;
       bfmt(&h, "#define CMOD_EQ__%s_%s 1\n#if !defined(CMOD_IS_UNIT) && CMOD_EQ(CMOD_THIS, %s)\n",
-           g_tdef[td].tmpl, g_tdef[td].tmpl, g_tdef[td].tmpl);
+           g_tdef[td].tmpl, g_tdef[td].tmpl, g_tdef[td].owner);
       if (g_tdef[td].tag)
         bfmt(&h, "typedef struct %s %s;\n", g_tdef[td].name, g_tdef[td].name);
       /* in the template's own file each parameter is its default, so the template's macro names
@@ -17715,7 +17757,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
       /* a manual function's (U) is not its parameter list: the macro drops it; a plain operation's
        * parameters are its own, so the macro keeps them */
       /* only in the template's own file: a unit of the same module, in a unity group, must not see it */
-      bfmt(&h, "#if !defined(CMOD_IS_UNIT) && CMOD_EQ(CMOD_THIS, %s)\n#undef %s\n", g_mdef[md].tmpl, g_mdef[md].name);
+      bfmt(&h, "#if !defined(CMOD_IS_UNIT) && CMOD_EQ(CMOD_THIS, %s)\n#undef %s\n", g_mdef[md].owner, g_mdef[md].name);
       if (g_mdef[md].narg)
         bfmt(&h, "#define %s(...) %s(__VA_ARGS__)\n", g_mdef[md].name, g_mdef[md].name);
       else

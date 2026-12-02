@@ -17,4 +17,6 @@ def run(p):
     p.check(p.output('demo').strip() == '5', 'the program should print 5')
     r = harness.Project(harness.case('sig_template', 'bad'), 'sig-template-refused')
     r.hub('container.c', 'plain.c', ok=False, msg="plain does not define the template 'plain_box' (required by Container)")
-    p.note('a module that asserts a signature with a template needs the template by the suffix rule')
+    k = harness.Project(harness.case('sig_template', 'bad'), 'sig-template-kind')
+    k.hub('container.c', 'ubox.c', ok=False, msg='ubox_box is a union, but Container asks for a struct')
+    p.note('a module that asserts a signature with a template needs the template by the suffix rule, of its kind')
