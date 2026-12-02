@@ -113,11 +113,11 @@ int app_dispatch(int *r) {
     r[10] = list_len_(l);
     found = list_find_(l, is_big);
     r[11] = option_unwrap_or_(&found, -1);
-    none = list_find(int)(l, is_huge);
+    none = list_find_(l, is_huge);
     r[12] = option_unwrap_or_(&none, -1);
     halved = option_and_then(int, int)(&found, half_even);
     r[13] = option_unwrap_or_(&halved, -1);
-    from = result_from_option(int, parse_err_t)(&none, PARSE_EMPTY);
+    from = result_from_option_(&none, (parse_err_t)PARSE_EMPTY);
     r[14] = (int)from.as.err;
     r[15] = result_unwrap_or_(&from, 99);
     doubled = option_map_(&found, twice);
