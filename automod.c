@@ -4789,6 +4789,8 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
                     PUSH(cm.imp, cm.nimp, cm.cimp, xstrdup(req[cr].name));
                 cm.sigline = tm->sigline;
                 PUSH(*msp, *np, *cp, cm);
+                /* the push may have moved the modules: the template is read again from its index */
+                tm = &(*msp)[req[q].tmpl];
               }
             }
           }
@@ -4883,6 +4885,53 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
   }
 
   check_exports(*msp, *np);
+  /* an instance whose text names another instance, as pair_swap's copy returns pair(int, float), imports it:
+   * its struct is defined in that module, and a struct must be complete where a body uses it */
+  for (i = 0; i < *np; i++) {
+    Mod *ms = *msp;
+    size_t j;
+    if (!ms[i].is_inst)
+      continue;
+    for (j = 0; j + 1 < ms[i].ntok; j++) {
+      Buf key = {0};
+      size_t q, depth = 0, a0;
+      int first = 1, nargs = 0;
+      if (ms[i].tok[j].kind != T_ID || !tp(&ms[i].tok[j + 1], '('))
+        continue;
+      bfmt(&key, "%.*s(", (int)ms[i].tok[j].len, ms[i].tok[j].s);
+      for (q = j + 2, a0 = q; q < ms[i].ntok; q++) {
+        const Tok *t = &ms[i].tok[q];
+        if (t->kind == T_PP)
+          continue;
+        if (tp(t, '(') || tp(t, '['))
+          depth++;
+        else if (tp(t, ')') || tp(t, ']')) {
+          if (depth == 0)
+            break;
+          depth--;
+        }
+        if (depth == 0 && tp(t, ',')) {
+          bputs(&key, ", ");
+          first = 1;
+          continue;
+        }
+        if (!first)
+          bputc(&key, ' ');
+        bput(&key, t->s, t->len);
+        first = 0;
+        nargs++;
+      }
+      bputc(&key, ')');
+      bputc(&key, 0);
+      for (q = 0; q < *np; q++)
+        if (q != i && ms[q].is_inst && ms[q].ispec && !strcmp(ms[q].ispec, key.p) &&
+            name_index(ms[i].imp, ms[i].nimp, ms[q].modname, strlen(ms[q].modname)) < 0)
+          PUSH(ms[i].imp, ms[i].nimp, ms[i].cimp, xstrdup(ms[q].modname));
+      free(key.p);
+      (void)nargs;
+      (void)a0;
+    }
+  }
   /* importing a template means importing each of its instances */
   for (i = 0; i < *np; i++) {
     Mod *ms = *msp;
@@ -6141,7 +6190,8 @@ static long tuple_instance(const Mod *ms, size_t n, const char *tmpl, const Op *
 
 static void emit_dispatch(Buf *h, const Mod *ms, size_t n, size_t first) {
   size_t i, j, k;
-  if (g_dispatch == DISP_OFF)
+  /* the types pass's header has the configuration's macros, but no dispatch symbols: the types are read from calls */
+  if (g_dispatch == DISP_OFF || g_infer == 2)
     return;
   bputs(h, "extern int automod_no_instance;\n");
   for (i = first; i < n; i++) {
@@ -11206,6 +11256,9 @@ static ta_Ex *ta_ex_postfix_rest(ta_P *p, ta_Ex *e) {
       while (!ta_isp(p, ")")) {
         ta_Tok *at0 = ta_pk(p);
         ta_Ex *a = fn->vastart && i == 1 ? ta_ex_assign(p) : ta_rv(ta_ex_assign(p));
+        /* the argument's own type: a call to a function without a prototype promotes it, and the call rows
+         * read the type before that, as the hub's dispatch symbols take it */
+        ta_Type *raw = a->t;
         if (i < fn->np && fn->proto) {
           ta_Type *pt = ta_unq(fn->params[i]);
           if (pt->kind == ta_K_ARR)
@@ -11221,7 +11274,7 @@ static ta_Ex *ta_ex_postfix_rest(ta_P *p, ta_Ex *e) {
         else if (ta_is_integer(a->t))
           a = ta_convert(a, ta_promote(a->t));
         if (named)
-          ta_call_arg_row(at0, named->text, i, a->t);
+          ta_call_arg_row(at0, named->text, i, raw);
         i++;
         if (ta_isp(p, ","))
           ta_adv(p);
@@ -15406,7 +15459,6 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   if (g_infer == 1) {
     /* the types pass's child: the header it types from has no dispatch symbols, and no fragments */
     g_infer = 2;
-    g_dispatch = DISP_OFF;
     g_fragments = FRAG_OFF;
     g_templates = TPL_INLINE;
     infer_run(ms, n, autodir, g_tuples_out);
