@@ -11,7 +11,7 @@ def run(p):
     for mode, conf in [('c11', 'out=mod.h\ndispatch=c11\n'), ('builtin', 'out=mod.h\ndispatch=builtin\n')]:
         std = '-std=gnu99' if mode == 'builtin' else '-std=gnu11'
         p.write('automod.conf', conf)
-        for f in MODULES:
+        for f in ['data.c', 'app.c', 'run.c']:
             p.write(f, harness.case('auto_type', f).read_text())
         for f in ['option.c', 'vec.c', 'stats.c']:
             p.write(f, harness.case('generic_compose', f).read_text())
