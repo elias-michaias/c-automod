@@ -3,9 +3,11 @@
 vec(T) has vec_first and vec_sum, and each reads its element through a dispatch symbol (option_some_,
 vec_get_), so the generic body infers T from the data. stats(T) imports vec and option, and calls their dispatch
 symbols (vec_sum_, option_unwrap_or_, vec_first_) from its own body, so a call of a stats function composes three
-generic functions across two modules. app.c names each instance once, by an explicit call, and then calls the same
-functions through their dispatch symbols, where the type comes from the argument. The explicit and the dispatch
-results must agree, and both must equal the values worked out by hand.
+generic functions across two modules.
+
+The program names only the vec and option types. stats(int) is never named: the dispatch calls to stats_first_or_
+and stats_mean_ make it, from the argument types the types pass reads. One call names stats_first_or(int) to show
+the same instance. The results must agree, and must equal the values worked out by hand.
 
 The dispatch mode is c11 or builtin: with dispatch=off the program's dispatch calls don't exist.
 """
@@ -43,3 +45,52 @@ def run(p):
             p.check(got == EXPECT, f'{mode} in the order {" ".join(order[:3])} ...: the program should print '
                     f'"{EXPECT}", got "{got}"')
             p.note(f'{mode} in the order {" ".join(order[:3])} ...: {EXPECT}')
+
+
+# A program that names only vec(int): stats(int) and option(int) come from the dispatch calls' argument types
+ONLY = '''#define module only
+#define import (vec, stats)
+#include "mod.h"
+int only_run(int *out) {
+    struct vec(int) v = {0, 0, 0};
+    int i, xs[4] = {5, 2, 9, 4};
+    for (i = 0; i < 4; i++)
+        vec_push_(&v, xs[i]);
+    out[0] = stats_first_or_(&v, -1);
+    out[1] = (int)(stats_mean_(&v) * 4);
+    return 2;
+}
+'''
+ONLY_RUN = '''#define module only_main
+#define import (only)
+#include "mod.h"
+#include <stdio.h>
+int main(void) {
+    int out[2];
+    only_run(out);
+    printf("%d %d\\n", out[0], out[1]);
+    return 0;
+}
+'''
+
+
+def run_only(p):
+    p.write('automod.conf', 'out=mod.h\ndispatch=c11\n')
+    for f in ['option.c', 'vec.c', 'stats.c']:
+        p.write(f, harness.case('generic_compose', f).read_text())
+    p.write('only.c', ONLY)
+    p.write('only_main.c', ONLY_RUN)
+    p.hub('option.c', 'vec.c', 'stats.c', 'only.c', 'only_main.c')
+    p.check('stats_int_first_or' in p.read('mod.h'), 'the dispatch calls should make stats(int)')
+    for f in ['only.c', 'only_main.c']:
+        p.cc('-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.', '-c', f, '-o', f[:-2] + '.o')
+    p.link('only_demo', ['only.o', 'only_main.o'])
+    got = p.output('only_demo')
+    p.check(got == '5 20', f'the dispatch-only program should print "5 20", got "{got}"')
+    p.note('dispatch-only: stats(int) made by the dispatch calls alone, prints 5 20')
+
+
+_run_all = run
+def run(p):
+    _run_all(p)
+    run_only(p)

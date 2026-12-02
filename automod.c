@@ -554,6 +554,28 @@ static size_t g_ndn, g_cdn;
 
 #if !defined(_WIN32)
 static const char *g_tuples_path; /* the types pass's tuples, read as explicit tuples */
+/* A template instance that a dispatch call needs, found from the call's argument types: the types pass writes it,
+ * and the parent makes it as if the calling file had named it. */
+typedef struct {
+  char *tmpl, *file;
+  char **args;
+  size_t nargs, cargs;
+  int line;
+} InstReq;
+static InstReq *g_ireq;
+static size_t g_nireq, g_cireq;
+/* a template's function that dispatches, as the types pass needs it: the templates are dropped after the
+ * expansion, so their functions are kept here */
+typedef struct {
+  char *tmpl, *name, *text;
+  char **par;
+  size_t npar;
+  int *dpos;
+  size_t ndpos;
+} DFn;
+static DFn *g_dfn;
+static size_t g_ndfn, g_cdfn;
+
 static char *g_tuples_out;        /* in the types pass's child: where it writes them */
 static int g_infer;              /* 1 in the types pass's child, 2 while it writes the header it types from */
 #endif
@@ -3641,6 +3663,33 @@ static void find_uses(const Mod *m, const Mod *ms, size_t n, Use **uv, size_t *n
 }
 
 
+/* The instances the types pass asked for in this file, as uses: the file is as if it had named them */
+static void add_inst_uses(const Mod *m, const Mod *ms, size_t n, Use **uv, size_t *nu, size_t *cu) {
+  size_t r, a, t;
+  for (r = 0; r < g_nireq; r++) {
+    Use u;
+    Buf nb = {0};
+    if (strcmp(g_ireq[r].file, m->path))
+      continue;
+    for (t = 0; t < n; t++)
+      if (ms[t].npar && ms[t].modname && !strcmp(ms[t].modname, g_ireq[r].tmpl))
+        break;
+    if (t >= n)
+      continue;
+    memset(&u, 0, sizeof u);
+    u.tmpl = (long)t;
+    u.line = g_ireq[r].line;
+    bputs(&nb, ms[t].modname);
+    for (a = 0; a < g_ireq[r].nargs; a++) {
+      PUSH(u.arg, u.narg, u.carg, xstrdup(g_ireq[r].args[a]));
+      bputc(&nb, '_');
+      bputs(&nb, g_ireq[r].args[a]);
+    }
+    u.name = nb.p;
+    PUSH(*uv, *nu, *cu, u);
+  }
+}
+
 static void reject_templates(const Mod *ms, size_t n) {
   size_t i;
   for (i = 0; i < n; i++)
@@ -3834,6 +3883,22 @@ static void load_tuples(const char *path, const Mod *ms, size_t n) {
         break;
       *tab = 0;
       f[k++] = tab + 1;
+    }
+    if (k == 5 && !strcmp(f[0], "@inst")) {
+      InstReq rq;
+      char *q = f[2];
+      rq.tmpl = xstrdup(f[1]);
+      rq.file = xstrdup(f[3]);
+      rq.args = NULL;
+      rq.nargs = rq.cargs = 0;
+      rq.line = atoi(f[4]);
+      while (*q) {
+        char *c = strchr(q, ',');
+        size_t l = c ? (size_t)(c - q) : strlen(q);
+        PUSH(rq.args, rq.nargs, rq.cargs, xstrndup(q, l));
+        q = c ? c + 1 : q + l;
+      }
+      PUSH(g_ireq, g_nireq, g_cireq, rq);
     }
     if (k == 6) {
       char **args = NULL;
@@ -4634,6 +4699,22 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           bfmt(mb, "##%s\n", x.name + strlen(ms[i].modname));
           if (name_index(ms[i].decl, ms[i].ndecl, x.name, strlen(x.name)) < 0)
             PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(x.name));
+          if (t.it[j].ndpos && !t.it[j].nundis && t.it[j].text && t.it[j].eoff > t.it[j].soff) {
+            DFn d;
+            size_t q2;
+            d.tmpl = xstrdup(ms[i].modname);
+            d.name = xstrdup(t.it[j].name);
+            /* the template's own text, with its parameters: the item's text has the private defaults applied */
+            d.text = xstrndup(t.src + t.it[j].soff, t.it[j].eoff - t.it[j].soff);
+            d.npar = ms[i].npar;
+            d.par = xrealloc(NULL, (d.npar ? d.npar : 1) * sizeof *d.par);
+            for (q2 = 0; q2 < d.npar; q2++)
+              d.par[q2] = xstrdup(ms[i].par[q2]);
+            d.ndpos = t.it[j].ndpos;
+            d.dpos = xrealloc(NULL, d.ndpos * sizeof *d.dpos);
+            memcpy(d.dpos, t.it[j].dpos, d.ndpos * sizeof *d.dpos);
+            PUSH(g_dfn, g_ndfn, g_cdfn, d);
+          }
           if (t.it[j].ndpos || t.it[j].nundis) {
             Op op;
             op.name = xstrdup(t.it[j].name);
@@ -4821,6 +4902,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         if (ms[i].npar)
           continue;
         find_uses(&ms[i], ms, *np, &uv, &nu, &cu);
+        add_inst_uses(&ms[i], ms, *np, &uv, &nu, &cu);
         if (!nu)
           continue;
         for (u = 0; u < nu; u++) {
@@ -15631,6 +15713,201 @@ static void write_tuples(const char *path, const MItem *mi, TupT *tup, size_t nt
   free(b.p);
 }
 
+/* The base of a C type as the analyzer spells it: "const struct vec_int *" is vec_int, "int" is int. NULL if the
+ * type isn't one identifier with pointers, such as "unsigned long". */
+static char *ctype_base(const char *s) {
+  const char *p = s, *e;
+  Buf b = {0};
+  if (!strncmp(p, "const ", 6))
+    p += 6;
+  if (!strncmp(p, "struct ", 7))
+    p += 7;
+  for (e = p; *e && *e != ' ' && *e != '*'; e++)
+    ;
+  if (e == p)
+    return NULL;
+  for (; p < e; p++)
+    bputc(&b, *p);
+  for (p = e; *p; p++)
+    if (*p != ' ' && *p != '*') {
+      free(b.p);
+      return NULL;
+    }
+  bputc(&b, 0);
+  return b.p;
+}
+
+static int instance_exists(const Mod *ms, size_t n, const char *tmpl, char **args, size_t na) {
+  char *key = call_key(tmpl, args, na);
+  size_t i;
+  int found = 0;
+  for (i = 0; i < n && !found; i++)
+    if (ms[i].is_inst && ms[i].ispec && !strcmp(ms[i].ispec, key))
+      found = 1;
+  free(key);
+  return found;
+}
+
+/* A dispatch call to a template's function, with the argument types args: the template's instance that the
+ * owner arguments name, if the call doesn't already reach an instance. Each owner argument is read from a
+ * parameter that names it: a value of type T gives T's type, and a parameter of another template's instance,
+ * struct vec(T), gives the arguments of the instance the argument's type is. */
+static void request_instance(const Mod *ms, size_t n, const char *callee, char **args, size_t na,
+                             const char *file, int line) {
+  size_t t;
+  for (t = 0; t < g_ndfn; t++) {
+    const DFn *it = &g_dfn[t];
+    {
+      size_t cnt = 0, i, k, depth = 0, np = 0, nps = 0, npe = 0, cps = 0, cpe = 0, pstart, d, q, own_n = it->npar;
+      size_t *ps = NULL, *pe = NULL;
+      Tok *tk;
+      char **own;
+      int *known;
+      int ok = 1;
+      if (!dispatch_is(it->name, callee))
+        continue;
+      tk = lex(it->text, strlen(it->text), &cnt);
+      /* NAME(T)(params): the head's group, then the parameter list */
+      for (i = 0; i + 1 < cnt; i++)
+        if (tk[i].kind == T_ID && tk[i].len == strlen(it->name) && !memcmp(tk[i].s, it->name, tk[i].len) &&
+            tp(&tk[i + 1], '('))
+          break;
+      if (i + 1 >= cnt)
+        goto next;
+      for (k = i + 1; k < cnt; k++) {
+        if (tp(&tk[k], '('))
+          depth++;
+        else if (tp(&tk[k], ')') && --depth == 0)
+          break;
+      }
+      if (k + 1 >= cnt || !tp(&tk[k + 1], '('))
+        goto next;
+      pstart = k + 2;
+      depth = 0;
+      for (i = pstart; i < cnt; i++) {
+        if (tp(&tk[i], '('))
+          depth++;
+        else if (tp(&tk[i], ')') && depth > 0)
+          depth--;
+        else if ((tp(&tk[i], ')') && depth == 0) || (depth == 0 && tp(&tk[i], ','))) {
+          PUSH(ps, nps, cps, pstart);
+          PUSH(pe, npe, cpe, i);
+          pstart = i + 1;
+          if (tp(&tk[i], ')'))
+            break;
+        }
+      }
+      np = nps;
+      own = xrealloc(NULL, own_n * sizeof *own);
+      known = xrealloc(NULL, own_n * sizeof *known);
+      for (q = 0; q < own_n; q++) {
+        own[q] = NULL;
+        known[q] = 0;
+      }
+      for (d = 0; d < it->ndpos && ok; d++) {
+        size_t p2 = (size_t)it->dpos[d], a;
+        if (p2 >= np || p2 >= na || pe[p2] <= ps[p2])
+          continue;
+        a = ps[p2];
+        if (a < pe[p2] && tis(&tk[a], "const"))
+          a++;
+        if (a + 1 < pe[p2] && tis(&tk[a], "struct") && tk[a + 1].kind == T_ID) {
+          /* struct X(a, b) names another template's instance: the argument's type is that instance */
+          char *ctype = ctype_base(args[p2]);
+          size_t xi, nx = 0, ap = a + 3, cxa = 0;
+          char **xa = NULL;
+          long xs = -1;
+          if (!ctype || ap - 1 >= pe[p2] || !tp(&tk[a + 2], '(')) {
+            free(ctype);
+            ok = 0;
+            break;
+          }
+          for (; ap < pe[p2] && !tp(&tk[ap], ')'); ap++) {
+            if (tp(&tk[ap], ','))
+              continue;
+            if (tk[ap].kind != T_ID) {
+              ok = 0;
+              break;
+            }
+            PUSH(xa, nx, cxa, xstrndup(tk[ap].s, tk[ap].len));
+          }
+          for (xi = 0; xi < n && ok && xs < 0; xi++)
+            if (ms[xi].is_inst && ms[xi].tmpl && strlen(ms[xi].tmpl) == tk[a + 1].len &&
+                !memcmp(ms[xi].tmpl, tk[a + 1].s, tk[a + 1].len) && !strcmp(ms[xi].modname, ctype) &&
+                ms[xi].ntargs == nx)
+              xs = (long)xi;
+          if (xs < 0)
+            ok = 0;
+          for (q = 0; ok && q < nx; q++) {
+            long pi = name_index(it->par, it->npar, xa[q], strlen(xa[q]));
+            if (pi >= 0 && !known[pi]) {
+              own[pi] = xstrdup(ms[xs].targs[q]);
+              known[pi] = 1;
+            }
+          }
+          free(ctype);
+        } else {
+          /* a value of the template's type, T or T *, names T by its own type */
+          size_t a2;
+          long pi = -1;
+          for (a2 = ps[p2]; a2 < pe[p2]; a2++)
+            if (tk[a2].kind == T_ID && (pi = name_index(it->par, it->npar, tk[a2].s, tk[a2].len)) >= 0)
+              break;
+          if (pi >= 0 && !known[pi]) {
+            own[pi] = ctype_base(args[p2]);
+            known[pi] = own[pi] != NULL;
+          }
+        }
+      }
+      for (q = 0; q < own_n && ok; q++)
+        if (!known[q])
+          ok = 0;
+      if (ok && !instance_exists(ms, n, it->tmpl, own, own_n)) {
+        size_t r;
+        int dup = 0;
+        for (r = 0; r < g_nireq && !dup; r++) {
+          size_t x2;
+          dup = !strcmp(g_ireq[r].tmpl, it->tmpl) && !strcmp(g_ireq[r].file, file) &&
+                g_ireq[r].nargs == own_n;
+          for (x2 = 0; dup && x2 < own_n; x2++)
+            dup = !strcmp(g_ireq[r].args[x2], own[x2]);
+        }
+        if (!dup) {
+          InstReq rq;
+          rq.tmpl = xstrdup(it->tmpl);
+          rq.file = xstrdup(file);
+          rq.args = own;
+          rq.nargs = rq.cargs = own_n;
+          rq.line = line;
+          PUSH(g_ireq, g_nireq, g_cireq, rq);
+        }
+      }
+      free(ps);
+      free(pe);
+      free(known);
+      free(tk);
+      return;
+    next:
+      free(tk);
+    }
+  }
+}
+
+/* The requests, appended to the tuples: one "@inst" line each, read by the parent */
+static void write_inst_requests(const char *path) {
+  FILE *f = fopen(path, "a");
+  size_t r, a;
+  if (!f)
+    return;
+  for (r = 0; r < g_nireq; r++) {
+    fprintf(f, "@inst\t%s\t", g_ireq[r].tmpl);
+    for (a = 0; a < g_ireq[r].nargs; a++)
+      fprintf(f, "%s%s", a ? "," : "", g_ireq[r].args[a]);
+    fprintf(f, "\t%s\t%d\n", g_ireq[r].file, g_ireq[r].line);
+  }
+  fclose(f);
+}
+
 /* the types pass: runs in the child. Writes the tuples to tpath, or fails at a call it can't type */
 static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
   Buf dirb = {0}, hdr = {0}, body = {0}, imports = {0};
@@ -15759,6 +16036,7 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
           if (dispatch_is(g_mi[mx].name, cr[x].callee))
             isman = 1;
         if (!isman) {
+          request_instance(ms, n, cr[x].callee, args, na, ms[k].path, cr[x].line);
           free(args);
           x = y;
           continue;
@@ -15860,6 +16138,7 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
       if (f)
         fclose(f);
     }
+    write_inst_requests(tpath);
   }
 }
 #endif
