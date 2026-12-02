@@ -600,11 +600,6 @@ typedef struct {
   int dpos; /* the parameter whose type is the template: it selects the instance; -1 if none */
 } Op;
 typedef struct {
-  char *mod, *sym; /* from "#define pick (mod.sym)": one public symbol of a module */
-  int line;
-  int tmpl; /* the module has a template: its symbols are the template's, not picked */
-} Pick;
-typedef struct {
   char *path, *rel, *noext, *src;
   size_t srclen;
   Item *it;
@@ -626,8 +621,6 @@ typedef struct {
   char **pkimp, **pkexp; /* package(NAME) in an import or export list */
   size_t npkimp, cpkimp, npkexp, cpkexp;
   int pkline;
-  Pick *pk; /* from "#define pick (mod.sym, ...)" */
-  size_t npk, cpk;
   Alias *al;
   size_t nal, cal; /* scalar typedefs expanded in --typedefs=expand */
   char *fid; /* from "#define fileid <name>" */
@@ -1551,62 +1544,16 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
           PUSH(m->pkimp, m->npkimp, m->cpkimp, pkg_arg(m, k->line, &r, e));
         } else if (r > s2) {
           char *nm = xstrndup(s2, (size_t)(r - s2));
-          if (r + 1 < e && r[0] == ':' && r[1] == ':') {
-            r += 2;
-            while (r < e && (*r == ' ' || *r == '\t'))
-              r++;
-            if (r < e && *r == '*') {
-              r++;
-              PUSH(m->imp, m->nimp, m->cimp, nm);
-            } else if (r < e && *r == '{') {
-              size_t cnt = 0;
-              r++;
-              while (r < e && *r != '}') {
-                const char *s3;
-                Pick pk;
-                r = dir_skip(r, e, 1);
-                s3 = r;
-                while (r < e && idchar((unsigned char)*r))
-                  r++;
-                if (r == s3) {
-                  if (r < e && *r != '}' && *r != ')')
-                    fail_at(m, k->line, "import: a {} group holds names, as in vec::{push, pop}");
-                  break;
-                }
-                pk.mod = xstrdup(nm);
-                pk.sym = xstrndup(s3, (size_t)(r - s3));
-                pk.line = k->line;
-                pk.tmpl = 0;
-                PUSH(m->pk, m->npk, m->cpk, pk);
-                cnt++;
-              }
-              if (r >= e || *r != '}')
-                fail_at(m, k->line, "import: a {} group is not closed");
-              if (!cnt)
-                fail_at(m, k->line, "import: {} needs a name");
-              r++;
-              free(nm);
-            } else {
-              const char *s3 = r;
-              Pick pk;
-              while (r < e && idchar((unsigned char)*r))
-                r++;
-              if (r == s3)
-                fail_at(m, k->line, "import: after :: write *, a name, or {names}");
-              pk.mod = nm;
-              pk.sym = xstrndup(s3, (size_t)(r - s3));
-              pk.line = k->line;
-              pk.tmpl = 0;
-              PUSH(m->pk, m->npk, m->cpk, pk);
-            }
-          } else
-            PUSH(m->imp, m->nimp, m->cimp, nm);
+          PUSH(m->imp, m->nimp, m->cimp, nm);
         } else if (r < e && *r != ')') {
+          char msg[160];
           no_dots(m, k->line, r, e);
           if (*r == '(')
             fail_at(m, k->line, "import takes module names: an instance needs no import, "
                               "write vec(int) where you use it");
-          r++;
+          snprintf(msg, sizeof msg, "import takes module names, as in #define import (vec, math): "
+                                    "found '%c'; a symbol isn't imported by name", *r);
+          fail_at(m, k->line, msg);
         }
       }
       if (m->nimp > CMOD_IMPORT_MAX)
@@ -3496,70 +3443,6 @@ static void expand_names(Mod *ms, size_t n, char ***lp, size_t *np, size_t *cp) 
   *cp = cni;
 }
 
-static int item_names(const Item *it, const char *sym);
-
-/* A pick of a template: the template is a type, and comes whole with its import, not by symbol. */
-static void check_pick_templates(Mod *ms, size_t n) {
-  size_t i, k, x;
-  for (i = 0; i < n; i++)
-    for (k = 0; k < ms[i].npk; k++) {
-      Pick *pk = &ms[i].pk[k];
-      int plain = 0, tmpl = 0;
-      for (x = 0; x < n; x++) {
-        if (!ms[x].modname || strcmp(ms[x].modname, pk->mod))
-          continue;
-        if (ms[x].npar || ms[x].is_inst)
-          tmpl = 1;
-        else
-          plain = 1;
-      }
-      pk->tmpl = tmpl;
-      if (tmpl && !plain)
-        fail_at(&ms[i], pk->line, "import: a template comes whole, #define import (name), not ::symbol");
-    }
-}
-
-/* A pick names a public symbol of a plain module. */
-static void check_picks(const Mod *ms, size_t n) {
-  size_t i, k, x, j;
-  for (i = 0; i < n; i++) {
-    const Mod *m = &ms[i];
-    for (k = 0; k < m->npk; k++) {
-      const Pick *pk = &m->pk[k];
-      int plain = 0, found = 0;
-      char msg[256];
-      for (x = 0; x < n; x++) {
-        if (!ms[x].modname || strcmp(ms[x].modname, pk->mod))
-          continue;
-        if (ms[x].npar || ms[x].is_inst)
-          continue;
-        plain = 1;
-        for (j = 0; j < ms[x].nit; j++) {
-          const Item *it = &ms[x].it[j];
-          if (it->priv || it->kind != I_BODY)
-            continue;
-          if ((it->name && !strcmp(it->name, pk->sym)) || (it->def1 && !strcmp(it->def1, pk->sym)) ||
-              (it->def2 && !strcmp(it->def2, pk->sym)))
-            found = 1;
-        }
-      }
-      if (!plain) {
-        snprintf(msg, sizeof msg, "import: no module %s", pk->mod);
-        fail_at(m, pk->line, msg);
-      }
-      if (!found && pk->tmpl) {
-        snprintf(msg, sizeof msg, "import: %s.%s is a template's: import the template whole, "
-                                  "#define import (%s)", pk->mod, pk->sym, pk->mod);
-        fail_at(m, pk->line, msg);
-      }
-      if (!found) {
-        snprintf(msg, sizeof msg, "import: module %s has no public symbol %s", pk->mod, pk->sym);
-        fail_at(m, pk->line, msg);
-      }
-    }
-  }
-}
-
 /* An export must be one of the module's imports, or a functor instance the module applies
  * itself, and only a module exports: not a template (import it where it's used) and not a
  * signature. Runs after the instances are made, so an applied name is one of them. */
@@ -4889,7 +4772,6 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
     }
   }
   check_exports(*msp, *np);
-  check_pick_templates(*msp, *np);
   /* importing a template means importing each of its instances */
   for (i = 0; i < *np; i++) {
     Mod *ms = *msp;
@@ -5543,94 +5425,8 @@ static void emit_param_names(Buf *pub, const Mod *m, const Mod *ms, size_t n) {
     bputs(pub, "#endif\n");
 }
 
-/* The symbols picked from module M, each once, by any importer in ms. */
-static const char **pick_syms(const Mod *ms, size_t n, const char *M, size_t *cnt) {
-  const char **ps = NULL;
-  size_t i, k, c = 0;
-  *cnt = 0;
-  for (i = 0; i < n; i++)
-    for (k = 0; k < ms[i].npk; k++) {
-      size_t q;
-      int dup = 0;
-      if (strcmp(ms[i].pk[k].mod, M))
-        continue;
-      for (q = 0; q < *cnt; q++)
-        if (!strcmp(ps[q], ms[i].pk[k].sym))
-          dup = 1;
-      if (!dup)
-        PUSH(ps, *cnt, c, ms[i].pk[k].sym);
-    }
-  return ps;
-}
-
-/* Whether a public declaration names the symbol, as its function, its tag, or its typedef. */
-static int item_names(const Item *it, const char *sym) {
-  return (it->name && !strcmp(it->name, sym)) || (it->def1 && !strcmp(it->def1, sym)) ||
-         (it->def2 && !strcmp(it->def2, sym));
-}
-
-/* For a module with picks: the gate of each declaration of lo..hi (index base[f - lo] + i), as
- * "defined(CMOD_ALL_M) || defined(CMOD_PICK_M_s)...": the whole module, or a pick whose closure
- * includes it. The closure follows the names a declaration mentions, through the module's public
- * declarations. Macros and includes are not gated: they come with any pick of the module. */
-static char **pick_gates(const Mod *ms, size_t lo, size_t hi, const char *const *ps, size_t nps,
-                         size_t *base) {
-  const char *mod = ms[lo].modname;
-  const Item **FI;
-  char *reach, **cg;
-  size_t f, i, T = 0, s, a, b;
-  for (f = lo; f < hi; f++) {
-    base[f - lo] = T;
-    T += ms[f].nit;
-  }
-  FI = xrealloc(NULL, (T ? T : 1) * sizeof *FI);
-  for (f = lo; f < hi; f++)
-    for (i = 0; i < ms[f].nit; i++)
-      FI[base[f - lo] + i] = &ms[f].it[i];
-  reach = calloc((nps ? nps : 1) * (T ? T : 1), 1);
-  cg = calloc(T ? T : 1, sizeof *cg);
-  if (!reach || !cg)
-    die("out of memory", NULL);
-  for (s = 0; s < nps; s++) {
-    char *R = reach + s * T;
-    int changed = 1;
-    for (a = 0; a < T; a++)
-      if (FI[a]->kind == I_BODY && !FI[a]->priv && item_names(FI[a], ps[s]))
-        R[a] = 1;
-    while (changed) {
-      changed = 0;
-      for (a = 0; a < T; a++) {
-        if (!R[a])
-          continue;
-        for (b = 0; b < T; b++) {
-          const Item *bt = FI[b];
-          if (R[b] || bt->kind != I_BODY || bt->priv)
-            continue;
-          if ((bt->name && text_mentions(FI[a]->text, strlen(FI[a]->text), bt->name)) ||
-              (bt->def1 && text_mentions(FI[a]->text, strlen(FI[a]->text), bt->def1)) ||
-              (bt->def2 && text_mentions(FI[a]->text, strlen(FI[a]->text), bt->def2))) {
-            R[b] = 1;
-            changed = 1;
-          }
-        }
-      }
-    }
-  }
-  for (a = 0; a < T; a++) {
-    Buf g = {0};
-    bfmt(&g, "defined(CMOD_ALL_%s)", mod);
-    for (s = 0; s < nps; s++)
-      if (reach[s * T + a])
-        bfmt(&g, " || defined(CMOD_PICK_%s_%s)", mod, ps[s]);
-    cg[a] = g.p;
-  }
-  free(FI);
-  free(reach);
-  return cg;
-}
-
 static void build_module(const Mod *ms, size_t lo, size_t hi,
-                         const char *hdir, Buf *pub, const char *const *ps, size_t nps) {
+                         const char *hdir, Buf *pub) {
   char **seen = NULL;
   size_t ns = 0, cs = 0, f, i, k, j, no = 0, nL = 0, cL = 0;
   const Item **L = NULL;
@@ -5640,14 +5436,6 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
   size_t *ord;
   char *mod = mod_macro(ms[lo].modname);
   int inst = ms[lo].is_inst && g_templates == TPL_INLINE;
-  size_t *base = xrealloc(NULL, (hi - lo ? hi - lo : 1) * sizeof *base), T = 0, *LT = NULL, nLT = 0, cLT = 0;
-  char **cg = NULL;
-  for (f = lo; f < hi; f++) {
-    base[f - lo] = T;
-    T += ms[f].nit;
-  }
-  if (nps && !inst)
-    cg = pick_gates(ms, lo, hi, ps, nps, base);
   for (f = lo; !inst && f < hi; f++)
     for (i = 0; i < ms[f].nexp; i++)
       bfmt(pub, "/* automod: exports %s */\n", ms[f].exp[i]);
@@ -5687,8 +5475,6 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
       if (in_list(seen, ns, s))
         free(s);
       else {
-        if (cg)
-          bfmt(pub, "#if %s\n", cg[base[f - lo] + i]);
         /* point the typedef at the type's own line, so header positions map back */
         char nb[32];
         snprintf(nb, sizeof nb, "#line %d ", it->oline);
@@ -5697,8 +5483,6 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
         bputc(pub, '\n');
         bputs(pub, s);
         PUSH(seen, ns, cs, s);
-        if (cg)
-          bputs(pub, "#endif\n");
       }
     }
   for (f = lo; f < hi; f++)
@@ -5707,7 +5491,6 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
       if (!inst && it->kind == I_BODY && !it->priv && it->is_type) {
         PUSH(L, nL, cL, it);
         PUSH(LF, nLF, cLF, &ms[f]);
-        PUSH(LT, nLT, cLT, base[f - lo] + i);
       }
     }
   state = calloc(nL ? nL : 1, sizeof *state);
@@ -5721,12 +5504,8 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
     const Item *it = L[x];
     Buf cond = {0};
     if (g_typedefs == TD_C11 && it->is_td && !it->is_agg) {
-      if (cg)
-        bfmt(pub, "#if %s\n", cg[LT[x]]);
       bputs(pub, it->text);
       bfmt(pub, "#define AUTOMOD_OK_%s_%u 1\n", mod, (unsigned)x);
-      if (cg)
-        bputs(pub, "#endif\n");
       free(cond.p);
       continue;
     }
@@ -5743,12 +5522,6 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
     for (k = 0; k < nL; k++)
       if (k != x && refers(it, L[k]) == 2)
         bfmt(&cond, " && AUTOMOD_OK_%s_%u", mod, (unsigned)k);
-    if (cg) {
-      Buf full = {0};
-      bfmt(&full, "(%s) && (%s)", cg[LT[x]], cond.p);
-      free(cond.p);
-      cond = full;
-    }
     bfmt(pub, "#if %s\n#define AUTOMOD_OK_%s_%u 1\n", cond.p, mod, (unsigned)x);
     if (g_typedefs == TD_EXPAND && !it->is_td)
       append_aliased(pub, it->text, ms, lo, hi);
@@ -5769,11 +5542,7 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
         bfmt(pub, "/* %s */\n", ms[f].path);
         title = 1;
       }
-      if (cg)
-        bfmt(pub, "#if %s\n", cg[base[f - lo] + i]);
       append_aliased(pub, it->text, ms, lo, hi);
-      if (cg)
-        bputs(pub, "#endif\n");
     }
   }
   bputs(pub, "#ifdef __cplusplus\n}\n#endif\n");
@@ -5782,17 +5551,9 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
   free(seen);
   free(L);
   free(LF);
-  free(LT);
   free(state);
   free(ord);
   free(mod);
-  free(base);
-  if (cg) {
-    size_t a;
-    for (a = 0; a < T; a++)
-      free(cg[a]);
-    free(cg);
-  }
 }
 
 /* Depth-first order: a module's imports are emitted before it. */
@@ -6426,19 +6187,19 @@ static void prune(const char *dir, const Mod *ms, size_t n, int sigs, size_t ng)
 static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t first,
                     const char *name, int depth) {
   size_t x, k;
-  bfmt(g, "CMOD_EQ(CMOD_THIS, %s) || defined(CMOD_IMP_%s)", name, name);
+  bfmt(g, "CMOD_EQ(CMOD_THIS, %s) || CMOD_HAS(%s, %s)", name, name, g_iname);
   for (x = first; x < n; x++)
     if (ms[x].pkg && ms[x].modname && !strcmp(ms[x].modname, name)) {
-      bfmt(g, " || defined(CMOD_IMP_CMOD_PKG_%s)", ms[x].pkg);
+      bfmt(g, " || CMOD_HAS(CMOD_PKG_%s, %s)", ms[x].pkg, g_iname);
       break;
     }
   for (x = first; x < n; x++) {
     if (!ms[x].is_inst || !ms[x].modname || strcmp(ms[x].modname, name))
       continue;
-    bfmt(g, " || defined(CMOD_IMP_%s)", ms[x].tmpl);
+    bfmt(g, " || CMOD_HAS(%s, %s)", ms[x].tmpl, g_iname);
     for (k = first; k < n; k++)
       if (k != x && uses_has(&uses[k], x))
-        bfmt(g, " || defined(CMOD_IMP_%s)", ms[k].modname);
+        bfmt(g, " || CMOD_HAS(%s, %s)", ms[k].modname, g_iname);
   }
   if (depth >= 8)
     return;
@@ -7017,11 +6778,6 @@ static void module_deps(Strs *d, const char *dir, const Mod *ms, size_t n, const
       continue;
     }
     PUSH(nm, nnm, cnm, j);
-  }
-  for (k = 0; k < ms[i].npk; k++) {
-    size_t j = name_lower(ms, n, ms[i].pk[k].mod);
-    if (j < n && !strcmp(mod_name(&ms[j]), ms[i].pk[k].mod))
-      PUSH(nm, nnm, cnm, j);
   }
   {
     size_t *sl, nsl, q;
@@ -7622,7 +7378,6 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   size_t *byt, nbyt;
   uint64_t *mh; /* per ms index of a module's first entry: the hash of its signature */
   qsort(ms, n, sizeof *ms, cmp_mod);
-  check_picks(ms, n);
   check_sigs(ms, n);
   uses = api_uses_build(ms, n);
   byt = inst_by_tmpl(ms, n, &nbyt);
@@ -7759,23 +7514,6 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
     }
   }
   }
-  /* each importer's imports are defined in its own file: the gates test these names, so the
-   * import list itself is never expanded in the header, and it can hold any syntax the hub reads */
-  for (i = 0; i < n; i++) {
-    if (!ms[i].modname)
-      continue;
-    for (k = 0; k < ms[i].nimp; k++)
-      bfmt(&h, "#if CMOD_EQ(CMOD_THIS, %s)\n#define CMOD_IMP_%s 1\n#endif\n", ms[i].modname,
-           ms[i].imp[k]);
-    for (k = 0; k < ms[i].npkimp; k++)
-      bfmt(&h, "#if CMOD_EQ(CMOD_THIS, %s)\n#define CMOD_IMP_CMOD_PKG_%s 1\n#endif\n", ms[i].modname,
-           ms[i].pkimp[k]);
-  }
-  /* a pick is defined in the importer's own file: the importer's gates test it */
-  for (i = 0; i < n; i++)
-    for (k = 0; k < ms[i].npk && ms[i].modname; k++)
-      bfmt(&h, "#if CMOD_EQ(CMOD_THIS, %s)\n#define CMOD_PICK_%s_%s 1\n#endif\n", ms[i].modname,
-           ms[i].pk[k].mod, ms[i].pk[k].sym);
   /* each template's own macro is in g_xmacro, written with the template's file */
 
   {
@@ -7808,25 +7546,13 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
       lo = gl[ord[g]];
       hi = gh[ord[g]];
       M = ms[lo].modname;
+      build_module(ms, lo, hi, g_fragments == FRAG_ON ? mdir : hd, &pub);
+      bfmt(&h, "/* ===== module %s ===== */\n", M);
       {
-        size_t nps = 0;
-        const char **ps = pick_syms(ms, n, M, &nps);
-        build_module(ms, lo, hi, g_fragments == FRAG_ON ? mdir : hd, &pub, ps, nps);
-        bfmt(&h, "/* ===== module %s ===== */\n", M);
-        {
-          Buf gate = {0}, og = {0};
-          size_t q;
-          gate_of(&gate, ms, uses, n, first, M, 0);
-          bfmt(&og, "%s", gate.p);
-          for (q = 0; q < nps; q++)
-            bfmt(&og, " || defined(CMOD_PICK_%s_%s)", M, ps[q]);
-          bfmt(&h, "#if %s\n#ifndef CMOD_PUB_%s\n#define CMOD_PUB_%s\n", og.p, M, M);
-          if (nps)
-            bfmt(&h, "#if %s\n#define CMOD_ALL_%s 1\n#endif\n", gate.p, M);
-          free(gate.p);
-          free(og.p);
-        }
-        free(ps);
+        Buf gate = {0};
+        gate_of(&gate, ms, uses, n, first, M, 0);
+        bfmt(&h, "#if %s\n#ifndef CMOD_PUB_%s\n#define CMOD_PUB_%s\n", gate.p, M, M);
+        free(gate.p);
       }
       if (g_fragments == FRAG_ON) {
         bfmt(&h, "#include \"%s/mods/%s.h\"\n", frel, M);

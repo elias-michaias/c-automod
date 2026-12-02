@@ -20,23 +20,6 @@ There are no prototypes to write. `mod.h` is generated from all of a module's fi
 
 An import brings in the declarations of the imported module: its functions, types, and macros. Only the modules a file imports are visible to it. If `app` imports `vec`, `app` sees `vec`'s declarations, and nothing that `vec` imports.
 
-### Import lists
-
-An import list names what the file uses, and each entry takes one of these forms:
-
-- `vec`, the whole module, as before.
-- `vec::*`, also the whole module.
-- `vec::push`, one public symbol: its function or type, plus what that needs (types, macros, includes).
-- `vec::{push, pop}`, several symbols of one module.
-
-```c
-#define module app
-#define import (vec::push, math::{add}, gfx::*, shapes)
-#include "mod.h"
-```
-
-The importer sees each picked symbol and what it needs, and the module's other declarations stay hidden. A call to `pop` in that file doesn't compile. A symbol that's missing, a missing module, an empty or unclosed `{}`, a `::` with no name after it, and a template's symbol are all refused. A name with a dot, such as `vec.push`, is refused too. The header never expands the list, because `::`, `*`, and `{}` aren't valid in a preprocessor expression. The hub writes each file's imports as macros of its own, and the gates test those.
-
 A file can import at most 32 modules by name. A template imported by name counts as one module, however many instances it has, so a file that needs many modules should import the template that holds them. `package(NAME)` in the list stands for a whole vendored package and doesn't count toward the limit; see [vendor.md](vendor.md#importing-a-whole-package).
 
 Put `// -- private` above a declaration to keep it to its own module:
@@ -60,6 +43,10 @@ int cache_slot(int key) { return key & 15; }
 ```
 
 A file that imports `shapes` sees `geom`, but not `stats`. Each exported name must be one of the module's own imports, or a functor instance the module applies itself (see [Functors](#functors)). Exports pass on transitively: if `top` imports `shapes`, and `shapes` exports `geom`, `top` sees `geom` too.
+
+### Submodules
+
+A submodule is an ordinary module whose name carries its parent's: `geom_pt` is the submodule `pt` of `geom`, and it's imported like any other module, `#define import (geom_pt)`. The hub gives it no special relation to `geom`, so it doesn't see `geom`'s declarations unless it imports `geom` too, and importing `geom` doesn't bring `geom_pt`. A `::` in an import list is refused, so `geom::pt` is an error.
 
 ## Types
 

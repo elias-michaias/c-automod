@@ -85,7 +85,7 @@ A functor is a parametric module, with a signature parameter: `#define module Se
 The header is the same for every file in the project. Each file's view is chosen by the preprocessor, from the `module` and `import` lines the file wrote before it included `mod.h`. Each module's declarations are wrapped like this (from the quickstart's `mod.h`, trimmed):
 
 ```c
-#if CMOD_EQ(CMOD_THIS, odd) || defined(CMOD_IMP_odd)
+#if CMOD_EQ(CMOD_THIS, odd) || CMOD_HAS(odd, import)
 #ifndef CMOD_PUB_odd
 #define CMOD_PUB_odd
 ...
@@ -97,7 +97,7 @@ The condition is built from four parts, all defined in the header:
 
 - **`CMOD_THIS`** is the module the current file says it is. It's made by `CMOD_MOD_NAME`, which takes the first argument of a macro call and ignores the rest, so `vec, (T: type)` gives `vec`.
 - **`CMOD_EQ(a, b)`** pastes its arguments into a name, `CMOD_EQ__a_b`. The header defines that name as `1` only when `a` and `b` are the same module. So a name comparison is a test for whether a macro exists, which the preprocessor can do and C can't.
-- **`defined(CMOD_IMP_m)`** is true when the file imports `m`. The hub writes these macros into the header, each inside `#if CMOD_EQ(CMOD_THIS, importer)`, so only that file defines them. The file's own `import` line is never expanded in the header, which is why the list can hold any syntax the hub reads, such as `vec::{push, pop}`. An import of a symbol defines `CMOD_PICK_vec_push` in the same way.
+- **`CMOD_HAS(m, import)`** is true when the file's import list names `m`. The import list is the value of the user's `import` macro, a tuple such as `(even, odd)`. `CMOD_STRIP` removes the parentheses, and a chain of `CMOD_O1`, `CMOD_O2`, and so on, sized by counting the arguments with `CMOD_N`, tests each name in turn. The chain's length is the reason for the limit of 32 imports per file.
 - **Exports** are gates too. A module's gate also includes the gates of the modules that export it, so importing an exporter makes the modules it exports visible.
 
 The header also guards itself:
