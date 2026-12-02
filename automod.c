@@ -2964,6 +2964,54 @@ static long explicit_at(const Mod *tm, const Tok *t, size_t cnt, size_t i) {
   return -1;
 }
 
+/* An explicit head in a template's text that names other types than the template's parameters, as
+ * opt_one(U)(d) in a function of opt(T, U): the callee's instance is named by the head's types, after
+ * the substitution, so it is opt_float_one, not the instance's own opt_int_one. Returns the index of the
+ * head's ')', or -1 when the tokens at i are not such a head. */
+static long head_inst(Buf *o, const Inst *in, const Tok *t, size_t cnt, size_t i) {
+  const Tok *k = &t[i];
+  size_t tl = strlen(in->tmpl->modname), g;
+  long close = -1;
+  Buf nm = {0};
+  if (k->len <= tl || memcmp(k->s, in->tmpl->modname, tl) || i + 1 >= cnt || !tp(&t[i + 1], '('))
+    return -1;
+  /* the copy's own head is named by the copy branch, with its own arguments after the name */
+  if (in->mname && k->len == strlen(in->mname) && !memcmp(k->s, in->mname, k->len))
+    return -1;
+  if (name_index(in->tmpl->decl, in->tmpl->ndecl, k->s, k->len) < 0)
+    return -1;
+  for (g = i + 2; g < cnt; g += 2) {
+    if (t[g].kind != T_ID || g + 1 >= cnt)
+      return -1;
+    if (tp(&t[g + 1], ')')) {
+      close = (long)(g + 1);
+      break;
+    }
+    if (!tp(&t[g + 1], ','))
+      return -1;
+  }
+  if (close < 0 || (size_t)close + 1 >= cnt || !tp(&t[close + 1], '('))
+    return -1;
+  for (g = i + 2;; g += 2) {
+    long p = name_index(in->tmpl->par, in->tmpl->npar, t[g].s, t[g].len);
+    long fp = in->nfpar ? name_index(in->fpar, in->nfpar, t[g].s, t[g].len) : -1;
+    bputc(&nm, '_');
+    if (p >= 0)
+      bputs(&nm, in->arg[p]);
+    else if (fp >= 0)
+      bputs(&nm, in->farg[fp]);
+    else
+      bput(&nm, t[g].s, t[g].len);
+    if (tp(&t[g + 1], ')'))
+      break;
+  }
+  bputs(o, in->tmpl->modname);
+  bput(o, nm.p, nm.n);
+  bput(o, k->s + tl, k->len - tl);
+  free(nm.p);
+  return close;
+}
+
 /* Writes s[0..n) with the instance's substitutions. Each token is copied with the
  * text before it, except a default line ("#define T int" for editing), which is
  * dropped and leaves only its newlines. Member names after '.' or '->' are kept. */
@@ -3018,6 +3066,12 @@ static void inst_text(Buf *o, const char *s, size_t n, const Inst *in) {
           put_renamed(o, in, k->s, k->len);
         else
           bput(o, k->s, k->len);
+        pos = t[xc].off + t[xc].len;
+        i = (size_t)xc;
+        continue;
+      }
+      xc = head_inst(o, in, t, cnt, i);
+      if (xc >= 0) {
         pos = t[xc].off + t[xc].len;
         i = (size_t)xc;
         continue;
@@ -4268,6 +4322,24 @@ static void copy_head(Buf *ct, const char *path, const char *what, const char *c
     bputc(ct, '\n');
 }
 
+/* A manual function with a template applied to one of its own type arguments in a parameter, as
+ * result(U, E) in a callback's type, gets no dispatch symbol: the types pass probes the parameters with a
+ * placeholder for U, and a macro would paste the placeholder into the instance's name. It keeps its explicit calls. */
+static int mitem_unsafe(const Mod *t, const Item *it) {
+  size_t cnt = 0, i, k;
+  Tok *tk = lex(t->src + it->pofs, it->peofs - it->pofs, &cnt);
+  int bad = 0;
+  for (i = 0; i + 1 < cnt && !bad; i++) {
+    if (tk[i].kind != T_ID || !tp(&tk[i + 1], '('))
+      continue;
+    for (k = i + 2; k < cnt && !tp(&tk[k], ')'); k++)
+      if (tk[k].kind == T_ID && own_name(t, it, tk[k].s, tk[k].len))
+        bad = 1;
+  }
+  free(tk);
+  return bad;
+}
+
 /* the manual function item j of the template t (loaded from the template's file), recorded for the types pass */
 static void record_mitem(const Mod *tm, const Mod *t, size_t j) {
   const Item *it = &t->it[j];
@@ -4445,7 +4517,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           bfmt(&g_xmacro, "\n");
           if (name_index(ms[i].decl, ms[i].ndecl, x.name, strlen(x.name)) < 0)
             PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(x.name));
-          if (t.it[j].ndpos) {
+          if (t.it[j].ndpos && !mitem_unsafe(&t, &t.it[j])) {
             Op op;
             op.name = xstrdup(t.it[j].name);
             op.arity = t.it[j].arity;
