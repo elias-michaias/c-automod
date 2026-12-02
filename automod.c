@@ -3215,15 +3215,6 @@ static long name_index(char **v, size_t n, const char *s, size_t len) {
   return -1;
 }
 
-static long find_module(const Mod *ms, size_t n, const char *name) {
-  size_t i;
-  for (i = 0; i < n; i++)
-    if (ms[i].modname && !strcmp(ms[i].modname, name))
-      return (long)i;
-  return -1;
-}
-
-
 /* name is base, or base followed by "_": a template's names all start with its name */
 static int prefixed(const char *name, const char *base) {
   size_t bl = strlen(base);
@@ -3381,9 +3372,12 @@ static int private_marker_line(const char *s, size_t a, size_t b) {
   return b - a == 13 && !memcmp(s + a, "// -- private", 13);
 }
 
-static void inst_text(Buf *o, const char *s, size_t n, const Inst *in) {
-  size_t cnt = 0, i, pos = 0, wl;
-  Tok *t = lex(s, n, &cnt);
+static void inst_text(Buf *o, const char *s, size_t n, const Inst *in);
+
+/* The instance's text for s, n, which t holds the tokens of: the tokens only depend on the text, so an instance
+ * of a template reuses them (see TplPlan). */
+static void inst_tok(Buf *o, const char *s, size_t n, const Tok *t, size_t cnt, const Inst *in) {
+  size_t i, pos = 0, wl;
   for (i = 0; i < cnt; i++) {
     const Tok *k = &t[i];
     size_t end = k->off + k->len;
@@ -3511,6 +3505,12 @@ static void inst_text(Buf *o, const char *s, size_t n, const Inst *in) {
     pos = end;
   }
   bput(o, s + pos, n - pos);
+}
+
+static void inst_text(Buf *o, const char *s, size_t n, const Inst *in) {
+  size_t cnt = 0;
+  Tok *t = lex(s, n, &cnt);
+  inst_tok(o, s, n, t, cnt, in);
   free(t);
 }
 
@@ -3694,43 +3694,86 @@ static void default_spans(const Mod *tm, Span **sp, size_t *ns, size_t *cs) {
 }
 
 /* the instance's source: #line makes its errors and debug info point at the template */
-static char *instantiate(const Mod *t, const Inst *in, size_t *len) {
+/* A template's text, cut where its instances leave it out (the manual functions and the defaults), with the tokens
+ * of each piece: every instance of the template cuts and lexes it the same way, so the plan is made once. */
+typedef struct {
+  size_t npc;          /* the pieces: the text between the cut spans */
+  size_t *off, *len;   /* each piece's place in the template's source */
+  Tok **tok;           /* each piece's tokens */
+  size_t *cnt;
+} TplPlan;
+
+static TplPlan *tplplan_new(const Mod *t) {
+  Span *sp = NULL;
+  size_t ns = 0, cs = 0, q, k, pos = 0, p;
+  TplPlan *pl = calloc(1, sizeof *pl);
+  if (!pl)
+    die("out of memory", NULL);
+  for (q = 0; q < t->nxit; q++)
+    if (t->xit[q].manual) {
+      Span x;
+      x.soff = t->xit[q].soff;
+      x.eoff = t->xit[q].eoff;
+      PUSH(sp, ns, cs, x);
+    }
+  default_spans(t, &sp, &ns, &cs);
+  for (k = 1; k < ns; k++) {
+    Span x = sp[k];
+    size_t j = k;
+    while (j > 0 && sp[j - 1].soff > x.soff) {
+      sp[j] = sp[j - 1];
+      j--;
+    }
+    sp[j] = x;
+  }
+  pl->npc = ns + 1;
+  pl->off = xrealloc(NULL, pl->npc * sizeof *pl->off);
+  pl->len = xrealloc(NULL, pl->npc * sizeof *pl->len);
+  pl->tok = xrealloc(NULL, pl->npc * sizeof *pl->tok);
+  pl->cnt = xrealloc(NULL, pl->npc * sizeof *pl->cnt);
+  for (p = 0; p < pl->npc; p++) {
+    size_t end = p < ns ? sp[p].soff : t->srclen;
+    pl->off[p] = pos;
+    pl->len[p] = end - pos;
+    pl->cnt[p] = 0;
+    pl->tok[p] = lex(t->src + pos, pl->len[p], &pl->cnt[p]);
+    if (p < ns)
+      pos = sp[p].eoff;
+  }
+  free(sp);
+  return pl;
+}
+
+static void tplplan_free(TplPlan *pl) {
+  size_t p;
+  if (!pl)
+    return;
+  for (p = 0; p < pl->npc; p++)
+    free(pl->tok[p]);
+  free(pl->off);
+  free(pl->len);
+  free(pl->tok);
+  free(pl->cnt);
+  free(pl);
+}
+
+static char *instantiate_plan(const Mod *t, const TplPlan *pl, const Inst *in, size_t *len) {
   Buf o = {0};
-  size_t pos = 0, q;
+  size_t p;
   bputs(&o, "#line 1 ");
   put_c_string(&o, t->path);
   bfmt(&o, " /* automod: instance for %s, generated: do not edit */\n", g_hub);
-  /* the text outside the manual functions and the parameters' defaults; each copy of a manual
-   * function is a module of its own */
-  {
-    Span *sp = NULL;
-    size_t ns = 0, cs = 0, k;
-    for (q = 0; q < t->nxit; q++)
-      if (t->xit[q].manual) {
-        Span x;
-        x.soff = t->xit[q].soff;
-        x.eoff = t->xit[q].eoff;
-        PUSH(sp, ns, cs, x);
-      }
-    default_spans(t, &sp, &ns, &cs);
-    for (k = 1; k < ns; k++) {
-      Span x = sp[k];
-      size_t j = k;
-      while (j > 0 && sp[j - 1].soff > x.soff) {
-        sp[j] = sp[j - 1];
-        j--;
-      }
-      sp[j] = x;
-    }
-    for (k = 0; k < ns; k++) {
-      inst_text(&o, t->src + pos, sp[k].soff - pos, in);
-      pos = sp[k].eoff;
-    }
-    free(sp);
-  }
-  inst_text(&o, t->src + pos, t->srclen - pos, in);
+  for (p = 0; p < pl->npc; p++)
+    inst_tok(&o, t->src + pl->off[p], pl->len[p], pl->tok[p], pl->cnt[p], in);
   *len = o.n;
   return o.p;
+}
+
+static char *instantiate(const Mod *t, const Inst *in, size_t *len) {
+  TplPlan *pl = tplplan_new(t);
+  char *text = instantiate_plan(t, pl, in, len);
+  tplplan_free(pl);
+  return text;
 }
 
 /* The template's macro, which automod writes: "#define vec(T) vec_##T", and
@@ -4148,6 +4191,18 @@ static void kidx_range(const KIdx *ix, const char *key, size_t *lo, size_t *hi) 
   while (a < ix->n && !strcmp(ix->e[a].key, key))
     a++;
   *hi = a;
+}
+
+/* adds v, which is larger than the module indexes already in ix, so it goes at the end of its name's range */
+static void kidx_insert(KIdx *ix, const char *key, size_t v) {
+  size_t lo, hi;
+  KIdxE e;
+  kidx_range(ix, key, &lo, &hi);
+  e.key = key;
+  e.v = v;
+  PUSH(ix->e, ix->n, ix->c, e);
+  memmove(&ix->e[hi + 1], &ix->e[hi], (ix->n - 1 - hi) * sizeof *ix->e);
+  ix->e[hi] = e;
 }
 
 /* the indexes expand_names reads, over the modules as they are before the imports are expanded */
@@ -5722,6 +5777,14 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
   copy_end = nreq;
   q = 0;
   {
+    size_t nplans0 = *np;
+    TplPlan **plans = calloc(*np ? *np : 1, sizeof *plans);
+    KIdx mix;
+    size_t mi_n = 0;
+    if (!plans)
+      die("out of memory", NULL);
+    memset(&mix, 0, sizeof mix);
+  {
     size_t scanned = 0, before;
     do {
       before = *np;
@@ -5750,7 +5813,15 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
       scanned = before;
       for (; q < nreq; q++) {
         Mod *ms = *msp;
-        long mi = find_module(ms, *np, req[q].name);
+        long mi;
+        {
+          size_t lo, hi;
+          for (; mi_n < *np; mi_n++)
+            if (ms[mi_n].modname)
+              kidx_insert(&mix, ms[mi_n].modname, mi_n);
+          kidx_range(&mix, req[q].name, &lo, &hi);
+          mi = lo < hi ? (long)mix.e[lo].v : -1;
+        }
         if (mi < 0) {
           Inst in;
           memset(&in, 0, sizeof in);
@@ -5760,7 +5831,9 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           in.tmpl = &ms[req[q].tmpl];
           in.inst = req[q].name;
           in.arg = req[q].arg;
-          text = instantiate(in.tmpl, &in, &len);
+          if (!plans[req[q].tmpl])
+            plans[req[q].tmpl] = tplplan_new(&ms[req[q].tmpl]);
+          text = instantiate_plan(in.tmpl, plans[req[q].tmpl], &in, &len);
           im = load_text_off(ms[req[q].tmpl].path, text, len, root, 1);
           im.is_inst = 1;
           im.ispec = req[q].key;
@@ -5886,6 +5959,14 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         }
       }
     } while (*np > before);
+    free(mix.e);
+    {
+      size_t pi;
+      for (pi = 0; pi < nplans0; pi++)
+        tplplan_free(plans[pi]);
+    }
+    free(plans);
+  }
   /* a generic member is copied for each explicit argument: it has no owner, so its name is its own and
    * its arguments' (box_get(int) is box_get_int). The indices are read again after each copy, since adding a
    * module can move the array. */
