@@ -579,6 +579,7 @@ static size_t g_ndfn, g_cdfn;
 
 static char *g_tuples_out;        /* in the types pass's child: where it writes them */
 static int g_infer;              /* 1 in the types pass's child, 2 while it writes the header it types from */
+static int g_types_round;        /* the types pass's round: the callers are typed in round 0 only */
 #endif
 /* the macros a template generates for its explicit functions, with the line each is defined on,
  * for the symbol table: a template is not kept after its instances are made */
@@ -8189,6 +8190,7 @@ static void types_pass(const char *ad) {
     int st = 0;
     if (round == 8)
       die("the instances of the dispatch calls don't settle: a body keeps needing another", tp.p);
+    g_types_round = round;
     pid = fork();
     if (pid < 0)
       die("cannot start the types pass", NULL);
@@ -15579,6 +15581,11 @@ static PFn *probe_fns(const char *rows_path, size_t *nout) {
 static PFn *run_probes(const char *dir, const char *name, const Buf *body, const Buf *imports, size_t *npf) {
   Buf path = {0}, text = {0}, ipath = {0}, rpath = {0};
   PFn *f;
+  /* no manual function, so nothing to probe: no file, and no preprocessor run for it */
+  if (!body->n) {
+    *npf = 0;
+    return NULL;
+  }
   bfmt(&path, "%s/%s.c", dir, name);
   bputs(&text, "#define module automod_types\n");
   if (imports->n)
@@ -16071,8 +16078,10 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
   free(body.p);
   memset(&body, 0, sizeof body);
   infer_bodies(ms, n, dir);
-  /* each caller's calls to the dispatch symbols, matched to the probes */
-  for (k = 0; k < n; k++) {
+  /* each caller's calls to the dispatch symbols, matched to the probes. The callers' own calls don't change
+   * with the instances a later round adds, and the tuples and requests they found are in the tuples file the
+   * round reads, so only round 0 types them */
+  for (k = 0; k < n && !g_types_round; k++) {
     Buf cp = {0}, ip = {0}, rp = {0};
     size_t nr = 0, j, occ = 0, g, x = 0;
     CRow *cr;
@@ -16212,8 +16221,9 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
         if (strcmp(g_xtup[gi].name, m->name) || g_xtup[gi].nargs != npar + m->nown)
           continue;
         t.mi = mi;
-        t.file = "";
-        t.line = 0;
+        /* the tuple keeps the file and line that asked for it, so a later round's file still names them */
+        t.file = ms[g_xtup[gi].file].path;
+        t.line = g_xtup[gi].line;
         t.nargs = g_xtup[gi].nargs;
         t.args = xrealloc(NULL, (t.nargs ? t.nargs : 1) * sizeof *t.args);
         for (v = 0; v < t.nargs; v++)
