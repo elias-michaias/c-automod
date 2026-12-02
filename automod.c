@@ -5466,6 +5466,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
                 cm.ispec = xstrdup(cname.p);
                 cm.tmpl = xstrdup(tm->modname);
           cm.towner = xstrdup(tmpl_owner(tm));
+          cm.noext = join(gendir, cm.modname);
                 PUSH(cm.imp, cm.nimp, cm.cimp, xstrdup(req[q].name));
                 for (cr = copy_start; cr < copy_end; cr++)
                   if ((long)req[cr].file == req[q].tmpl)
@@ -5530,6 +5531,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           cm.ispec = xstrdup(cname.p);
           cm.tmpl = xstrdup(tm->modname);
           cm.towner = xstrdup(tmpl_owner(tm));
+          cm.noext = join(gendir, cm.modname);
           for (cr = copy_start; cr < copy_end; cr++)
             if (req[cr].file == i3)
               PUSH(cm.imp, cm.nimp, cm.cimp, xstrdup(req[cr].name));
@@ -7136,6 +7138,7 @@ static void emit_prefix(Buf *h, const Mod *ms, const Op *op, const DInst *di, co
 
 static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t first, const char *name,
                     int depth);
+static void type_excl(Buf *g, const Mod *ms, size_t n, size_t gi);
 
 /* the types pass's forwarders, written after its declarations: a forwarder would expand int NAME_(); */
 static Buf g_fwd;
@@ -7282,6 +7285,7 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
           Buf gate = {0};
           char *fn = di[kk].fn;
           gate_of(&gate, ms, uses, n, first, ms[kk].modname, 0);
+          type_excl(&gate, ms, n, kk);
           bfmt(h, "#if %s\n", gate.p);
           dispatch_proto(&ms[kk], fn, h, g_templates == TPL_INLINE);
           bfmt(h, "#define CMOD_D_%s %s\n#else\n#define CMOD_D_%s automod_no_instance\n#endif\n", fn, fn, fn);
@@ -7528,6 +7532,23 @@ static void prune(const char *dir, const Mod *ms, size_t n, int sigs, size_t ng)
  * header block): its own file, an import of it, and for an instance an import of its
  * template, or of the instance, or a module whose API uses it. An instance's code uses
  * the modules it imports, so those are in the unit wherever the instance is. */
+/* An instance's types are hidden from the file that defines one of its arguments, when the argument is an instance: the
+ * file defines that struct itself, and the instance holds it by value, so it can't be complete where the file's own
+ * definition comes later. ms[gi] is the instance whose section this is. */
+static void type_excl(Buf *g, const Mod *ms, size_t n, size_t gi) {
+  size_t q, y;
+  Buf out = {0};
+  if (!ms[gi].is_inst || !g->p)
+    return;
+  bfmt(&out, "(%s)", g->p);
+  for (q = 0; q < ms[gi].ntargs; q++)
+    for (y = 0; y < n; y++)
+      if (ms[y].is_inst && ms[y].modname && ms[gi].targs[q] && !strcmp(ms[y].modname, ms[gi].targs[q]))
+        bfmt(&out, " && !CMOD_EQ(CMOD_THIS, %s)", ms[y].modname);
+  free(g->p);
+  *g = out;
+}
+
 static void gate_of(Buf *g, const Mod *ms, const Uses *uses, size_t n, size_t first,
                     const char *name, int depth) {
   size_t x, k;
@@ -18186,6 +18207,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
         Buf gate = {0};
         bfmt(&h, "/* ===== module %s types ===== */\n", M);
         gate_of(&gate, ms, uses, n, first, M, 0);
+        type_excl(&gate, ms, n, GL[g]);
         bfmt(&h, "#if %s\n#ifndef CMOD_PUB_%s\n#define CMOD_PUB_%s\n", gate.p, M, M);
         free(gate.p);
         if (g_fragments == FRAG_ON) {
@@ -18219,6 +18241,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
         Buf fp = {0}, frag = {0}, gate = {0};
         bfmt(&h, "/* ===== module %s code ===== */\n", M);
         gate_of(&gate, ms, uses, n, first, M, 0);
+        type_excl(&gate, ms, n, GL[g]);
         bfmt(&h, "#if %s\n#ifndef CMOD_CODE_%s\n#define CMOD_CODE_%s\n", gate.p, M, M);
         free(gate.p);
         if (g_fragments == FRAG_ON) {
