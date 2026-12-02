@@ -1,6 +1,5 @@
 #define module option
 #include "mod.h"
-#define template option, (T : type)
 
 // -- private
 typedef int T;
@@ -8,6 +7,7 @@ typedef int T;
 // -- private
 typedef int U;
 
+#define template option, (T : type)
 struct option(T) {
   int has;
   T value;
