@@ -1935,8 +1935,12 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         fail_at(m, k->line, "'type' is reserved: it's the kind of a template parameter");
       m->signame = xstrndup(s2, (size_t)(r - s2));
     } else if (nl == strlen(g_tname) && !memcmp(q, g_tname, nl) && !tmpl_marked(m)) {
-      fail_at(m, k->line, "#define template is gone: declare a template by its head, struct vec(T) {...}, or by its "
-                          "functions' type lists, vec_push(T)(...), and delete this line");
+      /* a template with no type of its own, for macros such as a trait's: #define template Into, (T: type). It can't
+       * have a head of its name, which declares a type. */
+      if (!m->modname)
+        fail_at(m, k->line, "#define template is for a module's macros: write #define module first");
+      add_mem(m, k->line, k->off, k->len, xstrndup(k->s, k->len));
+      m->mems[m->nmems - 1].kind = xstrdup("macro");
     } else if ((nl == strlen(g_mname) && !memcmp(q, g_mname, nl)) ||
                (nl == strlen(g_tname) && !memcmp(q, g_tname, nl))) {
       /* a module's directive, or the one the hub writes for a template's own text (tmpl_marked): that one takes the
@@ -4398,6 +4402,9 @@ static void head_mem(void *ctx, const Tok *t, size_t pos, const char *name, size
         nm++;
       nl2 = strcspn(nm, ", ");
       if (nl2 == nlen && !memcmp(nm, name, nlen)) {
+        if (m->mems[d].kind && !strcmp(m->mems[d].kind, "macro"))
+          fail_at(m, t[pos].line, "a template declared with #define template has no type, and its head declares one: "
+                                  "remove the #define template, or the head");
         dup = 1;
         if (strcmp(x + strcspn(x, "("), b.p + strcspn(b.p, "(")))
           fail_at(m, t[pos].line, "a template is declared twice with different parameters");
@@ -4556,7 +4563,7 @@ static void detect_fn_template(Mod *m) {
  * {...}`, or `typedef const T *CPtr(T);`, whose parameters are the names in its parentheses. A parameter is a name the
  * head's type uses. A module with no such head may declare its template by its functions (detect_fn_template). */
 static void detect_template(Mod *m) {
-  if (!m->tok || m->nmems || (!m->modname && !m->signame))
+  if (!m->tok || (!m->modname && !m->signame))
     return;
   each_head(m->tok, m->ntok, head_mem, m);
   if (!m->nmems && m->modname && !m->signame)
