@@ -12,7 +12,7 @@ FILES = ['vec.c', 'geom_seg.c', 'geom_pt.c', 'math_a.c', 'math_b.c', 'counter.c'
 
 def run(p):
     for f in ['aggregate_typedef.c', 'fnptr_signature.c']:
-        shutil.copy(harness.case('negative', f), p.path(f))
+        shutil.copy(harness.case('negative', 'bad', f), p.path(f))
     p.hub('aggregate_typedef.c', ok=False)
     p.hub('fnptr_signature.c', ok=False)
     p.hub('--typedefs=forbid', *FILES, ok=False)

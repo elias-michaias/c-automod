@@ -33,5 +33,6 @@ def run(p):
         for bad in ('bad.c', 'shape.c'):
             b = harness.Project(harness.case('dispatch_cascade'), f'cascade-{mode}-{bad}')
             b.write('automod.conf', f'out=mod.h\ndispatch={mode}\n{extra}')
+            b.write(bad, harness.case('dispatch_cascade', 'bad', bad).read_text())
             b.hub('vec.c', bad, ok=False, msg='no instance of vec_join_ takes these argument types')
         p.note(f'{name}: a mixed pair and a wrong shape are refused by the hub')

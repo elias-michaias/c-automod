@@ -29,6 +29,8 @@ REFUSED_WITH = [
 
 
 def run(p):
+    for f in harness.case('param_refusals', 'bad').glob('*.c'):
+        p.write(f.name, f.read_text())
     for files in REJECTED:
         p.hub(*files, ok=False)
     for files, msg in REFUSED_WITH:

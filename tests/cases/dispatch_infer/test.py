@@ -20,5 +20,6 @@ def run(p):
         p.note(f'dispatch={mode}: the own type argument is read from the call')
     q = harness.Project(harness.case('dispatch_infer'), 'infer-refused')
     q.write('automod.conf', 'out=mod.h\ndispatch=c11\n')
+    q.write('bad.c', harness.case('dispatch_infer', 'bad', 'bad.c').read_text())
     q.hub('option.c', 'app.c', 'run.c', 'bad.c', ok=False, msg='no instance of option_map_ takes these argument types')
     p.note('a call with no instance of the owner is refused, with its line')
