@@ -18355,6 +18355,100 @@ static void inst_unit(const Mod *ms, size_t n, size_t r, const char *dir, PFn *p
   free(cr);
 }
 
+/* One instance unit's analysis, as inst_unit runs it, but only to cache its rows: the round's own pass reads them. */
+static void prewarm_one(const Mod *ms, size_t n, size_t r, const char *dir) {
+  const char *tmpl = g_ireq[r].tmpl, *path = NULL;
+  char **args = g_ireq[r].args;
+  size_t nargs = g_ireq[r].nargs, len = 0, nr = 0;
+  char *text, *cdir, *un = NULL;
+  Buf sb = {0}, stem = {0};
+  CRow *cr;
+  int ul = 0, unres = 0, failed = 0;
+  if (instance_exists(ms, n, tmpl, args, nargs))
+    return;
+  text = instance_text(tmpl, args, nargs, &len, &path);
+  if (!text)
+    return;
+  synth_source(&sb, text, len, 1);
+  bfmt(&stem, "u%lu", (unsigned long)r);
+  cdir = dirof(path);
+  cr = unit_rows(dir, stem.p, &sb, *cdir ? cdir : ".", path, &nr, &un, &ul, &unres, &failed);
+  free(cdir);
+  free(sb.p);
+  free(un);
+  free(cr);
+  free(stem.p);
+  free(text);
+}
+
+/* A caller's unit as caller_unit analyzes it, but only to cache its rows (see prewarm_one). */
+static void prewarm_caller(const Mod *ms, size_t k, const char *dir) {
+  Buf sb = {0}, base = {0}, stem = {0};
+  char *cdir, *un = NULL;
+  size_t nr = 0, j, occ = 0, g;
+  int ul = 0, unres = 0, failed = 0;
+  CRow *cr;
+  if (!ms[k].modname || ms[k].npar || ms[k].is_inst || !ms[k].tok)
+    return;
+  for (j = 0; j + 1 < ms[k].ntok; j++)
+    if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '('))
+      for (g = 0; g < g_ndn; g++)
+        if (strlen(g_dnames[g]) == ms[k].tok[j].len && !strncmp(g_dnames[g], ms[k].tok[j].s, ms[k].tok[j].len))
+          occ++;
+  if (!occ)
+    return;
+  synth_source(&sb, ms[k].src, ms[k].srclen, 1);
+  bfmt(&stem, "c%lu", (unsigned long)k);
+  bfmt(&base, "%s.c", stem.p);
+  cdir = dirof(ms[k].path);
+  cr = unit_rows(dir, stem.p, &sb, *cdir ? cdir : ".", base.p, &nr, &un, &ul, &unres, &failed);
+  free(cdir);
+  free(sb.p);
+  free(un);
+  free(cr);
+  free(base.p);
+  free(stem.p);
+}
+
+/* The instance units and the caller units of a round, analyzed in parallel: each worker analyzes its share and caches
+ * the rows, and the round's passes then read them. A unit a worker didn't cache is analyzed by those passes, which
+ * report any failure. */
+static void prewarm_units(const Mod *ms, size_t n, const char *dir) {
+#if !defined(_WIN32)
+  long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+  size_t jobs, w, i, total = g_nireq + n;
+  pid_t pids[16];
+  size_t np = 0;
+  if (cpus < 2 || total < 2)
+    return;
+  jobs = (size_t)cpus > 8 ? 8 : (size_t)cpus;
+  fflush(stdout);
+  fflush(stderr);
+  for (w = 0; w < jobs; w++) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      for (i = w; i < total; i += jobs) {
+        if (i < g_nireq)
+          prewarm_one(ms, n, i, dir);
+        else
+          prewarm_caller(ms, i - g_nireq, dir);
+      }
+      _exit(0);
+    }
+    if (pid > 0)
+      pids[np++] = pid;
+  }
+  for (w = 0; w < np; w++) {
+    int st = 0;
+    waitpid(pids[w], &st, 0);
+  }
+#else
+  (void)ms;
+  (void)n;
+  (void)dir;
+#endif
+}
+
 /* The probes: each manual function's parameters for each owner instance, the ones the header has and the ones the
  * requests name, with its own types as placeholders. The probe file includes the declarations, so the owners' types
  * are there. */
@@ -18551,6 +18645,7 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
       probed = g_nireq;
     }
     infer_bodies(ms, n, dir);
+    prewarm_units(ms, n, dir);
     for (r = 0; r < g_nireq; r++)
       inst_unit(ms, n, r, dir, pf, npm);
     for (k = 0; k < n; k++)
