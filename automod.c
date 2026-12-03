@@ -4633,6 +4633,17 @@ static int text_mentions(const char *s, size_t n, const char *name) {
   return 0;
 }
 
+/* whether a declaration's signature, the text before its body's brace, mentions name */
+static int sig_head_mentions(const char *copy, const Item *it, const char *name) {
+  size_t z, he = it->eoff;
+  for (z = it->soff; z < it->eoff; z++)
+    if (copy[z] == '{') {
+      he = z;
+      break;
+    }
+  return text_mentions(copy + it->soff, he - it->soff, name);
+}
+
 /* blanks the bytes of buf from a to b, keeping its newlines, so line numbers stay put */
 static void blank_span(char *buf, size_t a, size_t b) {
   size_t x;
@@ -5240,6 +5251,21 @@ static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, c
             names[2] = t.it[j].def2;
             for (q = 0; q < 3; q++)
               if (names[q] && text_mentions(copy + it->soff, it->eoff - it->soff, names[q])) {
+                if (q > 0 && !it->is_type && !it->is_td && it->name && sig_head_mentions(copy, it, names[q])) {
+                  /* a function or variable whose signature names a template type has the template's parameter
+                   * in it, which it must name in its own head, as the template's members do */
+                  char msg[512], list[256] = "";
+                  size_t z, ln = 0;
+                  for (z = 0; z < tm.npar; z++) {
+                    snprintf(list + ln, sizeof list - ln, "%s%s", ln ? ", " : "", tm.par[z]);
+                    ln = strlen(list);
+                  }
+                  snprintf(msg, sizeof msg,
+                           "'%s' has %s in its signature, which depends on the template's parameter, but has no type "
+                           "list: declare it as %s(%s)(...)",
+                           it->name, names[q], it->name, list);
+                  fail_at(&(*msp)[i], it->oline, msg);
+                }
                 grp[k] = 1;
                 changed = 1;
               }
