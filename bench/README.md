@@ -1,6 +1,6 @@
 # Benchmarks
 
-Four Python 3 scripts time automod on generated projects and report the results. They use only the standard library, and they run the `automod` binary at the repo root, so run `make` first.
+Five Python 3 scripts time automod on generated projects and report the results. They use only the standard library, and they run the `automod` binary at the repo root, so run `make` first.
 
 ```sh
 python3 bench/features.py                 # every feature, at 10 and 50: time, memory, header, C compile
@@ -12,6 +12,7 @@ python3 bench/report.py run.json          # Markdown: each scenario, and inline 
 python3 bench/hub.py                      # plain modules: wall time per mode, header size, --verify
 python3 bench/lsp.py                      # plain modules in the language server: edits, go-to-definition
 python3 bench/rename.py --files 50,200,500  # the vendor path: the renamer, and the hub with a vendored package
+python3 bench/unprefixed.py --sizes 10,50,200 --decls 10  # #define unprefixed against prefixed names: hub, edit, compile, files
 ```
 
 `python3 tests/run.py bench` runs `features.py`, `report.py`, and `rename.py` at a tiny size, so they stay working. It's part of `make check`.
@@ -83,3 +84,14 @@ The numbers and what they mean are in [doc/performance.md](../doc/performance.md
 - `--cpp=cc` runs `cc -E` as a child process. Its time is counted, its memory isn't.
 - The test projects are synthetic. Real projects will differ, so use these numbers to compare versions of automod, not to predict a particular project.
 - Numbers depend on the machine and on what else it is doing. Compare runs on the same machine, and save them with `--json`. Each run prints the CPU and OS it ran on.
+
+## unprefixed.py: what `#define unprefixed` costs
+
+Two groups of N plain modules, each importing the one before, with functions and a struct in each. The control writes every name with its module's prefix. The other writes its own names bare and marks each file `#define unprefixed`, so the renamer copies its names with the prefix. The script first checks the two groups have the same symbols and print the same, then measures, cold and on one body edit (which the run cache can't skip):
+
+- `cold`, `edit`: hub wall time, median over `--repeat`
+- `cc`: `cc -O0 -c` of what each build compiles, summed (the module's unit copy for the unprefixed group)
+- `files`: the files the hub writes under `.automod`
+- `header`: `mod.h` bytes
+
+`--decls` is the number of functions per module: the renamer's cost grows with the names each module declares, so run it at 10 and at 40. `bench/results/unprefixed-d10.json` and `unprefixed-d40.json` are the runs behind the numbers in `doc/performance.md`.

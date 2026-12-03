@@ -26458,12 +26458,26 @@ static void unp_add(char ***v, size_t *n, size_t *c, const char *s) {
   PUSH(*v, *n, *c, xstrdup(s));
 }
 
-static int unp_has(char **v, size_t n, const char *s, size_t l) {
-  size_t i;
-  for (i = 0; i < n; i++)
-    if (strlen(v[i]) == l && !memcmp(v[i], s, l))
-      return 1;
-  return 0;
+/* the index of s, of length l, in the sorted names v, or -1 */
+static long unp_index(char **v, size_t n, const char *s, size_t l) {
+  size_t lo = 0, hi = n;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    int c = strncmp(v[mid], s, l);
+    if (c == 0 && strlen(v[mid]) != l)
+      c = strlen(v[mid]) < l ? -1 : 1;
+    if (c == 0)
+      return (long)mid;
+    if (c < 0)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return -1;
+}
+
+static int unp_cmp(const void *a, const void *b) {
+  return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
 /* the prefix of a file's names: its module's name, or its signature's */
@@ -26493,44 +26507,33 @@ static void unp_rewrite(Mod *m, const char *root, const char *out, char **decl, 
   Buf want = {0};
   for (x = 0; x < m->ntok; x++) {
     const Tok *t = &m->tok[x];
-    size_t i;
     if (t->kind != T_ID)
       continue;
-    for (i = 0; i < nd; i++) {
-      size_t l = strlen(decl[i]);
-      if (t->len == l && !memcmp(t->s, decl[i], l)) {
-        if (x > 0 && (tp(&m->tok[x - 1], '.') ||
-                      (m->tok[x - 1].kind == T_P && m->tok[x - 1].len == 2 && !memcmp(m->tok[x - 1].s, "->", 2)))) {
-          fail_at(m, t->line, "a name the module declares is also a member name here, and renaming it would break "
-                              "the member access: rename one of them");
-        }
-        break;
-      }
-    }
+    if (unp_index(decl, nd, t->s, t->len) >= 0 && x > 0 &&
+        (tp(&m->tok[x - 1], '.') || (m->tok[x - 1].kind == T_P && m->tok[x - 1].len == 2 && !memcmp(m->tok[x - 1].s, "->", 2))))
+      fail_at(m, t->line, "a name the module declares is also a member name here, and renaming it would break "
+                          "the member access: rename one of them");
     {
       /* the prefixed form is the module's: a file that already uses it for something else would clash */
       size_t ml = strlen(mod);
       if (t->len > ml + 1 && !memcmp(t->s, mod, ml) && t->s[ml] == '_' &&
-          unp_has(decl, nd, t->s + ml + 1, t->len - ml - 1))
+          unp_index(decl, nd, t->s + ml + 1, t->len - ml - 1) >= 0)
         fail_at(m, t->line, "this name is the prefixed form of a name the module declares, which the module renames to it");
     }
   }
   for (x = 0; x < m->ntok; x++) {
     const Tok *t = &m->tok[x];
-    size_t i;
+    long i;
     if (t->kind != T_ID)
       continue;
-    for (i = 0; i < nd; i++) {
-      size_t l = strlen(decl[i]);
-      if (t->len == l && !memcmp(t->s, decl[i], l)) {
-        size_t off = t->off;
-        bput(&b, m->src + pos, off - pos);
-        want.n = 0;
-        bfmt(&want, "%s_%s", mod, decl[i]);
-        bput(&b, want.p, want.n);
-        pos = off + t->len;
-        break;
-      }
+    i = unp_index(decl, nd, t->s, t->len);
+    if (i >= 0) {
+      size_t off = t->off;
+      bput(&b, m->src + pos, off - pos);
+      want.n = 0;
+      bfmt(&want, "%s_%s", mod, decl[i]);
+      bput(&b, want.p, want.n);
+      pos = off + t->len;
     }
   }
   bput(&b, m->src + pos, m->srclen - pos);
@@ -26601,6 +26604,7 @@ static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char
         }
       }
     }
+    qsort(decl, nd, sizeof *decl, unp_cmp);
     for (j = i; j < *np; j++)
       if (unp_key(&ms[j]) && !strcmp(unp_key(&ms[j]), key))
         unp_rewrite(&ms[j], root, out, decl, nd, key);
