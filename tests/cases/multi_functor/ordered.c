@@ -1,3 +1,3 @@
 #define signature Ordered
-typedef struct Ordered_t Ordered_t;
-int Ordered_compare(const Ordered_t *a, const Ordered_t *b);
+typedef struct t t;
+int compare(const t *a, const t *b);

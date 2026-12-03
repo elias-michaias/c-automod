@@ -106,8 +106,8 @@ A functor is a module that takes a module. `Ordered` is a signature: the names a
 ```c
 /* ordered.c */
 #define signature Ordered
-typedef struct Ordered_t Ordered_t;
-int Ordered_compare(const Ordered_t *a, const Ordered_t *b);
+typedef struct t t;
+int compare(const t *a, const t *b);
 ```
 
 ```c
@@ -123,21 +123,21 @@ int IntOrd_compare(const IntOrd_t *x, const IntOrd_t *y) { return *x < *y ? -1 :
 #include "mod.h"
 #include <stdlib.h>
 
-struct Set_node {
-    struct Set_node *next;
+struct node {
+    struct node *next;
     O_t key;
 };
-typedef struct Set_node *Set_t;
-typedef O_t Set_elem;
+typedef struct node *t;
+typedef O_t elem;
 
-int Set_insert(Set_t *s, Set_elem x) {
-    Set_t *p = s;
+int insert(t *s, elem x) {
+    t *p = s;
     while (*p && O_compare(&(*p)->key, &x) < 0)
         p = &(*p)->next;
     if (*p && O_compare(&(*p)->key, &x) == 0)
         return 0;
     {
-        Set_t n = malloc(sizeof *n);
+        t n = malloc(sizeof *n);
         if (!n)
             return 0;
         n->key = x;
@@ -147,17 +147,17 @@ int Set_insert(Set_t *s, Set_elem x) {
     return 1;
 }
 
-int Set_size(const Set_t *s) {
+int size(const t *s) {
     int n = 0;
-    Set_t p;
+    t p;
     for (p = *s; p; p = p->next)
         n++;
     return n;
 }
 
-void Set_clear(Set_t *s) {
+void clear(t *s) {
     while (*s) {
-        Set_t next = (*s)->next;
+        t next = (*s)->next;
         free(*s);
         *s = next;
     }

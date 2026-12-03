@@ -8499,15 +8499,10 @@ static void meet_sig_templates(const Mod *ms, size_t n, const Mod *m, const Mod 
   size_t st;
   for (st = 0; st < sg->nsigt; st++) {
     const char *nm = sg->sigt[st].name;
-    size_t sl = strlen(sg->signame), x;
+    size_t x;
     Buf req = {0};
     int found = 0;
-    if (strncmp(nm, sg->signame, sl) || nm[sl] != '_') {
-      char msg[512];
-      snprintf(msg, sizeof msg, "a signature's template is named with the signature's name: %s_...", sg->signame);
-      fail_path(sg->path, 0, msg);
-    }
-    bfmt(&req, "%s_%s", m->modname, nm + sl + 1);
+    bfmt(&req, "%s_%s", m->modname, nm);
     for (x = 0; x < n && !found; x++)
       found = ms[x].npar && ms[x].modname && !strcmp(ms[x].modname, req.p) && !strcmp(tmpl_owner(&ms[x]), m->modname) &&
               ms[x].npar == sg->sigt[st].npar;
@@ -8577,7 +8572,12 @@ static void meet_sig(const Mod *m, const Mod *sg, const char *epath, int eline) 
         is_tmpl = 1;
     if (is_tmpl || !sn)
       continue;
-    bfmt(&req, "%s_%s", m->modname, sn + strlen(sg->signame) + 1);
+    {
+      /* a signature's name is its short name, or the processed form: the signature's name, then the short name */
+      size_t sl = strlen(sg->signame);
+      const char *suffix = !strncmp(sn, sg->signame, sl) && sn[sl] == '_' ? sn + sl + 1 : sn;
+      bfmt(&req, "%s_%s", m->modname, suffix);
+    }
     if (it->is_type) {
       if (!has_type(m, req.p)) {
         snprintf(msg, sizeof msg, "%s does not define the type '%s' (required by %s)",
@@ -8621,25 +8621,6 @@ static void meet_sig(const Mod *m, const Mod *sg, const char *epath, int eline) 
  * signature is found by name, not imported; importing one is an error. */
 static void check_sigs(Mod *ms, size_t n) {
   size_t i, k, x;
-  for (i = 0; i < n; i++) {
-    size_t sl;
-    if (!ms[i].signame)
-      continue;
-    sl = strlen(ms[i].signame);
-    for (k = 0; k < ms[i].nit; k++) {
-      const Item *it = &ms[i].it[k];
-      const char *nm = it->is_type ? (it->def2 ? it->def2 : it->def1) : it->name;
-      if (!nm || it->kind != I_BODY)
-        continue;
-      if (strlen(nm) <= sl + 1 || strncmp(nm, ms[i].signame, sl) || nm[sl] != '_') {
-        char msg[512];
-        snprintf(msg, sizeof msg,
-                 "'%s' must start with '%s_': a signature's names start with its name", nm,
-                 ms[i].signame);
-        fail_at(&ms[i], it->oline, msg);
-      }
-    }
-  }
   for (i = 0; i < n; i++) {
     if (ms[i].npar || !ms[i].modname)
       continue;
@@ -21784,6 +21765,8 @@ static void vcopies_free(VCopies *vc) {
 static int vendor_upstream(const char *path);
 static const char *vendor_clash(const char *modname);
 
+static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char *out);
+
 static int lsp_build(Lsp *L, Proj *p) {
   Mod *ms = NULL;
   size_t n = 0, c = 0, i, total, nvp = 0;
@@ -21832,6 +21815,8 @@ static int lsp_build(Lsp *L, Proj *p) {
     PUSH(ms, n, c, m);
   }
   vcopies_free(&vc);
+  /* the same names the hub gives a signature's and a functor's own names, before anything reads them */
+  unprefix_modules(&ms, &n, p->root, p->out);
   for (i = 0; i < n; i++)
     pkg_expand(&ms[i], ms, n);
   {

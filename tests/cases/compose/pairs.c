@@ -2,20 +2,20 @@
 #include "mod.h"
 
 /* the product of two monoids is a monoid: each part is folded by its own */
-struct Pairs_t {
+struct t {
     A_t first;
     B_t second;
 };
 
-Pairs_t Pairs_empty(void) {
-    Pairs_t p;
+t empty(void) {
+    t p;
     p.first = A_empty();
     p.second = B_empty();
     return p;
 }
 
-Pairs_t Pairs_append(Pairs_t a, Pairs_t b) {
-    Pairs_t p;
+t append(t a, t b) {
+    t p;
     p.first = A_append(a.first, b.first);
     p.second = B_append(a.second, b.second);
     return p;

@@ -1,2 +1,2 @@
 #define signature Container
-typedef struct Container_box(T) Container_box(T);
+typedef struct box(T) box(T);

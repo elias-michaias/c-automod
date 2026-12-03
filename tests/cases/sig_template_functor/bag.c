@@ -2,7 +2,7 @@
 #include "mod.h"
 
 // -- private
-int Bag_total(void) {
+int total(void) {
     C_box(int) b = {2};
     return b.item + 3;
 }
