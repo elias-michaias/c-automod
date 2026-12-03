@@ -25278,6 +25278,7 @@ static void mono_spawn(int argc, char **argv) {
   if (pid == 0) {
     setenv("AUTOMOD_MONO_STAGE", "1", 1);
     execv("/proc/self/exe", argv);
+    execvp(argv[0], argv);
     _exit(127);
   }
   if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
