@@ -2186,6 +2186,8 @@ typedef struct {
   /* canon: the canonical output (automod cpp): the system headers are read from the profile's directories, and
    * sysidx1 is the directory index + 1 of the system header being read, 0 outside one (for #include_next) */
   int canon, sysidx1;
+  /* soft: a system header that isn't found is skipped, not an error (the unit's macro expansion, which reads what it can) */
+  int soft;
   TV *aout;
   const char *incdir, *cur;
 } Pp;
@@ -2931,7 +2933,7 @@ static int pp_library(Pp *pp, const char *nm, int angle, size_t from, int depth,
 /* an angle include in canonical output: a library header, which must be found */
 static void pp_sysinclude(Pp *pp, const Tok *dt, size_t dn, size_t from, int depth, int emit) {
   char *nm = pp_angle_name(dt, dn);
-  if (!pp_library(pp, nm, 1, from, depth, emit))
+  if (!pp_library(pp, nm, 1, from, depth, emit) && !pp->soft)
     die("cannot find a system header in the profile's directories", nm);
   free(nm);
 }
@@ -5855,7 +5857,10 @@ static int lw_expr_stmt(const char *s, size_t a, size_t b) {
   LwTok *t = lw_toks(s, a, b, &n);
   int ok = n > 0;
   if (ok) {
-    if (t[0].k == '(' || t[0].k == '{' || t[0].k == '"' || t[0].k == '\'')
+    size_t f = 0;
+    while (f < n && t[f].k == '(')
+      f++;
+    if (t[0].k == '{' || t[0].k == '"' || t[0].k == '\'' || (f < n && t[f].k == '{') || lw_is(s, &t[0], "__extension__"))
       ok = 0;
     else if (t[0].k == 'w' && (lw_in(s, &t[0], lw_reserved) || lw_is(s, &t[0], "else")))
       ok = 0;
@@ -6161,6 +6166,193 @@ static void lower_stmt_exprs(const char *s, size_t n, Buf *o) {
   free(w.ps);
 }
 
+static void pp_define_line(Pp *pp, const char *line);
+
+/* the -std, -D and -I flags of the build (g_cflags), as the expansion of a unit's macros reads them */
+static void gnu_flags(void) {
+  static int done;
+  char *c, *tok;
+  if (done)
+    return;
+  done = 1;
+  g_cpp_std = "gnu11";
+  if (!g_cflags)
+    return;
+  c = xstrdup(g_cflags);
+  for (tok = strtok(c, " \t"); tok; tok = strtok(NULL, " \t")) {
+    if (!strcmp(tok, "-I") || !strcmp(tok, "-D")) {
+      char *v = strtok(NULL, " \t");
+      if (!v)
+        break;
+      if (tok[1] == 'I') {
+        g_cpp_incs = xrealloc(g_cpp_incs, (g_cpp_ninc + 1) * sizeof *g_cpp_incs);
+        g_cpp_incs[g_cpp_ninc++] = xstrdup(v);
+      } else {
+        g_cpp_defs = xrealloc(g_cpp_defs, (g_cpp_ndef + 1) * sizeof *g_cpp_defs);
+        g_cpp_defs[g_cpp_ndef++] = xstrdup(v);
+      }
+    } else if (!strncmp(tok, "-I", 2) || !strncmp(tok, "-D", 2)) {
+      if (tok[1] == 'I') {
+        g_cpp_incs = xrealloc(g_cpp_incs, (g_cpp_ninc + 1) * sizeof *g_cpp_incs);
+        g_cpp_incs[g_cpp_ninc++] = xstrdup(tok + 2);
+      } else {
+        g_cpp_defs = xrealloc(g_cpp_defs, (g_cpp_ndef + 1) * sizeof *g_cpp_defs);
+        g_cpp_defs[g_cpp_ndef++] = xstrdup(tok + 2);
+      }
+    } else if (!strcmp(tok, "-std=c99"))
+      g_cpp_std = "c99";
+  }
+  free(c);
+}
+
+/* whether a macro's body has a statement expression: a '(' then a '{', or a use of a macro that does */
+static int gnu_macro(const Pp *pp, const Macro *m, int depth) {
+  size_t i;
+  if (depth > 8)
+    return 0;
+  for (i = 0; i < m->nbody; i++) {
+    const Macro *u;
+    if (i + 1 < m->nbody && isp(&m->body[i], "(") && isp(&m->body[i + 1], "{"))
+      return 1;
+    if (m->body[i].kind == T_ID && (u = mfind(pp, m->body[i].s, m->body[i].len)) != NULL && u != m &&
+        gnu_macro(pp, u, depth + 1))
+      return 1;
+  }
+  return 0;
+}
+
+/* the ')' that closes the '(' at i, or n */
+static size_t gnu_close(const char *s, size_t n, size_t i) {
+  size_t d = 0;
+  while (i < n) {
+    i = lw_ws(s, n, i);
+    if (i >= n)
+      break;
+    if (s[i] == '"' || s[i] == '\'') {
+      i = lw_lit(s, n, i);
+      continue;
+    }
+    if (s[i] == '(')
+      d++;
+    else if (s[i] == ')' && --d == 0)
+      return i;
+    i++;
+  }
+  return n;
+}
+
+/* The text with the invocations of the macros that hold a statement expression expanded, as the build's compile reads
+ * them: the text's own definitions, and its includes read for their macros (the build's -std, -D, -I, and the
+ * profile's predefined macros). Returns NULL when no such invocation is in the text. */
+static char *gnu_expand(const char *text, size_t len, const char *path) {
+  Pp *pp = calloc(1, sizeof *pp);
+  TV junk = {0};
+  size_t cnt = 0, k, i = 0, pos = 0, lp = 0, line = 1;
+  const char *const *prof;
+  char *dir = dirof(path);
+  Tok *toks;
+  Buf o = {0};
+  int any = 0;
+  if (!pp)
+    die("out of memory", NULL);
+  gnu_flags();
+  prof = !strcmp(g_cpp_std, "c99") ? automod_profile_c99 : automod_profile_gnu11;
+  for (k = 0; prof[k]; k++)
+    pp_define_line(pp, prof[k]);
+  for (k = 0; k < g_cpp_ndef; k++) {
+    const char *eq = strchr(g_cpp_defs[k], '=');
+    if (eq) {
+      char *nm = xstrndup(g_cpp_defs[k], (size_t)(eq - g_cpp_defs[k]));
+      define_text(pp, nm, eq + 1);
+      free(nm);
+    } else
+      define_text(pp, g_cpp_defs[k], "1");
+  }
+  pp->canon = 1;
+  pp->analysis = 1;
+  pp->soft = 1;
+  pp->aout = &junk;
+  pp->incdir = dir;
+  pp->cur = path;
+  toks = lex_file(path, text, len, &cnt);
+  pp_stream(pp, toks, cnt, dir, 0, 0, &junk);
+  while (i < len) {
+    char c = text[i];
+    if (c == '"' || c == '\'') {
+      i = lw_lit(text, len, i);
+      continue;
+    }
+    if (c == '/' && i + 1 < len && (text[i + 1] == '/' || text[i + 1] == '*')) {
+      i = lw_ws(text, len, i);
+      continue;
+    }
+    if (c == '#' && lw_bol(text, i)) {
+      i = lw_pp_end(text, len, i);
+      continue;
+    }
+    if ((isalpha((unsigned char)c) || c == '_') && (i == 0 || !(isalnum((unsigned char)text[i - 1]) || text[i - 1] == '_'))) {
+      size_t j = i, e;
+      Macro *m;
+      while (j < len && (isalnum((unsigned char)text[j]) || text[j] == '_'))
+        j++;
+      m = mfind(pp, text + i, j - i);
+      if (m && gnu_macro(pp, m, 0)) {
+        e = j;
+        if (m->is_func) {
+          size_t q = lw_ws(text, len, j);
+          if (q < len && text[q] == '(') {
+            e = gnu_close(text, len, q);
+            e = e < len ? e + 1 : len;
+          } else
+            e = 0;
+        }
+        if (e) {
+          TV out = {0};
+          Buf ex = {0};
+          size_t nc = 0, z;
+          Tok *it;
+          for (z = lp; z < i; z++)
+            if (text[z] == '\n')
+              line++;
+          lp = i;
+          it = lex(text + i, e - i, &nc);
+          for (z = 0; z < nc; z++)
+            it[z].line += (int)line - 1;
+          expand_all(pp, it, nc, &out);
+          for (z = 0; z < out.n; z++)
+            if (out.v[z].kind != T_PP) {
+              bput(&ex, out.v[z].s, out.v[z].len);
+              bputc(&ex, ' ');
+            }
+          bput(&o, text + pos, i - pos);
+          bput(&o, ex.p ? ex.p : "", ex.n);
+          for (z = i; z < e; z++)
+            if (text[z] == '\n')
+              bputc(&o, '\n');
+          pos = e;
+          any = 1;
+          free(out.v);
+          free(ex.p);
+          i = e;
+          continue;
+        }
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  free(dir);
+  if (!any) {
+    free(o.p);
+    return NULL;
+  }
+  bput(&o, text + pos, len - pos);
+  bputc(&o, 0);
+  o.n--;
+  return o.p;
+}
+
 static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t srclen, const char *root,
                        const char *out) {
   Mod nm_mod;
@@ -6187,7 +6379,12 @@ static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t src
   put_c_string(&ub, path);
   bputc(&ub, '\n');
   Buf lo = {0};
-  lower_stmt_exprs(mtext, srclen, &lo);
+  char *gx = gnu_expand(mtext, srclen, path);
+  if (gx)
+    lower_stmt_exprs(gx, strlen(gx), &lo);
+  else
+    lower_stmt_exprs(mtext, srclen, &lo);
+  free(gx);
   hit = strstr(lo.p, inc);
   if (hit) {
     bput(&ub, lo.p, (size_t)(hit - lo.p));
@@ -19871,8 +20068,12 @@ static void auto_prepare(Mod **msp, size_t *np, const char *root, const char *ou
     for (i = 0; i < nsite; i++)
       free(sites[i].file);
     free(sites);
-    if (!nsite && !text_has_stmt_expr(m->src, m->srclen))
-      continue;
+    if (!nsite && !text_has_stmt_expr(m->src, m->srclen)) {
+      char *gx = gnu_expand(m->src, m->srclen, m->path);
+      if (!gx)
+        continue;
+      free(gx);
+    }
     nm = module_unit(m, m->path, xstrndup(m->src, m->srclen), m->srclen, root, out);
     if (m->pkg)
       nm.pkg = xstrdup(m->pkg);

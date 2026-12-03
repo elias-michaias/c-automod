@@ -456,7 +456,9 @@ A statement expression in a module's file is lowered in the unit, where its valu
 
 A statement after an `if`, `while`, `for`, or `switch` head counts as a statement, and nested statement expressions in a body are lowered the same way. A `__extension__` before one goes too. The line count stays the same, and a file with one gets a unit, as a file with `auto` does.
 
-Not lowered yet, so they stay as written: an assignment or argument position, a `static` or `const` declaration, a declaration whose value is a block that ends in a declaration or a block, and any use in a macro's definition. Units with those still contain GNU syntax.
+A macro whose body holds a statement expression (directly, or through another macro) is expanded where the module uses it, before the forms above are lowered. The macros come from the module's file and the headers it includes, read with the build's `-std`, `-D` and `-I` from `cflags`. A header that isn't found is skipped, so a macro from it stays unexpanded. The expansion is one line per invocation, and the line count stays the same.
+
+Not lowered yet, so they stay as written: an operand or argument position (such as `r + ({...})`), an assignment's right-hand side, a `static` or `const` declaration, and a declaration whose value is a block that ends in a declaration or a block. Units with those still contain GNU syntax.
 
 ## Appendix: c11 and strict C99
 
