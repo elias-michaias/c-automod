@@ -19,6 +19,7 @@ A bad value for a key is an error, and the run stops. An unknown key is reported
 | `templates` | `inline`, `source` | `inline` | Where instance code goes. See [Layout](#layout). |
 | `gen` | a folder name | `gen` | The folder for instance sources when `templates=source`, inside `.automod/`. |
 | `fragments` | `off`, `on` | `off` | Where each module's code goes. See [Layout](#layout). |
+| `canonicalize` | a list of `auto`, `typeof`, `gnu-expr`; `all`; `none` | `all` | Which lowerings the build does. `auto` rewrites `auto` and `__auto_type` to the types they infer; `typeof` rewrites `typeof(x)` to the type it names; `gnu-expr` lowers GNU statement expressions (`({ ... })`) and expands the macros that hold them. A name in the list turns that lowering on, and the others are off: `canonicalize=auto` does only `auto`. A keyword whose lowering is off stays as written, so the compiler has to read it (the GNU forms need a GNU mode, `-std=gnu11`). An unknown name stops the build. See [Statement expressions](language.md#statement-expressions). |
 | `views` | `off`, `on` | `on` | Each module's header is a view of the full header, holding only what the module can see; `mod.h` picks the view. Preprocessing is faster in large projects. `views=off` writes one header, as before. See [One header, many views](internals.md#one-header-many-views). |
 | `unity` | `off`, `on` | `off` | Compile module files in groups. See [Unity builds](build.md#unity-builds). |
 | `unity_group` | a number; `0` for one unit | `16` | Modules per unity group. |

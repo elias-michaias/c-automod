@@ -178,6 +178,41 @@ static void bputc(Buf *b, char c) { bput(b, &c, 1); }
  * with fragments=off the text is in the header, and mods/<name>.pub.sig is its signature */
 enum { FRAG_OFF, FRAG_ON };
 static int g_fragments = FRAG_OFF;
+/* canonicalize=LIST: which lowerings the build does. All are on by default. */
+static int g_canon_auto = 1, g_canon_typeof = 1, g_canon_gnu = 1;
+
+/* a canonicalize list: auto, typeof, gnu-expr (the ones it names are on), all, or none. 0 when a name is unknown. */
+static int canon_set(const char *val) {
+  int a = 0, t = 0, g = 0, ok = 1;
+  char *c = xstrdup(val), *tok;
+  for (tok = strtok(c, ","); tok; tok = strtok(NULL, ",")) {
+    size_t L;
+    while (*tok == ' ' || *tok == '\t')
+      tok++;
+    L = strlen(tok);
+    while (L && (tok[L - 1] == ' ' || tok[L - 1] == '\t'))
+      tok[--L] = 0;
+    if (!strcmp(tok, "all"))
+      a = t = g = 1;
+    else if (!strcmp(tok, "none"))
+      ;
+    else if (!strcmp(tok, "auto"))
+      a = 1;
+    else if (!strcmp(tok, "typeof"))
+      t = 1;
+    else if (!strcmp(tok, "gnu-expr"))
+      g = 1;
+    else
+      ok = 0;
+  }
+  free(c);
+  if (ok) {
+    g_canon_auto = a;
+    g_canon_typeof = t;
+    g_canon_gnu = g;
+  }
+  return ok;
+}
 
 
 /* build=: the build files to write, a comma-separated list of make, ninja, cmake, json */
@@ -7136,6 +7171,8 @@ static char *stmt_rows(const Mod *m, const char *stem, const char *text, size_t 
  * re-analyzed, so an outer block is lowered once its inner ones are. */
 static void stmt_units(const Mod *ms, size_t n, const char *root) {
   size_t k;
+  if (!g_canon_gnu)
+    return;
   for (k = 0; k < n; k++) {
     int plain = 0, iter;
     char *t, *full;
@@ -7220,11 +7257,16 @@ static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t src
   put_c_string(&ub, path);
   bputc(&ub, '\n');
   Buf lo = {0};
-  char *gx = gnu_expand(mtext, srclen, path);
+  char *gx = g_canon_gnu ? gnu_expand(mtext, srclen, path) : NULL;
   if (gx)
     lower_stmt_exprs(gx, strlen(gx), &lo);
-  else
+  else if (g_canon_gnu)
     lower_stmt_exprs(mtext, srclen, &lo);
+  else {
+    bput(&lo, mtext, srclen);
+    bputc(&lo, 0);
+    lo.n--;
+  }
   free(gx);
   hit = strstr(lo.p, inc);
   if (hit) {
@@ -20856,8 +20898,8 @@ static AutoSite *auto_sites(const char *s, size_t n, const char *file0, int logi
       while (e < n && auto_idc(s[e]))
         e++;
       l = e - i;
-      if ((l == 4 && !memcmp(s + i, "auto", 4) && auto_is_sig(s, n, e)) ||
-          (l == 11 && !memcmp(s + i, "__auto_type", 11))) {
+      if (g_canon_auto && ((l == 4 && !memcmp(s + i, "auto", 4) && auto_is_sig(s, n, e)) ||
+                           (l == 11 && !memcmp(s + i, "__auto_type", 11)))) {
         AutoSite x;
         x.off = i;
         x.len = l;
@@ -20865,7 +20907,7 @@ static AutoSite *auto_sites(const char *s, size_t n, const char *file0, int logi
         x.col = (long)(i - col0) + 1;
         x.file = xstrdup(file);
         PUSH(a, na, ca, x);
-      } else if (l >= 6 && l < 32) {
+      } else if (g_canon_typeof && l >= 6 && l < 32) {
         /* typeof(...): the whole operator, from the keyword to its closing parenthesis, is the site */
         char w[32];
         size_t q = auto_ws(s, n, e), d = 0, c;
@@ -20925,11 +20967,12 @@ static void auto_prepare(Mod **msp, size_t *np, const char *root, const char *ou
     for (i = 0; i < nsite; i++)
       free(sites[i].file);
     free(sites);
-    if (!nsite && !text_has_stmt_expr(m->src, m->srclen)) {
-      char *gx = gnu_expand(m->src, m->srclen, m->path);
-      if (!gx)
-        continue;
+    if (!nsite) {
+      char *gx = NULL;
+      int want = g_canon_gnu && (text_has_stmt_expr(m->src, m->srclen) || (gx = gnu_expand(m->src, m->srclen, m->path)) != NULL);
       free(gx);
+      if (!want)
+        continue;
     }
     nm = module_unit(m, m->path, xstrndup(m->src, m->srclen), m->srclen, root, out);
     if (m->pkg)
@@ -21347,6 +21390,8 @@ static void auto_units(const Mod *ms, size_t n, const char *root) {
  * the last ones of its file, as many as it has statement expressions. Returns the instances changed. */
 static size_t stmt_instances(Mod *ms, size_t n, const char *root) {
   size_t k, changed = 0;
+  if (!g_canon_gnu)
+    return 0;
   for (k = 0; k < n; k++) {
     int iter;
     if (!ms[k].is_inst || !ms[k].modname || !ms[k].src)
@@ -23103,7 +23148,13 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
        * this text), so the header and its signature see the lowered code */
       for (g = 0; g < no; g++) {
         Buf lo = {0};
-        lower_stmt_exprs(CB[g].p, CB[g].n, &lo);
+        if (g_canon_gnu)
+          lower_stmt_exprs(CB[g].p, CB[g].n, &lo);
+        else {
+          bput(&lo, CB[g].p, CB[g].n);
+          bputc(&lo, 0);
+          lo.n--;
+        }
         free(CB[g].p);
         CB[g] = lo;
       }
@@ -24931,6 +24982,12 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
           g_fragments = FRAG_ON;
         else {
           fprintf(stderr, "automod: automod.conf: bad fragments value: %s (off or on)\n", val);
+          automod_bail();
+        }
+      } else if (!strcmp(key, "canonicalize")) {
+        if (!canon_set(val)) {
+          fprintf(stderr, "automod: automod.conf: canonicalize takes a list of auto, typeof, gnu-expr (or all, none): %s\n",
+                  val);
           automod_bail();
         }
       } else if (!strcmp(key, "dispatch")) {
