@@ -56,6 +56,9 @@ def analyzer_rows(args, source):
     rows = []
     for line in out.stdout.splitlines():
         base, ln, col, kind, name_, c = line.split('\t', 5)
+        if kind in ('StmtExprValue', 'StmtExprRefuse'):
+            # the lowering's rows: a statement expression's value, which clang's AST has no row for
+            continue
         rows.append((base, int(ln), int(col), kind, name_, c))
     return rows
 

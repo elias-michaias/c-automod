@@ -458,7 +458,7 @@ A statement after an `if`, `while`, `for`, or `switch` head counts as a statemen
 
 A macro whose body holds a statement expression (directly, or through another macro) is expanded where the module uses it, before the forms above are lowered. The macros come from the module's file and the headers it includes, read with the build's `-std`, `-D` and `-I` from `cflags`. A header that isn't found is skipped, so a macro from it stays unexpanded. The expansion is one line per invocation, and the line count stays the same.
 
-Not lowered yet, so they stay as written: an operand or argument position (such as `r + ({...})`), an assignment's right-hand side, a `static` or `const` declaration, and a declaration whose value is a block that ends in a declaration or a block. Units with those still contain GNU syntax.
+Any other statement expression is an operand: `n + ({ ... })`, an argument, or an assignment's right-hand side. Its block is hoisted before the statement, as a declaration of the value's type and a block that assigns it, and the expression becomes that variable. The type is the analyzer's, so a value with no C name (an anonymous struct, an array) or of type `void` stays as written. The block runs before the rest of its statement, which is the order gcc and clang use for a statement expression beside a call. An operand is left as written when the statement has a `&&`, `||`, `?` or a top-level comma before it, when the statement starts with `if`, `while`, `for`, `switch`, `do`, `else`, `case`, `default` or `goto`, or when its block has another statement expression. Those still contain GNU syntax.
 
 ## Appendix: c11 and strict C99
 

@@ -5921,7 +5921,7 @@ static int lw_last_stmt(const char *s, size_t n, size_t q, size_t c, size_t *ls,
 }
 
 typedef struct {
-  size_t a, b;
+  size_t a, b, seq;
   char *r;
 } LwEdit;
 
@@ -5938,6 +5938,7 @@ static void lw_edit(LwState *w, size_t a, size_t b, const char *r) {
   LwEdit x;
   x.a = a;
   x.b = b;
+  x.seq = w->ne;
   x.r = xstrdup(r);
   PUSH(w->ed, w->ne, w->ce, x);
 }
@@ -6037,7 +6038,33 @@ static int lw_edit_cmp(const void *x, const void *y) {
   const LwEdit *p = x, *q = y;
   if (p->a != q->a)
     return p->a < q->a ? -1 : 1;
-  return p->b < q->b ? -1 : p->b > q->b;
+  if (p->b != q->b)
+    return p->b < q->b ? -1 : 1;
+  return p->seq < q->seq ? -1 : p->seq > q->seq;
+}
+
+/* the text with the edits applied, each keeping the newlines of what it replaces; the edits are freed */
+static void lw_apply(const char *s, size_t n, LwState *w, Buf *o) {
+  size_t k, pos = 0;
+  qsort(w->ed, w->ne, sizeof *w->ed, lw_edit_cmp);
+  for (k = 0; k < w->ne; k++) {
+    LwEdit *x = &w->ed[k];
+    size_t p;
+    if (x->a < pos)
+      continue;
+    bput(o, s + pos, x->a - pos);
+    bputs(o, x->r);
+    for (p = x->a; p < x->b; p++)
+      if (s[p] == '\n')
+        bputc(o, '\n');
+    pos = x->b;
+  }
+  bput(o, s + pos, n - pos);
+  for (k = 0; k < w->ne; k++)
+    free(w->ed[k].r);
+  free(w->ed);
+  w->ed = NULL;
+  w->ne = 0;
 }
 
 /* The statement expressions of a module's text, lowered where the value's use is plain C:
@@ -6049,7 +6076,7 @@ static int lw_edit_cmp(const void *x, const void *y) {
  * removed pieces keep their newlines, so every line keeps its number. */
 static void lower_stmt_exprs(const char *s, size_t n, Buf *o) {
   LwState w;
-  size_t i = 0, st = 0, k, pos = 0, kw_end = 0;
+  size_t i = 0, st = 0, kw_end = 0;
   int stmt = 1, depth = 0, ext_ok = 0;
   size_t ext_s = 0, ext_e = 0;
   memset(&w, 0, sizeof w);
@@ -6144,25 +6171,9 @@ static void lower_stmt_exprs(const char *s, size_t n, Buf *o) {
       stmt = 0;
     i++;
   }
-  qsort(w.ed, w.ne, sizeof *w.ed, lw_edit_cmp);
-  for (k = 0; k < w.ne; k++) {
-    LwEdit *x = &w.ed[k];
-    size_t p;
-    if (x->a < pos)
-      continue;
-    bput(o, s + pos, x->a - pos);
-    bputs(o, x->r);
-    for (p = x->a; p < x->b; p++)
-      if (s[p] == '\n')
-        bputc(o, '\n');
-    pos = x->b;
-  }
-  bput(o, s + pos, n - pos);
+  lw_apply(s, n, &w, o);
   bputc(o, 0);
   o->n--;
-  for (k = 0; k < w.ne; k++)
-    free(w.ed[k].r);
-  free(w.ed);
   free(w.ps);
 }
 
@@ -6351,6 +6362,304 @@ static char *gnu_expand(const char *text, size_t len, const char *path) {
   bputc(&o, 0);
   o.n--;
   return o.p;
+}
+
+/* A statement expression that is an operand, in a statement with no conditional operator before it: its block is
+ * hoisted before the statement, as T name; { BODY } with the block's last statement assigned to name, and the
+ * expression is name. T is the value's type, from the analyzer. Sites are matched to the analyzer's rows in the order
+ * their blocks close, which is the order the analyzer finishes them. */
+typedef struct {
+  size_t p, b, c, e, rank;
+  int nested, ok;
+} SeSite;
+
+/* the statement expressions of the text: each '{' whose previous character is '(' (a '({'), with its ')' */
+static SeSite *se_sites(const char *s, size_t n, size_t *nout) {
+  SeSite *v = NULL;
+  size_t nv = 0, cv = 0, i = 0, a;
+  *nout = 0;
+  while (i < n) {
+    i = lw_ws(s, n, i);
+    if (i >= n)
+      break;
+    if (s[i] == '"' || s[i] == '\'') {
+      i = lw_lit(s, n, i);
+      continue;
+    }
+    if (s[i] == '{') {
+      size_t pb = i;
+      while (pb > 0 && isspace((unsigned char)s[pb - 1]))
+        pb--;
+      if (pb > 0 && s[pb - 1] == '(') {
+        SeSite x;
+        size_t r;
+        memset(&x, 0, sizeof x);
+        x.p = pb - 1;
+        x.b = i;
+        x.c = lw_close(s, n, i);
+        r = x.c < n ? lw_ws(s, n, x.c + 1) : n;
+        x.ok = r < n && s[r] == ')';
+        x.e = r + 1;
+        PUSH(v, nv, cv, x);
+      }
+    }
+    i++;
+  }
+  for (a = 0; a < nv; a++) {
+    size_t q;
+    v[a].nested = 0;
+    for (q = 0; q < nv; q++)
+      if (q != a && v[q].b > v[a].b && v[q].b < v[a].c)
+        v[a].nested = 1;
+  }
+  *nout = nv;
+  return v;
+}
+
+/* whether a statement expression at p may be hoisted, given its statement starts at st: no conditional operator, comma
+ * or keyword statement before it in the statement */
+static int se_context(const char *s, size_t n, size_t st, size_t p) {
+  size_t i = lw_ws(s, n, st), d = 0;
+  static const char *const kws[] = {"if", "while", "for", "switch", "do", "else", "case", "default", "goto", NULL};
+  if (i >= p)
+    return 1;
+  if (s[i] && (isalpha((unsigned char)s[i]) || s[i] == '_')) {
+    size_t e = i;
+    size_t k;
+    while (e < n && (isalnum((unsigned char)s[e]) || s[e] == '_'))
+      e++;
+    for (k = 0; kws[k]; k++)
+      if (strlen(kws[k]) == e - i && !memcmp(kws[k], s + i, e - i))
+        return 0;
+  }
+  for (i = st; i < p; i++) {
+    if (s[i] == '"' || s[i] == '\'') {
+      i = lw_lit(s, n, i) - 1;
+      continue;
+    }
+    if (s[i] == '(')
+      d++;
+    else if (s[i] == ')' && d)
+      d--;
+    else if (s[i] == '?' || (s[i] == '&' && i + 1 < n && s[i + 1] == '&') ||
+             (s[i] == '|' && i + 1 < n && s[i + 1] == '|') || (s[i] == ',' && d == 0))
+      return 0;
+  }
+  return 1;
+}
+
+/* the text with the operand statement expressions hoisted, given the value type of each one in analyzer order (NULL
+ * when the analyzer refused it). Returns 0 when the sites and rows don't match, and nothing is changed. */
+static int stmt_operands(const char *s, size_t n, const char **rt, size_t nr, Buf *o) {
+  size_t ns = 0, i = 0, j = 0, st = 0, k, pd = 0;
+  SeSite *v = se_sites(s, n, &ns);
+  LwState w;
+  size_t *order;
+  int any = 0;
+  if (ns != nr || !ns) {
+    free(v);
+    return 0;
+  }
+  memset(&w, 0, sizeof w);
+  order = calloc(ns, sizeof *order);
+  if (!order)
+    die("out of memory", NULL);
+  for (k = 0; k < ns; k++)
+    order[k] = k;
+  /* rank by the closing brace: the analyzer finishes an inner block before the one around it */
+  for (k = 0; k < ns; k++) {
+    size_t m;
+    for (m = k + 1; m < ns; m++)
+      if (v[order[m]].c < v[order[k]].c) {
+        size_t t = order[k];
+        order[k] = order[m];
+        order[m] = t;
+      }
+  }
+  for (k = 0; k < ns; k++)
+    v[order[k]].rank = k;
+  while (i < n && j < ns) {
+    i = lw_ws(s, n, i);
+    if (i >= n)
+      break;
+    if (i == v[j].p) {
+      SeSite *x = &v[j];
+      if (!x->nested && x->ok && rt[x->rank] && se_context(s, n, st, i)) {
+        size_t ls = 0, le = 0, q;
+        int clean = 1;
+        for (q = x->b; q < x->c; q++)
+          if (s[q] == '\n' && q + 1 < x->c && s[lw_ws(s, n, q + 1)] == '#')
+            clean = 0;
+        if (clean && lw_last_stmt(s, n, x->b, x->c, &ls, &le) && lw_expr_stmt(s, ls, le)) {
+          char name[32];
+          Buf ins = {0};
+          snprintf(name, sizeof name, "automod_se_%zu", x->rank);
+          bfmt(&ins, "%s %s; ", rt[x->rank], name);
+          for (q = x->b; q < ls; q++)
+            bputc(&ins, s[q] == '\n' ? ' ' : s[q]);
+          bfmt(&ins, "%s = ", name);
+          for (q = ls; q <= x->c; q++)
+            bputc(&ins, s[q] == '\n' ? ' ' : s[q]);
+          lw_edit(&w, st, st, ins.p);
+          free(ins.p);
+          {
+            Buf nl = {0};
+            bputs(&nl, name);
+            for (q = x->p; q < x->e; q++)
+              if (s[q] == '\n')
+                bputc(&nl, '\n');
+            lw_edit(&w, x->p, x->e, nl.p);
+            free(nl.p);
+          }
+          any = 1;
+          i = x->e;
+          j++;
+          continue;
+        }
+      }
+      j++;
+      i = x->p + 1;
+      continue;
+    }
+    if (s[i] == '"' || s[i] == '\'') {
+      i = lw_lit(s, n, i);
+      continue;
+    }
+    if (s[i] == '(')
+      pd++;
+    else if (s[i] == ')' && pd)
+      pd--;
+    if (s[i] == '{' || s[i] == '}')
+      st = i + 1;
+    else if (s[i] == ';' && pd == 0)
+      st = i + 1;
+    else if (isalpha((unsigned char)s[i]) || s[i] == '_') {
+      size_t e = i;
+      while (e < n && (isalnum((unsigned char)s[e]) || s[e] == '_'))
+        e++;
+      if ((e - i == 4 && !memcmp(s + i, "else", 4)) || (e - i == 2 && !memcmp(s + i, "do", 2)))
+        st = e;
+      i = e;
+      continue;
+    }
+    i++;
+  }
+  free(order);
+  free(v);
+  if (!any) {
+    free(w.ed);
+    return 0;
+  }
+  lw_apply(s, n, &w, o);
+  return 1;
+}
+
+static int auto_header_span(const char *text, size_t len, size_t *s, size_t *e);
+static void auto_names(const char *stem, char **cstem, char **copy);
+static char *auto_path(const char *root, const char *rel);
+static char *auto_analysis(const char *text, size_t len, size_t hs, size_t he, const char *env, const char *name,
+                           size_t *nout);
+static const char *base_of(const char *path);
+static int unit_decls(const char *dir, const char *stem, const Buf *text, const char *cdir, const char *base,
+                      const char *rp, const char *hdr, int *unres, char **un, int *ul);
+static int row_split(char *s, char **file, char **nm, char **ty, int *line, char **kind);
+static char **lines_of(const char *path, size_t *nout);
+static const char *g_auto_out;
+static char *auto_target(const Mod *m, int *plain);
+static char *auto_stem(const char *target);
+
+/* the analyzer's rows for a unit's text, in the auto-units folder: its statement expressions' rows, or NULL */
+static char *stmt_rows(const Mod *m, const char *stem, const char *text, size_t len, const char *root) {
+  char *cstem, *copy, *sf, *cdir, *fv, *hdr, *analysis, *un = NULL, *rp;
+  size_t hs = 0, he = 0, alen = 0;
+  int unres = 0, ul = 0, rc;
+  Buf tb = {0}, rf = {0};
+  if (!auto_header_span(text, len, &hs, &he))
+    return NULL;
+  auto_names(stem, &cstem, &copy);
+  sf = auto_path(root, AUTO_DIR "/auto-units");
+  cdir = xstrdup(root && *root ? root : ".");
+  fv = auto_path(root, AUTO_DIR "/views/full.h");
+  mkdirs(sf);
+  if (access(fv, F_OK) == 0)
+    hdr = xstrdup("../views/full.h");
+  else
+    hdr = g_auto_out[0] == '/' ? xstrdup(g_auto_out) : join("../..", g_auto_out);
+  free(fv);
+  analysis = auto_analysis(text, len, hs, he, hdr, base_of(m->path), &alen);
+  bput(&tb, analysis, alen);
+  free(analysis);
+  bfmt(&rf, "%s/%s.rows", sf, cstem);
+  rp = rf.p;
+  rc = unit_decls(sf, cstem, &tb, cdir, m->path, rp, hdr, &unres, &un, &ul);
+  free(tb.p);
+  free(un);
+  free(sf);
+  free(cdir);
+  free(hdr);
+  free(cstem);
+  free(copy);
+  if (rc != 0) {
+    free(rp);
+    return NULL;
+  }
+  return rp;
+}
+
+/* the statement expressions' operands in each module's unit: analyzed, and the operands hoisted */
+static void stmt_units(const Mod *ms, size_t n, const char *root) {
+  size_t k;
+  for (k = 0; k < n; k++) {
+    int plain = 0;
+    char *t, *full, *text, *stem, *rp;
+    size_t len = 0, nl = 0, nr = 0, q;
+    char **rows;
+    const char **rt;
+    const char *base;
+    Buf out = {0};
+    if (ms[k].is_inst || !ms[k].unit)
+      continue;
+    t = auto_target(&ms[k], &plain);
+    if (!t)
+      continue;
+    full = auto_path(root, t);
+    text = slurp(full, &len);
+    if (!text || !text_has_stmt_expr(text, len)) {
+      free(text);
+      free(full);
+      free(t);
+      continue;
+    }
+    stem = auto_stem(t);
+    rp = stmt_rows(&ms[k], stem, text, len, root);
+    if (rp) {
+      base = base_of(ms[k].path);
+      rows = lines_of(rp, &nl);
+      rt = calloc(nl ? nl : 1, sizeof *rt);
+      if (!rt)
+        die("out of memory", NULL);
+      for (q = 0; q < nl; q++) {
+        char *file, *nm, *tyr, *kind;
+        int line;
+        if (!row_split(rows[q], &file, &nm, &tyr, &line, &kind) || strcmp(file, base))
+          continue;
+        if (!strcmp(kind, "StmtExprValue"))
+          rt[nr++] = tyr;
+        else if (!strcmp(kind, "StmtExprRefuse"))
+          rt[nr++] = NULL;
+      }
+      if (stmt_operands(text, len, rt, nr, &out))
+        write_str(full, &out);
+      free(rt);
+      free(rows);
+      free(rp);
+    }
+    free(out.p);
+    free(stem);
+    free(text);
+    free(full);
+    free(t);
+  }
 }
 
 static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t srclen, const char *root,
@@ -13961,10 +14270,25 @@ static int ta_expr_stmt_start(ta_P *p) {
 
 /* A GNU statement expression, ({ ... }): its statements are typed in their own scope, and its value is the
  * last statement's, when that is an expression; otherwise void. */
+static void ta_row_now(ta_Tok *pos, const char *kind, const char *canon);
+
+/* the row of a statement expression, at its '{': its value's C spelling, or a refusal when the value has no C name or
+ * is void (so the lowering leaves it as written) */
+static void ta_stmt_expr_row(ta_Tok *open, ta_Type *t) {
+  char *c = ta_cspell(t);
+  if (strchr(c, '(') || strchr(c, '[') || strstr(c, " @") || !strcmp(c, "void"))
+    ta_row_now(open, "StmtExprRefuse", "");
+  else
+    ta_row_now(open, "StmtExprValue", c);
+  free(c);
+}
+
 static ta_Type *ta_stmt_expr(ta_P *p) {
   ta_Type *val = ta_builtin_type("void");
+  ta_Tok *open;
   if (!ta_isp(p, "{"))
     ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected { in a statement expression", NULL);
+  open = ta_pk(p);
   ta_scope_push();
   ta_adv(p);
   while (!ta_isp(p, "}")) {
@@ -13985,6 +14309,7 @@ static ta_Type *ta_stmt_expr(ta_P *p) {
   }
   ta_adv(p);
   ta_scope_pop();
+  ta_stmt_expr_row(open, val);
   return val;
 }
 
@@ -29020,6 +29345,7 @@ int main(int argc, char **argv) {
           run_hub(ms, n, out, AUTO_DIR);
       }
       auto_units(ms, n, nroot);
+      stmt_units(ms, n, nroot);
     }
 #endif
     /* the monomorphized output is checked once the pass has written its types */
