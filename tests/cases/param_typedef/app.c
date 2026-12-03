@@ -3,5 +3,5 @@
 #include "mod.h"
 int app_run(void) {
   pair(int, int) p = {2, 3};
-  return pair_int_int_sum(&p);
+  return pair_sum_int_int(&p);
 }

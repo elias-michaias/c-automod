@@ -22,8 +22,8 @@ def run(p):
             p.write(f, harness.case('body_infer', f).read_text())
         p.hub(*MODULES, 'app.c', 'run.c')
         header = p.header()
-        p.check('option_float_some' in header, f'{mode}: option(float) should come from pick\'s body')
-        p.check('pick_float_has' in header, f'{mode}: pick(float) should come from wrap\'s body')
+        p.check('option_some_float' in header, f'{mode}: option(float) should come from pick\'s body')
+        p.check('pick_has_float' in header, f'{mode}: pick(float) should come from wrap\'s body')
         for f in ['app.c', 'run.c']:
             p.cc(f'-std={std}', '-Wall', '-Wextra', '-Werror', '-I.', '-c', f, '-o', f[:-2] + '.o')
         p.link('demo', ['app.o', 'run.o'])

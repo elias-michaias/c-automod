@@ -39,7 +39,7 @@ A project whose build fails writes no header, so its files show `mod.h` not foun
 **Go-to-definition.** The server answers for every top-level name it generates: functions, types, typedefs, macros, and globals. That includes:
 
 - declarations in plain modules,
-- template instances (`vec_int_push` goes to the template's `vec_push`),
+- template instances (`vec_push_int` goes to the template's `vec_push`),
 - functor instances (`IntSet_insert` goes to the functor's `Set_insert`, and an alias such as `#define IntSet Set(IntOrd)` goes to its own line),
 - names of a module that satisfies a signature (`IntOrd_compare` goes to the module that defines it),
 - a template's operation, called with its types (`vec_push(int)` goes to the template's `vec_push`), and its dispatch symbol (`vec_push_` goes there too),

@@ -145,7 +145,7 @@ A file uses a template by calling it, and imports the template to see its instan
 
 int app_run(void) {
     vec(int) nums = {0};        /* vec(int) is vec_int */
-    vec_push(int)(&nums, 3);    /* vec_int_push */
+    vec_push(int)(&nums, 3);    /* vec_push_int */
     return nums.len;
 }
 ```
@@ -161,8 +161,8 @@ A call of a template's function names the types it's for, in its own parentheses
 ```c
 vec(int) nums = {0};
 vec(double) reals = {0};
-vec_push(int)(&nums, 3);        /* vec_int_push */
-vec_push(double)(&reals, 2.5);  /* vec_double_push */
+vec_push(int)(&nums, 3);        /* vec_push_int */
+vec_push(double)(&reals, 2.5);  /* vec_push_double */
 ```
 
 The name is a macro: `vec_push(T)` expands to `vec_##T##_push`, so the call picks the instance from the type it names. There is no plain-name form: `vec_push(&nums, 3)` is refused by the compiler. The `dispatch` setting doesn't change these calls, see [Dispatch symbols](#dispatch-symbols) for the calls that choose the instance from the arguments.
@@ -174,8 +174,8 @@ With `dispatch=c11` or `dispatch=builtin` in `automod.conf`, a template's functi
 ```c
 vec(int) nums = {0};
 vec(double) reals = {0};
-vec_push_(&nums, 3);        /* vec_int_push */
-vec_push_(&reals, 2.5);     /* vec_double_push */
+vec_push_(&nums, 3);        /* vec_push_int */
+vec_push_(&reals, 2.5);     /* vec_push_double */
 ```
 
 The symbol picks the instance from the arguments whose type is the template's, as a pointer (`struct vec(T) *`) or by value (`struct vec(T)`). It checks them in argument order: the first selects the instance, and each later one must be that instance too. A call that mixes two instances, or passes some other type where the template's is expected, is a compile error. A parameter of the template's type by value, such as the `T x` of `vec_push`, chooses nothing, since the pointer already names the instance, so a literal converts as it does for any call. Where no other argument names the type, as in `option_some(T)(T v)`, the value does choose: `option_some_(21)` is `option_int_some`. `c11` selects with `_Generic`, which needs C11. `builtin` uses GCC and Clang's `__builtin_choose_expr`, and works in C99.
@@ -204,11 +204,11 @@ void user_fill(f)(struct user(f) *s, f(int) v) { s->filled = 1; s->value = v; }
 f(int) user_get(f)(const struct user(f) *s) { return s->value; }
 ```
 
-The file that passes a constructor imports it, as `app.c` does with `(option, result, user)`. Each function's head uses the parameter `f`, so it lists it: `user_get(f)(...)` is the function `user_get`, with the constructor as its type argument. The body only uses the constructor's type: its functions are named per instance (`option_int_some`), so the file that calls them is the one that knows the instance. `tests/cases/hkt` is a working example.
+The file that passes a constructor imports it, as `app.c` does with `(option, result, user)`. Each function's head uses the parameter `f`, so it lists it: `user_get(f)(...)` is the function `user_get`, with the constructor as its type argument. The body only uses the constructor's type: its functions are named per instance (`option_some_int`), so the file that calls them is the one that knows the instance. `tests/cases/hkt` is a working example.
 
 ### Names inside a template
 
-Each name the template declares is renamed per instance, so `vec` becomes `vec_int`, and `vec_push` becomes `vec_int_push`. Every name the template declares therefore starts with the template's name, followed by `_` or nothing. [Names](#names) has the full rule.
+A template's type is renamed per instance: `vec` becomes `vec_int`. A function keeps its own name and takes the instance's arguments after it: `vec_push` becomes `vec_push_int`. So a function's name can be anything, and it doesn't need the name of any type. [Names](#names) has the full rule.
 
 ### Templates that use other templates
 
@@ -233,11 +233,11 @@ int vec_push(T)(vec(T) *v, T x) { /* ... */ return 1; }
 The hub writes a macro for each name, `#define vec_new(T) vec_##T##_new`, so the caller spells the types:
 
 ```c
-vec(int) v = vec_new(int)();      /* vec_int_new() */
-vec_push(int)(&v, 3);             /* vec_int_push */
+vec(int) v = vec_new(int)();      /* vec_new_int() */
+vec_push(int)(&v, 3);             /* vec_push_int */
 ```
 
-A function's own type argument is written the same way. `option_map(T, U)` takes the owner's type first and its own second, so `option_map(int, float)` is the copy for an `option(int)` with `float`, made as `option_int_map_float`:
+A function's own type argument is written the same way. `option_map(T, U)` takes the owner's type first and its own second, so `option_map(int, float)` is the copy for an `option(int)` with `float`, made as `option_map_int_float`:
 
 ```c
 option(U) option_map(T, U)(const option(T) *src, U (*f)(T)) { ... }
@@ -249,7 +249,7 @@ The rules, checked when the template is read:
 - An own type argument in the list must appear in the head: `box_get(U)(int x)` is refused, since `U` is not used.
 - The template's parameters come first in the list, in their order, then the function's own type arguments.
 - A head that uses no template type needs no list. With its own type argument named, as in `box_get(U)(U *p)`, a call names it: `box_get(int)`.
-- The name must start with the template's name.
+- A type's name must start with the template's name. A function's name is free: its instance adds the arguments after it.
 
 ### Private parts of a template
 
@@ -400,7 +400,8 @@ Every name in a program is a C name, so names have to be unique, and some are re
 |---|---|---|---|
 | Declaration in a plain module | Any name. Keep it unique across the project; a module prefix is the usual convention | `geom_dist2` | No. A clash shows up at link time |
 | `static` function in a plain module | Private to its file | `static int helper` | — |
-| Template's functions, types, and `static`s | Start with the template's name, then `_` or nothing | `vec`, `vec_push` | Yes |
+| Template's type | Start with the template's name, then `_` or nothing; an instance adds its arguments after the name | `vec`, `vec_ref`; instance `vec_int` | Yes |
+| Template's function | Any name; an instance adds its arguments after the name | `vec_push`; instance `vec_push_int` | Yes |
 | Helper macro in a private region | Exempt | `#define For vec(T)` | — |
 | Signature's names | Written without a prefix (`t`, `compare`); a module asserting the signature gets its own prefix | `IntOrd_t`, `IntOrd_compare` | Yes |
 | Functor's own names | Written without a prefix (`insert`, `size`); each instance gets its prefix | `IntSet_insert` | Yes |
@@ -429,7 +430,7 @@ int app_run(void) { vec_t a = {{0}, 0}; return vec_push(&a, 1); }
 
 The build compiles a copy of each file of the module, in which each name the module declares is renamed `<module>_<name>`, and the header declares the prefixed names. The source keeps `push`, and the copy keeps every line, so an error points at the source line. Every file of the module is renamed together, so `helper`, declared in one file and called from another, is `vec_helper` in both. Static names keep their names, and so does `main`.
 
-The main type is `t`, which is `vec_t` to importers, as in OCaml. A declaration named like the module itself, such as `struct vec`, is refused, with the suggestion to name it `t`. Two things are refused: a declared name used as a member (`p->push` in the same file), since renaming it would break the access, and a file that already uses the prefixed form (`vec_push`) for something else. A template with `#define unprefixed` renames its members the same way, `push(t)` becomes `vec_push(t)`, and instances are `vec_int_push`.
+The main type is `t`, which is `vec_t` to importers, as in OCaml. A declaration named like the module itself, such as `struct vec`, is refused, with the suggestion to name it `t`. Two things are refused: a declared name used as a member (`p->push` in the same file), since renaming it would break the access, and a file that already uses the prefixed form (`vec_push`) for something else. A template with `#define unprefixed` renames its members the same way: `push(T)` becomes `vec_push(T)`, and its instance is `vec_push_int`. The template's own type is `t(T)`, which is `vec_t(T)`, and its instances are `vec_t_int`.
 
 This is a prototype. Macros keep their names, and a macro body that uses a declared name isn't renamed, so write such a macro with the prefixed name. Enum constants keep their names. A local variable with a declared name is renamed with it, and the editor shows the source's names, not the prefixed ones. Signatures and functors don't need the marker: their names need no prefix by default, as [Signatures and functors](#signatures-and-functors) describes.
 

@@ -5,7 +5,7 @@ same name with different parameters is refused, and that refusal is in bad/, a p
 import harness
 
 PROJECT = None
-INSTANCES = ['option_int', 'pair_int', 'pair_int_sum', 'CPtr_int']
+INSTANCES = ['option_int', 'pair_int', 'pair_sum_int', 'CPtr_int']
 EXPECT = '21 7 21'
 
 

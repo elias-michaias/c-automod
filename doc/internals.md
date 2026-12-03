@@ -27,7 +27,7 @@ The trick is that it gets most of its work from C's own preprocessor, and from C
 A template is a type constructor, declared inside a module by its head, `struct vec(T)`, in the file of module `vec`. It isn't a unit of its own: the module is the only unit that's imported as a namespace, and the template is a type inside it. automod doesn't parse its body. A call such as `vec(int)` makes an instance, and the instance is the template's tokens, copied, with three rewrites:
 
 - a parameter, such as `T`, becomes its argument, `int`;
-- a name the template declares is renamed with the instance's prefix, so `vec_push` becomes `vec_int_push`, and `struct vec(T)` becomes `struct vec_int`;
+- a name the template declares is renamed with the instance's prefix, so `vec_push` becomes `vec_push_int`, and `struct vec(T)` becomes `struct vec_int`;
 - the template's private defaults are dropped. A module's other declarations go to the module's own unit, which the build compiles.
 
 A declaration goes to the template when it uses the template's parameter, or a name that a template declaration uses. A `#define` whose body uses the parameter, such as `#define For vec(T)`, is one of those names: when a file has one, all its declarations go to the template, since automod can't see what a macro expands to.
@@ -37,7 +37,7 @@ Here is the instance the quickstart's `vec` makes for `int`, as the hub writes i
 ```c
 struct vec_int { int *items; int len, cap; };
 
-static inline int vec_int_push(struct vec_int *v, int x) {
+static inline int vec_push_int(struct vec_int *v, int x) {
     ...
 }
 ```
@@ -49,7 +49,7 @@ Why there's no parser:
 - **The C compiler checks the result.** The instance is ordinary C, so the compiler checks it. The `#line` directives make its errors point at the template, which is what you edit.
 - **Only what's called is made.** A template with no calls produces no code.
 
-The costs are real. A template's declared names must start with the template's name, because that prefix is how an instance renames them, and the hub refuses a template whose names don't. The parameters are types only. A template's body is checked only when an instance of it is compiled.
+The costs are real. A template's type must start with the template's name, because that prefix is how an instance renames it, and the hub refuses a template whose type doesn't. A function takes the instance's arguments after its own name, so it needs no template name. The parameters are types only. A template's body is checked only when an instance of it is compiled.
 
 The names come from two places. The scanner finds the names the template declares, and the C preprocessor makes the call `vec(int)` turn into `vec_int`. automod writes that macro into the header:
 
@@ -61,7 +61,7 @@ So automod copies the code, and the preprocessor names it. Neither one knows the
 
 ## Associated functions
 
-`vec_push` is an associated function of `vec`, and it's an ordinary declared name, renamed for each instance: `vec_int_push`, `vec_double_push`. Its head names its type, `vec_push(T)`, so the hub writes a macro that picks the instance from the name the call gives: `#define vec_push(T) vec_##T##_push`.
+`vec_push` is an associated function of `vec`, and it's an ordinary declared name, renamed for each instance by adding the arguments: `vec_push_int`, `vec_push_double`. Its head names its type, `vec_push(T)`, so the hub writes a macro that picks the instance from the name the call gives: `#define vec_push(T) vec_##T##_push`.
 
 C has no type inference, so a call can't pick an instance from the types of its arguments by itself. A call names its type, `vec_push(int)(&nums, 3)`. With `dispatch=c11` or `builtin`, automod also writes the dispatch symbol `vec_push_`: a macro that compares the type of each argument of the template's type with the instances', in argument order, and calls the one that matches, with `_Generic` or `__builtin_choose_expr`. A type no instance has ends in `automod_no_instance`, which the program doesn't link.
 

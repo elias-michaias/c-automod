@@ -96,8 +96,8 @@ Run `automod hub` with your project's files, as usual. The hub renames the packa
 
 int app_run(void) {
     my_vec(int) v = {{0}, 0};     /* the package's vec(int) */
-    my_vec_int_push(&v, 3);
-    return my_vec_int_total(&v);
+    my_vec_push_int(&v, 3);
+    return my_vec_total_int(&v);
 }
 ```
 

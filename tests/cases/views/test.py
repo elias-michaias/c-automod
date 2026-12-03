@@ -28,11 +28,11 @@ def run(p):
     p.check(p.path('.automod/views/app.h').exists(), 'the default should write a view per module')
     p.check('CMOD_VIEWM_app' in stub, 'mod.h should pick the views')
     p.check(len(stub) * 4 < len(full), 'mod.h should be a stub, not the header')
-    p.check('vec_int_push(' not in stub, 'mod.h should not hold the declarations')
+    p.check('vec_push_int(' not in stub, 'mod.h should not hold the declarations')
     p.note('views: on is the default, mod.h is a stub ok')
 
     off = build(p, 'views=off\n')
     p.check(not p.path('.automod/views').exists(), 'views=off should write no views')
-    p.check('vec_int_push(' in p.read('mod.h'), 'views=off should write the full header in mod.h')
+    p.check('vec_push_int(' in p.read('mod.h'), 'views=off should write the full header in mod.h')
     p.check(on == off, f'both layouts should print the same: {on!r} vs {off!r}')
     p.note('views: off writes one header, same output ok')

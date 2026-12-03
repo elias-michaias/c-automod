@@ -727,6 +727,8 @@ typedef struct {
   size_t nparsig, cparsig;
   char **decl; /* names a template declares: renamed in each instance */
   size_t ndecl, cdecl;
+  char **fdecl; /* the functions among them: a function is named by its own name and the instance's arguments */
+  size_t nfdecl, cfdecl;
   int has_mem;     /* a module file with a template member: #define template NAME, (...) */
   int mem_line;    /* the first member's: mems[0] */
   size_t mem_off, mem_len;
@@ -3285,9 +3287,15 @@ static char *source_dir(const char *autodir) {
   return join(autodir, g_gen ? g_gen : "gen");
 }
 
-/* a template name becomes the instance's: vec -> vec_int, vec_push -> vec_int_push */
+/* a template's names become the instance's. A type takes the template's name for its own: vec_ref -> vec_int_ref.
+ * A function keeps its own name, and takes the instance's arguments after it: vec_push -> vec_push_int. */
 static void put_renamed(Buf *o, const Inst *in, const char *s, size_t len) {
   size_t tl = strlen(in->tmpl->modname);
+  if (name_index(in->tmpl->fdecl, in->tmpl->nfdecl, s, len) >= 0) {
+    bput(o, s, len);
+    bputs(o, in->inst + tl);
+    return;
+  }
   bputs(o, in->inst);
   bput(o, s + tl, len - tl);
 }
@@ -3347,15 +3355,15 @@ static long explicit_at(const Mod *tm, const Tok *t, size_t cnt, size_t i) {
  * head's ')', or -1 when the tokens at i are not such a head. */
 static long head_inst(Buf *o, const Inst *in, const Tok *t, size_t cnt, size_t i) {
   const Tok *k = &t[i];
-  size_t tl = strlen(in->tmpl->modname), g;
+  size_t g;
   long close = -1;
   Buf nm = {0};
-  if (k->len <= tl || memcmp(k->s, in->tmpl->modname, tl) || i + 1 >= cnt || !tp(&t[i + 1], '('))
+  if (i + 1 >= cnt || !tp(&t[i + 1], '('))
     return -1;
   /* the copy's own head is named by the copy branch, with its own arguments after the name */
   if (in->mname && k->len == strlen(in->mname) && !memcmp(k->s, in->mname, k->len))
     return -1;
-  if (name_index(in->tmpl->decl, in->tmpl->ndecl, k->s, k->len) < 0)
+  if (name_index(in->tmpl->fdecl, in->tmpl->nfdecl, k->s, k->len) < 0)
     return -1;
   for (g = i + 2; g < cnt; g += 2) {
     if (t[g].kind != T_ID || g + 1 >= cnt)
@@ -3382,9 +3390,8 @@ static long head_inst(Buf *o, const Inst *in, const Tok *t, size_t cnt, size_t i
     if (tp(&t[g + 1], ')'))
       break;
   }
-  bputs(o, in->tmpl->modname);
+  bput(o, k->s, k->len);
   bput(o, nm.p, nm.n);
-  bput(o, k->s + tl, k->len - tl);
   free(nm.p);
   return close;
 }
@@ -4077,6 +4084,17 @@ static const Mod *find_sig(const Mod *ms, size_t n, const char *name);
 static void check_sig_templates(const Mod *ms, size_t n);
 
 /* A template whose parameters are signatures: a functor, which takes modules. */
+static int is_functor(const Mod *m);
+
+/* A template's declared function: in the list of names, and in the functions, which an instance names by the function's
+ * own name. A functor's functions keep the prefix rule, so they're not in the list. */
+static void add_decl_fn(Mod *m, const char *name) {
+  if (name_index(m->decl, m->ndecl, name, strlen(name)) < 0)
+    PUSH(m->decl, m->ndecl, m->cdecl, xstrdup(name));
+  if (!is_functor(m) && name_index(m->fdecl, m->nfdecl, name, strlen(name)) < 0)
+    PUSH(m->fdecl, m->nfdecl, m->cfdecl, xstrdup(name));
+}
+
 static int is_functor(const Mod *m) {
   size_t i;
   for (i = 0; i < m->nparsig; i++)
@@ -4258,7 +4276,9 @@ static void expand_names(Mod *ms, char ***lp, size_t *np, size_t *cp, const ExpI
       const Mod *t = &ms[ix->ow.e[o].v];
       size_t ylo, yhi, y;
       if (strcmp(t->modname, nm)) {
-        PUSH(ni, nni, cni, xstrdup(t->modname));
+        /* a template's name is not a module's: the module that holds it is the import, and it's already there */
+        if (!t->npar)
+          PUSH(ni, nni, cni, xstrdup(t->modname));
         kidx_range(&ix->it, t->modname, &ylo, &yhi);
         for (y = ylo; y < yhi; y++)
           PUSH(ni, nni, cni, xstrdup(ms[ix->it.e[y].v].modname));
@@ -5561,10 +5581,6 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
          * copy per owner and explicit tuple, named by the call. */
         size_t q, nparam = 0, v;
         XItem x;
-        if (strlen(t.it[j].name) <= strlen(ms[i].modname) ||
-            strncmp(t.it[j].name, ms[i].modname, strlen(ms[i].modname)))
-          fail_at(&ms[i], t.it[j].oline,
-                  "a function with explicit type arguments must start with the template's name");
         for (q = 0; q < t.it[j].nxpar; q++)
           if (name_index(ms[i].par, ms[i].npar, t.it[j].xpar[q], strlen(t.it[j].xpar[q])) >= 0)
             nparam++;
@@ -5608,16 +5624,13 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
             bfmt(&g_xmacro, "A%lu, ", (unsigned long)o + 1);
           for (v = 0; v < x.nxpar; v++)
             bfmt(&g_xmacro, "%sB%lu", v ? ", " : "", (unsigned long)v + 1);
-          bfmt(&g_xmacro, ") %s", ms[i].modname);
+          bfmt(&g_xmacro, ") %s", x.name);
           for (o = 0; o < ms[i].npar; o++)
             bfmt(&g_xmacro, "##_##A%lu", (unsigned long)o + 1);
-          if (strlen(x.name) > strlen(ms[i].modname))
-            bfmt(&g_xmacro, "##%s", x.name + strlen(ms[i].modname));
           for (v = 0; v < x.nxpar; v++)
             bfmt(&g_xmacro, "##_##B%lu", (unsigned long)v + 1);
           bfmt(&g_xmacro, "\n");
-          if (name_index(ms[i].decl, ms[i].ndecl, x.name, strlen(x.name)) < 0)
-            PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(x.name));
+          add_decl_fn(&ms[i], x.name);
           if (t.it[j].ndpos && !mitem_unsafe(&t, &t.it[j])) {
             Op op;
             op.name = xstrdup(t.it[j].name);
@@ -5646,12 +5659,11 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           bfmt(mb, "%s%s", v ? ", " : "", x.xpar[v]);
         bfmt(mb, ") ");
         if (nparam) {
-          bfmt(mb, "%s_", ms[i].modname);
+          bfmt(mb, "%s", x.name);
           for (v = 0; v < x.nxpar; v++)
-            bfmt(mb, "##%s%s", x.xpar[v], v + 1 < x.nxpar ? "##_" : "");
-          bfmt(mb, "##%s\n", x.name + strlen(ms[i].modname));
-          if (name_index(ms[i].decl, ms[i].ndecl, x.name, strlen(x.name)) < 0)
-            PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(x.name));
+            bfmt(mb, "##_##%s", x.xpar[v]);
+          bfmt(mb, "\n");
+          add_decl_fn(&ms[i], x.name);
           if (t.it[j].ndpos && !t.it[j].nundis && t.it[j].text && t.it[j].eoff > t.it[j].soff) {
             DFn d;
             size_t q2;
@@ -5689,8 +5701,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           for (v = 0; v < x.nxpar; v++)
             bfmt(mb, "_##%s", x.xpar[v]);
           bfmt(mb, "\n");
-          if (name_index(ms[i].decl, ms[i].ndecl, x.name, strlen(x.name)) < 0)
-            PUSH(ms[i].decl, ms[i].ndecl, ms[i].cdecl, xstrdup(x.name));
+          add_decl_fn(&ms[i], x.name);
         }
         continue;
       }
@@ -5713,6 +5724,11 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         char msg[512];
         if (!names[k])
           continue;
+        if (k == 0 && !is_functor(&ms[i])) {
+          /* a function: its own name, as a generic function's is */
+          add_decl_fn(&ms[i], names[k]);
+          continue;
+        }
         if (!prefixed(names[k], ms[i].modname)) {
           if (ms[i].pkg && vendor_modules_mode(ms[i].pkg)) {
             /* a vendored package kept this name as written: an internal symbol, which a plain
@@ -6172,8 +6188,10 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           kidx_range(&sidx, key.p, &lo, &hi);
           for (q = lo; q < hi; q++) {
             size_t y = sidx.e[q].v;
-            if (y != i && name_index(ms[i].imp, ms[i].nimp, ms[y].modname, strlen(ms[y].modname)) < 0)
-              PUSH(ms[i].imp, ms[i].nimp, ms[i].cimp, xstrdup(ms[y].modname));
+            /* a template is imported with its module: its own name may not be the module's */
+            const char *imp = ms[y].npar && ms[y].owner ? ms[y].owner : ms[y].modname;
+            if (y != i && name_index(ms[i].imp, ms[i].nimp, imp, strlen(imp)) < 0)
+              PUSH(ms[i].imp, ms[i].nimp, ms[i].cimp, xstrdup(imp));
           }
         }
         free(key.p);
@@ -7676,7 +7694,7 @@ static long tuple_instance(const Mod *ms, size_t n, const char *tmpl, const Op *
   free(key);
   if (k == n)
     return -1;
-  bfmt(&b, "%s%s", ms[k].modname, op->name + strlen(tmpl));
+  bfmt(&b, "%s%s", op->name, ms[k].modname + strlen(tmpl));
   for (v = nowner; v < g_xtup[g].nargs; v++)
     bfmt(&b, "_%s", g_xtup[g].args[v]);
   *fn = b.p;
@@ -7843,7 +7861,6 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
       continue;
     for (j = 0; j < ms[i].nops; j++) {
       const Op *op = &ms[i].ops[j];
-      const char *suffix = op->name + strlen(ms[i].tmpl) + 1;
       size_t ar = (size_t)op->arity, a, nk = 0, ck = 0, ndi, g;
       size_t *kset = NULL;
       DInst *di;
@@ -7896,7 +7913,8 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
           int ok = 1;
           if (!ms[k].is_inst || strcmp(ms[k].tmpl, ms[i].tmpl))
             continue;
-          bfmt(&fnb, "%s_%s", ms[k].modname, suffix);
+          /* the instance's copy of the function: its name, then the instance's arguments */
+          bfmt(&fnb, "%s%s", op->name, ms[k].modname + strlen(ms[i].tmpl));
           di[k].fn = fnb.p;
           di[k].ty = xrealloc(NULL, op->ndpos * sizeof *di[k].ty);
           memset(di[k].ty, 0, op->ndpos * sizeof *di[k].ty);
@@ -22305,6 +22323,7 @@ typedef struct {
 static RnInst *rn_inst;
 static size_t rn_ninst, rn_cinst;
 static size_t *rn_iord; /* rn_inst's indices, sorted by pre: the lookup in rn_inst_to */
+static size_t *rn_isuf; /* rn_inst's indices, sorted by the arguments after the template's name: a function's lookup */
 static const char *rn_prefix;
 
 typedef struct RnFile RnFile;
@@ -23501,6 +23520,16 @@ static int rn_inst_cmp(const void *a, const void *b) {
   return strcmp(x->pre, y->pre);
 }
 
+/* an instance's arguments: pre is its template's name and them */
+static const char *rn_inst_args(const RnInst *e) {
+  return e->pre + strlen(e->tmpl);
+}
+
+static int rn_isuf_cmp(const void *a, const void *b) {
+  const RnInst *x = &rn_inst[*(const size_t *)a], *y = &rn_inst[*(const size_t *)b];
+  return strcmp(rn_inst_args(x), rn_inst_args(y));
+}
+
 /* the instance whose pre is the first n bytes of s, or -1 */
 static long rn_inst_find(const char *s, size_t n) {
   size_t lo = 0, hi = rn_ninst;
@@ -23526,13 +23555,19 @@ static void rn_inst_index(void) {
     rn_iord[i] = i;
   if (rn_ninst)
     qsort(rn_iord, rn_ninst, sizeof *rn_iord, rn_inst_cmp);
+  free(rn_isuf);
+  rn_isuf = xrealloc(NULL, (rn_ninst ? rn_ninst : 1) * sizeof *rn_isuf);
+  for (i = 0; i < rn_ninst; i++)
+    rn_isuf[i] = i;
+  if (rn_ninst)
+    qsort(rn_isuf, rn_ninst, sizeof *rn_isuf, rn_isuf_cmp);
 }
 
-/* The renamed form of an identifier that's a template instance, or NULL. An instance's
- * name is its template's name and arguments, and its functions are that name and the
- * template's operation: vec_int_push is vec_push of vec(int). The instance is looked up by
- * each prefix that ends at an '_', so the cost doesn't grow with the number of instances. */
-static char *rn_inst_to(const Tok *x) {
+/* The renamed form of an identifier that's a template instance, or NULL. An instance's name is its template's name and
+ * arguments. A function's instance is the function's name and the arguments: vec_push_int is vec_push of vec(int), and
+ * an alias is the name itself. The instances are looked up by their arguments, and by the alias, so the cost doesn't
+ * grow with the number of instances. */
+static char *rn_inst_to_prefix(const Tok *x) {
   size_t k;
   for (k = 1; k <= x->len; k++) {
     long idx;
@@ -23559,6 +23594,50 @@ static char *rn_inst_to(const Tok *x) {
         bput(&to, x->s + k + 1, x->len - k - 1);
         return to.p;
       }
+    }
+  }
+  return NULL;
+}
+
+static char *rn_inst_to(const Tok *x) {
+  size_t k;
+  char *r = rn_inst_to_prefix(x);
+  if (r)
+    return r;
+  for (k = 1; k < x->len; k++) {
+    size_t lo = 0, hi = rn_ninst, sl = x->len - k;
+    if (x->s[k] != '_')
+      continue;
+    /* the first instance whose arguments are x's from k on */
+    while (lo < hi) {
+      size_t mid = lo + (hi - lo) / 2;
+      const char *ar = rn_inst_args(&rn_inst[rn_isuf[mid]]);
+      int c = strncmp(ar, x->s + k, sl);
+      if (c == 0 && strlen(ar) != sl)
+        c = strlen(ar) < sl ? -1 : 1;
+      if (c < 0)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    for (; lo < rn_ninst; lo++) {
+      const RnInst *e = &rn_inst[rn_isuf[lo]];
+      const char *ar = rn_inst_args(e);
+      char *fn;
+      int hit;
+      Buf to = {0};
+      if (strlen(ar) != sl || strncmp(ar, x->s + k, sl))
+        break;
+      fn = xstrndup(x->s, k);
+      hit = rn_has(&rn_ord, fn);
+      free(fn);
+      if (!hit)
+        continue;
+      bputs(&to, rn_prefix);
+      bputc(&to, '_');
+      bput(&to, x->s, k);
+      bputs(&to, e->npre + strlen(rn_prefix) + 1 + strlen(e->tmpl));
+      return to.p;
     }
   }
   return NULL;
@@ -25444,7 +25523,7 @@ static MonoOp *mono_op_table(const Mod *ms, size_t n, const char *opn, const cha
     int ok = 1;
     if (!ms[k].is_inst || !ms[k].tmpl || strcmp(ms[k].tmpl, mo->tmpl))
       continue;
-    bfmt(&fnb, "%s_%s", ms[k].modname, opn + strlen(mo->tmpl) + 1);
+    bfmt(&fnb, "%s%s", opn, ms[k].modname + strlen(mo->tmpl));
     tyv = xrealloc(NULL, mo->op->ndpos * sizeof *tyv);
     ptrv = xrealloc(NULL, mo->op->ndpos * sizeof *ptrv);
     for (p = 0; p < mo->op->ndpos && ok; p++) {
@@ -25626,6 +25705,14 @@ static const char *mono_enclosing(const Mod *m, size_t off) {
       return it->name;
   }
   return "";
+}
+
+/* whether name is a function of instance m: a function's name, with the instance's arguments after it. The callee and
+ * the line of a row narrow it to the call. */
+static int mono_inst_fn(const Mod *m, const char *name) {
+  const char *sfx = m->modname + strlen(m->tmpl);
+  size_t el = strlen(name), sl = strlen(sfx);
+  return el > sl && !strcmp(name + el - sl, sfx);
 }
 
 /* the module's monomorphized text: its source with each dispatch call's name replaced by the candidate's */
@@ -25917,12 +26004,11 @@ static void mono_rewrite_instances(Mod *ms, size_t n) {
       continue;
     for (a = 0; a < nedit; a++) {
       size_t g, match = 0, which = (size_t)-1;
-      size_t ml = strlen(m->modname);
       for (g = 0; g < g_nbody_rows && which == (size_t)-1; g++) {
         const MonoGroup *r = &g_body_rows[g];
         if (strcmp(r->callee, ed[a].callee) || r->line != ed[a].line || strcmp(r->file, tb))
           continue;
-        if (strncmp(r->enc, m->modname, ml) || r->enc[ml] != '_')
+        if (!mono_inst_fn(m, r->enc))
           continue;
         if (match++ == ed[a].index)
           which = g;

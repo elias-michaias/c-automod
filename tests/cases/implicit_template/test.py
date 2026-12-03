@@ -6,7 +6,7 @@ import harness
 
 PROJECT = None
 MODULES = ['option.c', 'cptr.c', 'pair.c', 'app.c']
-INSTANCES = ['option_int', 'CPtr_int', 'pair_int', 'pair_int_sum']
+INSTANCES = ['option_int', 'CPtr_int', 'pair_int', 'pair_sum_int']
 # o.some is 21, *p is the same 21, and pair_sum of {3, 4} is 7
 EXPECT = '21 21 7'
 

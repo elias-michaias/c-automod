@@ -19,7 +19,6 @@ REJECTED = [
 # each is refused with its own message
 REFUSED_WITH = [
     (['explicit_wrong_param.c'], "'vec_new' lists U in its type list, but its head doesn't use it"),
-    (['explicit_wrong_name.c'], "a function with explicit type arguments must start with the template's name"),
     (['bare_tag.c'], "'vec' is a template: write its own type as vec(params)"),
     (['bare_type.c'], "'vec' is a template: write its own type as vec(params)"),
     (['decorator.c'], "#define template is for a module's macros: write #define module first"),

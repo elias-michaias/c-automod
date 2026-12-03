@@ -93,7 +93,7 @@ def gen_templates(p, n):
     for i in range(n):
         uses[i % fan].append(
             f'int use{i % fan}_f{i}(void) {{ tpl(ty{i}) a = {{{{0}}, 0}}; '
-            f'return tpl_ty{i}_push(&a, 1) + tpl_ty{i}_size(&a); }}')
+            f'return tpl_push_ty{i}(&a, 1) + tpl_size_ty{i}(&a); }}')
     for j in range(fan):
         body = ['#define module use%d' % j, '#define import (tpl)', '#include "mod.h"',
                 '#include "types.h"'] + uses[j] + ['']
@@ -297,7 +297,7 @@ def lsp_edit(exe, root, path, edits):
         srv.barrier()
         secs.append(time.perf_counter() - t)
     header = header_text(root)
-    ok = f'tpl_ty0_edit{edits - 1}' in header if edits else True
+    ok = f'tpl_edit{edits - 1}_ty0' in header if edits else True
     srv.close()
     return {'edit_seconds': common.stats(secs) if secs else None, 'edits_visible': ok}
 

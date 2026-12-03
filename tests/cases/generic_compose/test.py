@@ -20,9 +20,9 @@ MODULES = ['option.c', 'vec.c', 'stats.c']
 # is 126; the halves 2.5, 1, 4.5, 2 sum to 10, times 2 is 20; the first element squared is 25; the mean 5 times 4
 # is 20; the first element through stats_first_or_ is 5
 EXPECT = '5 20 126 20 25 20 5'
-INSTANCES = ['option_int_some', 'option_int_map_int', 'vec_int_from', 'vec_int_first', 'vec_int_sum',
-             'vec_int_map_int', 'vec_int_map_float', 'vec_float_sum', 'vec_float_first', 'stats_int_first_or',
-             'stats_int_mean']
+INSTANCES = ['option_some_int', 'option_map_int_int', 'vec_from_int', 'vec_first_int', 'vec_sum_int',
+             'vec_map_int_int', 'vec_map_int_float', 'vec_sum_float', 'vec_first_float', 'stats_first_or_int',
+             'stats_mean_int']
 MODES = [('c11', 'out=mod.h\ndispatch=c11\n'),
          ('builtin', 'out=mod.h\ndispatch=builtin\n'),
          ('c11 with fragments', 'out=mod.h\ndispatch=c11\nfragments=on\n')]
@@ -83,7 +83,7 @@ def run_only(p):
     p.write('only.c', ONLY)
     p.write('only_main.c', ONLY_RUN)
     p.hub('option.c', 'vec.c', 'stats.c', 'only.c', 'only_main.c')
-    p.check('stats_int_first_or' in p.header(), 'the dispatch calls should make stats(int)')
+    p.check('stats_first_or_int' in p.header(), 'the dispatch calls should make stats(int)')
     for f in ['only.c', 'only_main.c']:
         p.cc('-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.', '-c', f, '-o', f[:-2] + '.o')
     p.link('only_demo', ['only.o', 'only_main.o'])

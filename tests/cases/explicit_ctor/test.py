@@ -1,6 +1,6 @@
 """explicit_ctor: NAME(T)(params) in a template declares a function whose explicit type argument
 is the template's parameter. The generated NAME(T) macro makes vec_new(int)() the instance's
-vec_int_new(). The template file also parses on its own, through the generated header."""
+vec_new_int(). The template file also parses on its own, through the generated header."""
 import harness
 
 FLAGS = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.']
@@ -8,7 +8,7 @@ FLAGS = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.']
 
 def run(p):
     p.hub('vec.c', 'app.c', 'run.c')
-    p.check(harness.has_line(p.header(), '#define CMOD_I_vec_new(T) vec_##T##_new'),
+    p.check(harness.has_line(p.header(), '#define CMOD_I_vec_new(T) vec_new##_##T'),
             'the header defines the constructor macro')
     p.cc(*FLAGS, '-fsyntax-only', 'vec.c')
     for f in ['app.c', 'run.c']:

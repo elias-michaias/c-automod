@@ -38,7 +38,7 @@ int vec_t_push(t)(struct vec_t(t) *v, t x) { if (v->len == 8) return 0; v->items
 TAPP = '''#define module app
 #define import (vec)
 #include "mod.h"
-int app_run(void) { vec_t(int) a = {{0}, 0}; vec_t_int_push(&a, 1); vec_t_int_push(&a, 2); return a.len; }
+int app_run(void) { vec_t(int) a = {{0}, 0}; vec_t_push_int(&a, 1); vec_t_push_int(&a, 2); return a.len; }
 '''
 
 
@@ -94,7 +94,7 @@ def run(p):
     t.hub('vec.c', 'app.c', 'main.c')
     t.cc(*FLAGS, '-c', 'app.c', '-o', 'app.o')
     t.cc(*FLAGS, '-c', 'main.c', '-o', 'main.o')
-    t.check('vec_t_int_push' in t.header(), 'the template instance should use its own name')
+    t.check('vec_t_push_int' in t.header(), 'the template instance should use its own name')
     t.note('unprefixed: a template renames its members ok')
 
     # the module's own name is refused as a declared name: its type is t
