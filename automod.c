@@ -704,6 +704,8 @@ typedef struct {
   char *modname; /* from "#define module X" */
   char **imp;
   size_t nimp, cimp; /* from "#define import (a, b)" */
+  char **rimp;       /* the import list as the file wrote it: expansion changes imp, the views need this */
+  size_t nrimp, crimp;
   char **exp; /* from "#define export (a, b)": the imports this module passes on */
   size_t nexp, cexp;
   int expline;
@@ -800,6 +802,9 @@ static int g_dispatch = DISP_OFF; /* dispatch= in automod.conf */
 enum { TPL_INLINE, TPL_SOURCE };
 static int g_templates = TPL_INLINE;
 static int g_mono;     /* dispatch=mono: the build compiles monomorphized copies of the modules */
+static Mod *g_vtmpls; /* the templates expansion dropped: their views still need them */
+static size_t g_nvtmpls, g_cvtmpls;
+static int g_views; /* views=on: each module's header is a view of the full one, selected by #define module */
 static int g_mono_run; /* the monomorphized build's run: its header has no dispatch macros, its modules are copies */
 /* unity=on (opt-in): the module files are compiled in unity/group<k>.c, several to a
  * translation unit. unity_group sets how many (0 puts them all in one, which compiles
@@ -1983,6 +1988,7 @@ static void pp_handle(Mod *m, CS *cs, const Tok *k) {
         } else if (r > s2) {
           char *nm = xstrndup(s2, (size_t)(r - s2));
           PUSH(m->imp, m->nimp, m->cimp, nm);
+          PUSH(m->rimp, m->nrimp, m->crimp, xstrdup(nm));
         } else if (r < e && *r != ')') {
           char msg[160];
           no_dots(m, k->line, r, e);
@@ -6178,6 +6184,10 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
       for (i = 0; i < *np; i++)
         if (ms[i].npar)
           PUSH(g_tmods, g_ntmods, g_ctmods, ms[i]);
+    /* a template's file is still a translation unit, so its view is made from its copy here */
+    for (i = 0; i < *np; i++)
+      if (ms[i].npar && ms[i].modname)
+        PUSH(g_vtmpls, g_nvtmpls, g_cvtmpls, ms[i]);
     for (i = 0; i < *np; i++)
       if (!ms[i].npar)
         ms[w++] = ms[i];
@@ -19309,6 +19319,364 @@ static void strip_lines(Buf *b) {
   b->n = o;
 }
 
+/* ---------- views: each module's header is the full header with the gates it can't see removed ---------- */
+
+/* The value of a gate's condition for module m: 1 or 0, or -1 when it's not a test the view can decide (the
+ * preprocessor decides it then, as it would have in the full header). CMOD_EQ(CMOD_THIS, x) and
+ * CMOD_HAS(x, import) are the tests; the import list is the module's own, as the file wrote it. */
+typedef struct {
+  const char *s, *e;
+} GateScan;
+
+static void gate_ws(GateScan *g) {
+  while (g->s < g->e && (*g->s == ' ' || *g->s == '\t'))
+    g->s++;
+}
+
+static int gate_ident(GateScan *g, const char **b, size_t *l) {
+  gate_ws(g);
+  *b = g->s;
+  while (g->s < g->e && idchar((unsigned char)*g->s))
+    g->s++;
+  *l = (size_t)(g->s - *b);
+  return *l > 0;
+}
+
+static int gate_or(GateScan *g, const Mod *m);
+
+static int gate_primary(GateScan *g, const Mod *m) {
+  const char *b;
+  size_t l;
+  gate_ws(g);
+  if (g->s < g->e && *g->s == '(') {
+    int v;
+    g->s++;
+    v = gate_or(g, m);
+    gate_ws(g);
+    if (g->s >= g->e || *g->s != ')')
+      return -1;
+    g->s++;
+    return v;
+  }
+  if (g->s < g->e && *g->s == '!') {
+    int v;
+    g->s++;
+    v = gate_primary(g, m);
+    return v < 0 ? -1 : !v;
+  }
+  if (!gate_ident(g, &b, &l))
+    return -1;
+  gate_ws(g);
+  if (g->s < g->e && *g->s == '(') {
+    /* a call: its arguments are identifiers */
+    const char *a[2];
+    size_t al[2], na = 0;
+    int ok = 1;
+    g->s++;
+    for (;;) {
+      const char *ab;
+      size_t alen;
+      gate_ws(g);
+      if (g->s < g->e && *g->s == ')') {
+        g->s++;
+        break;
+      }
+      if (na == 2 || !gate_ident(g, &ab, &alen)) {
+        ok = 0;
+        break;
+      }
+      a[na] = ab;
+      al[na++] = alen;
+      gate_ws(g);
+      if (g->s < g->e && *g->s == ',')
+        g->s++;
+    }
+    if (!ok || na != 2)
+      return -1;
+    if (l == 7 && !memcmp(b, "CMOD_EQ", 7)) {
+      if (al[0] == 9 && !memcmp(a[0], "CMOD_THIS", 9) && m->modname) {
+        return strlen(m->modname) == al[1] && !memcmp(m->modname, a[1], al[1]);
+      }
+      return -1;
+    }
+    if (l == 8 && !memcmp(b, "CMOD_HAS", 8) && al[1] == 6 && !memcmp(a[1], "import", 6)) {
+      size_t i;
+      if (al[0] >= 5 && !memcmp(a[0], "CMOD_", 5))
+        return -1;
+      for (i = 0; i < m->nrimp; i++)
+        if (strlen(m->rimp[i]) == al[0] && !memcmp(m->rimp[i], a[0], al[0]))
+          return 1;
+      return 0;
+    }
+    return -1;
+  }
+  if (l == 1 && (*b == '0' || *b == '1'))
+    return *b - '0';
+  return -1;
+}
+
+static int gate_and(GateScan *g, const Mod *m) {
+  int v = gate_primary(g, m);
+  for (;;) {
+    int w;
+    gate_ws(g);
+    if (!(g->e - g->s >= 2 && g->s[0] == '&' && g->s[1] == '&'))
+      return v;
+    g->s += 2;
+    w = gate_primary(g, m);
+    if (v == 0 || w == 0)
+      v = 0;
+    else if (v < 0 || w < 0)
+      v = -1;
+    else
+      v = 1;
+  }
+}
+
+static int gate_or(GateScan *g, const Mod *m) {
+  int v = gate_and(g, m);
+  for (;;) {
+    int w;
+    gate_ws(g);
+    if (!(g->e - g->s >= 2 && g->s[0] == '|' && g->s[1] == '|'))
+      return v;
+    g->s += 2;
+    w = gate_and(g, m);
+    if (v == 1 || w == 1)
+      v = 1;
+    else if (v < 0 || w < 0)
+      v = -1;
+    else
+      v = 0;
+  }
+}
+
+/* The gate expression's value for m, or -1: the whole expression has to be read. */
+static int gate_value(const char *s, size_t n, const Mod *m) {
+  GateScan g;
+  int v;
+  g.s = s;
+  g.e = s + n;
+  v = gate_or(&g, m);
+  gate_ws(&g);
+  if (g.s != g.e)
+    return -1;
+  return v;
+}
+
+/* One open conditional of the full header, as the view keeps it. V: an unknown conditional, kept with its
+ * directives. G: a gate the view decides, whose directives are dropped. D: a conditional inside a dropped part. */
+typedef struct {
+  int kind, cond, inelse;
+} ViewFrame;
+
+static int view_emitting(const ViewFrame *f) {
+  if (f->kind == 0)
+    return 1;
+  if (f->kind == 1)
+    return f->cond == 1 ? !f->inelse : f->inelse;
+  return 0;
+}
+
+/* The view of module m: the full header's text with each gate m can decide removed, and its true branch kept
+ * without the gate. Returns 0 if the text has a shape the filter doesn't read, and the view is then the full text. */
+static int view_filter(const char *t, size_t n, const Mod *m, Buf *out) {
+  ViewFrame *st = NULL;
+  size_t ns = 0, cs = 0, pos = 0;
+  while (pos < n) {
+    const char *nl = memchr(t + pos, '\n', n - pos);
+    size_t ll = nl ? (size_t)(nl - (t + pos)) + 1 : n - pos;
+    const char *line = t + pos, *q = line, *le = line + ll;
+    int emit = 1;
+    size_t k;
+    pos += ll;
+    for (k = 0; k < ns; k++)
+      if (!view_emitting(&st[k]))
+        emit = 0;
+    while (q < le && (*q == ' ' || *q == '\t'))
+      q++;
+    if (q < le && *q == '#') {
+      const char *w = q + 1, *we;
+      size_t wl;
+      while (w < le && (*w == ' ' || *w == '\t'))
+        w++;
+      we = w;
+      while (we < le && idchar((unsigned char)*we))
+        we++;
+      wl = (size_t)(we - w);
+      if (wl == 2 && !memcmp(w, "if", 2) && (we >= le || !idchar((unsigned char)*we))) {
+        ViewFrame f;
+        int v;
+        if (!emit) {
+          f.kind = 2;
+          f.cond = f.inelse = 0;
+        } else {
+          const char *ex = we, *ee = le;
+          while (ee > ex && (ee[-1] == '\n' || ee[-1] == ' ' || ee[-1] == '\t' || ee[-1] == '\r'))
+            ee--;
+          v = gate_value(ex, (size_t)(ee - ex), m);
+          if (v < 0) {
+            f.kind = 0;
+            f.cond = f.inelse = 0;
+            bput(out, line, ll);
+          } else {
+            f.kind = 1;
+            f.cond = v;
+            f.inelse = 0;
+          }
+        }
+        PUSH(st, ns, cs, f);
+        continue;
+      }
+      if ((wl == 5 && !memcmp(w, "ifdef", 5)) || (wl == 6 && !memcmp(w, "ifndef", 6))) {
+        ViewFrame f;
+        f.kind = emit ? 0 : 2;
+        f.cond = f.inelse = 0;
+        if (emit)
+          bput(out, line, ll);
+        PUSH(st, ns, cs, f);
+        continue;
+      }
+      if (wl == 4 && !memcmp(w, "else", 4)) {
+        if (ns == 0)
+          goto bad;
+        if (st[ns - 1].kind == 1) {
+          if (st[ns - 1].inelse)
+            goto bad;
+          st[ns - 1].inelse = 1;
+        } else if (st[ns - 1].kind == 0) {
+          bput(out, line, ll);
+        }
+        continue;
+      }
+      if (wl == 4 && !memcmp(w, "elif", 4)) {
+        if (ns == 0 || st[ns - 1].kind == 1)
+          goto bad;
+        if (st[ns - 1].kind == 0)
+          bput(out, line, ll);
+        continue;
+      }
+      if (wl == 5 && !memcmp(w, "endif", 5)) {
+        if (ns == 0)
+          goto bad;
+        if (st[ns - 1].kind == 0 && emit)
+          bput(out, line, ll);
+        ns--;
+        continue;
+      }
+    }
+    if (emit)
+      bput(out, line, ll);
+  }
+  free(st);
+  return ns == 0;
+bad:
+  free(st);
+  out->n = 0;
+  return 0;
+}
+
+static int view_wanted(const Mod *m) {
+  return m->modname && !m->signame && (!m->is_inst || g_templates == TPL_SOURCE);
+}
+
+/* The central header: the view of this file's module, selected by #define module. */
+static void write_central(const char *central, const char *vdir, const Mod *ms, size_t n) {
+  Buf b = {0};
+  char *cd = dirof(central), *rel = unity_rel(cd, vdir);
+  size_t k;
+  if (!*rel) {
+    free(rel);
+    rel = xstrdup(".");
+  }
+  bfmt(&b, "/* automod: the header of this file's module: its view in %s, generated: do not edit */\n", rel);
+  bputs(&b, "#ifndef AUTOMOD_SCAN\n#define CMOD_VIEW_CAT_(a, b) a##b\n#define CMOD_VIEW_CAT(a, b) CMOD_VIEW_CAT_(a, b)\n"
+            "#define CMOD_VIEW_NAME_(m, ...) m\n#define CMOD_VIEW_NAME(...) CMOD_VIEW_NAME_(__VA_ARGS__, ~)\n");
+  bfmt(&b, "#define CMOD_VIEWFULL__ \"%s/full.h\"\n", rel);
+  for (k = 0; k < n; k++)
+    if (view_wanted(&ms[k]))
+      bfmt(&b, "#define CMOD_VIEWM_%s \"%s/%s.h\"\n", ms[k].modname, rel, ms[k].modname);
+  for (k = 0; k < g_nvtmpls; k++)
+    if (view_wanted(&g_vtmpls[k]))
+      bfmt(&b, "#define CMOD_VIEWM_%s \"%s/%s.h\"\n", g_vtmpls[k].modname, rel, g_vtmpls[k].modname);
+  bputs(&b, "#if defined(module)\n#include CMOD_VIEW_CAT(CMOD_VIEWM_, CMOD_VIEW_NAME(module))\n"
+            "#elif defined(signature)\n#include CMOD_VIEWFULL__\n"
+            "#else\n#error \"automod: #define module <name>, or #define signature <name> before including mod.h\"\n"
+            "#endif\n#endif /* AUTOMOD_SCAN */\n");
+  write_if_changed(central, b.p, b.n);
+  free(b.p);
+  free(cd);
+  free(rel);
+}
+
+/* One module's view of the full header, in vdir. */
+static void write_one_view(const Buf *full, const Mod *m, const char *vdir) {
+  Buf v = {0}, vp = {0};
+  if (!view_filter(full->p, full->n, m, &v)) {
+    free(v.p);
+    v = (Buf){0};
+    bput(&v, full->p, full->n);
+  }
+  bfmt(&vp, "%s/%s.h", vdir, m->modname);
+  write_if_changed(vp.p, v.p ? v.p : "", v.n);
+  free(vp.p);
+  free(v.p);
+}
+
+/* An instance's import list is the one its generated file writes, which adds the template's owner: the view reads it
+ * from that text. */
+static void view_imports_from_text(const char *t, size_t n, Mod *m) {
+  static const char lead[] = "#define import (";
+  const size_t ll = sizeof lead - 1;
+  const char *p = NULL, *e;
+  size_t i;
+  for (i = 0; i + ll <= n && !p; i++)
+    if (!memcmp(t + i, lead, ll))
+      p = t + i;
+  if (!p)
+    return;
+  p += ll;
+  e = memchr(p, ')', (size_t)((t + n) - p));
+  if (!e)
+    return;
+  while (p < e) {
+    const char *b;
+    while (p < e && (*p == ' ' || *p == ',' || *p == '\t'))
+      p++;
+    b = p;
+    while (p < e && *p != ',' && *p != ' ' && *p != '\t')
+      p++;
+    if (p > b)
+      PUSH(m->rimp, m->nrimp, m->crimp, xstrndup(b, (size_t)(p - b)));
+  }
+}
+
+/* Each wanted module's view of the full header, in vdir, and the central header. */
+static void write_views(const Buf *full, const Mod *ms, size_t n, const char *vdir, const char *central,
+                        const char *gd) {
+  size_t k;
+  for (k = 0; k < n; k++) {
+    if (!view_wanted(&ms[k]))
+      continue;
+    if (ms[k].is_inst) {
+      Mod tmp = ms[k];
+      size_t len = 0;
+      char *text = instance_source(&ms[k], gd, central, &len);
+      tmp.rimp = NULL;
+      tmp.nrimp = tmp.crimp = 0;
+      view_imports_from_text(text, len, &tmp);
+      write_one_view(full, &tmp, vdir);
+      free(text);
+      continue;
+    }
+    write_one_view(full, &ms[k], vdir);
+  }
+  for (k = 0; k < g_nvtmpls; k++)
+    if (view_wanted(&g_vtmpls[k]))
+      write_one_view(full, &g_vtmpls[k], vdir);
+  write_central(central, vdir, ms, n);
+}
+
 static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   Buf h = {0};
 #if !defined(_WIN32)
@@ -19324,7 +19692,15 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   }
 #endif
   char *dir = xstrdup(autodir);
+  const char *central = out; /* the header the user includes: with views, the full header is one level down */
+  char *vdir = NULL, *vfull = NULL;
   size_t first, lo, hi, i, k, p;
+  if (g_views && !g_lsp && g_infer == 0) {
+    vdir = join(autodir, "views");
+    vfull = join(vdir, "full.h");
+    mkdirs(vfull);
+    out = vfull;
+  }
   Uses *uses;
   GateCtx *gcx;
   size_t *byt, nbyt;
@@ -19358,7 +19734,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
         if (ms[i].is_inst) {
           Buf ip = {0};
           size_t len = 0;
-          char *text = instance_source(&ms[i], gd, out, &len);
+          char *text = instance_source(&ms[i], gd, central, &len);
           bfmt(&ip, "%s/%s.c", gd, ms[i].modname);
           write_if_changed(ip.p, text, len);
           free(text);
@@ -19441,7 +19817,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   bputs(&h, "#endif\n");
   if (g_nvendor)
     bputs(&h, "#define package(P) CMOD_PKG_##P\n");
-  emit_config(&h, out);
+  emit_config(&h, central);
   /* the template macros are the same in every unit: one guard, so a unity group can include the header
    * more than once */
   bputs(&h, "#ifndef CMOD_XMACROS\n#define CMOD_XMACROS\n");
@@ -19617,6 +19993,12 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
        g_mname, g_iname, g_mname, g_sname, g_hub);
   bputs(&h, "#endif /* AUTOMOD_SCAN */\n");
   write_str(out, &h);
+  if (vdir)
+    {
+      char *gdv = source_dir(autodir);
+      write_views(&h, ms, n, vdir, central, gdv);
+      free(gdv);
+    }
   if (g_infer == 2) {
     /* the types pass's units read the declarations: the header without the function bodies */
     Buf d = {0};
@@ -19682,7 +20064,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
       PUSH(E.v, E.n, E.c, e);
     }
     write_stamps(dir, ms, n, &G, mh);
-    write_build_files(&E, dir, out);
+    write_build_files(&E, dir, central);
     group_free(&G);
     for (k = 0; k < E.n; k++) {
       size_t q;
@@ -19704,6 +20086,8 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   free(ug);
   free(useq);
   free(mh);
+  free(vdir);
+  free(vfull);
 }
 
 /* ---------- language server (automod lsp) ----------
@@ -21315,6 +21699,15 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
         free(g_cflags);
         g_cflags = val;
         val = NULL;
+      } else if (!strcmp(key, "views")) {
+        if (!strcmp(val, "on"))
+          g_views = 1;
+        else if (!strcmp(val, "off"))
+          g_views = 0;
+        else {
+          fprintf(stderr, "automod: automod.conf: bad views value: %s (on or off)\n", val);
+          automod_bail();
+        }
       } else if (!strcmp(key, "fragments")) {
         if (!strcmp(val, "off"))
           g_fragments = FRAG_OFF;
