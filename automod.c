@@ -87,7 +87,7 @@
  *   On Windows the server regenerates in its own process.
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200112L
+#define _POSIX_C_SOURCE 200809L
 #endif
 #include <ctype.h>
 #include <stdarg.h>
@@ -24470,6 +24470,248 @@ static void vendor_refresh(const char *confdir, VCopies *vc) {
   free(root.p);
 }
 
+/* ---------- a run that changed nothing ---------- */
+
+/* A hub run whose inputs are the same as the last successful run's writes the same outputs, so it stops before it
+ * loads a module. The inputs: the command line and the files on it, the automod binary, the environment the build
+ * reads, the C and header files in the project (and automod.conf), and the C compiler. The outputs: the header and
+ * everything the last run left under .automod. Both are checked before a run is skipped. A run that fails removes
+ * the manifest. What a run writes to stderr is kept, and a skipped run writes it again. */
+#define RC_MANIFEST AUTO_DIR "/manifest"
+#define RC_ERR AUTO_DIR "/hub.err"
+
+extern char **environ;
+
+static uint64_t rc_sum; /* the project's files, summed: the order they're read in doesn't matter */
+static uint64_t g_rc_key;
+static int g_rc_on, g_rc_saved = -1;
+static pid_t g_rc_pid;
+
+static int rc_tree_file(const char *nm) {
+  static const char *const sfx[] = {".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".inc", ".conf"};
+  size_t l = strlen(nm), k;
+  if (!strcmp(nm, "automod.conf"))
+    return 1;
+  for (k = 0; k < sizeof sfx / sizeof *sfx; k++) {
+    size_t sl = strlen(sfx[k]);
+    if (l > sl && !strcmp(nm + l - sl, sfx[k]))
+      return 1;
+  }
+  return 0;
+}
+
+static void rc_walk(const char *dir, const char *rel, const char *skip) {
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  if (!d)
+    return;
+  while ((e = readdir(d)) != NULL) {
+    Buf p = {0}, r = {0};
+    struct stat st;
+    if (e->d_name[0] == '.')
+      continue;
+    bfmt(&p, "%s/%s", dir, e->d_name);
+    bfmt(&r, "%s%s%s", rel, *rel ? "/" : "", e->d_name);
+    if (stat(p.p, &st) == 0 && S_ISDIR(st.st_mode)) {
+      rc_walk(p.p, r.p, skip);
+    } else if (stat(p.p, &st) == 0 && S_ISREG(st.st_mode) && rc_tree_file(e->d_name) && strcmp(r.p, skip)) {
+      size_t n = 0;
+      char *t = slurp(p.p, &n);
+      rc_sum += fnv_add(fnv_add(1469598103934665603ULL, r.p, strlen(r.p)), t ? t : "", t ? n : 0);
+      free(t);
+    }
+    free(p.p);
+    free(r.p);
+  }
+  closedir(d);
+}
+
+/* the key of this run's inputs; ok is 0 when a part of it can't be read, and then the run isn't kept */
+static uint64_t rc_key(int argc, char **argv, const char *out, int *ok) {
+  uint64_t h = 1469598103934665603ULL;
+  char **ev;
+  const char *cc = getenv("AUTOMOD_CC");
+  Buf cmd = {0}, ver = {0};
+  FILE *pf;
+  char buf[256];
+  int i;
+  *ok = 1;
+  rc_sum = 0;
+  rc_walk(".", "", out);
+  h = fnv_add(h, &rc_sum, sizeof rc_sum);
+  for (i = 0; i < argc; i++) {
+    size_t n = 0;
+    char *t = slurp(argv[i], &n);
+    h = fnv_add(h, argv[i], strlen(argv[i]) + 1);
+    if (t)
+      h = fnv_add(h, t, n);
+    free(t);
+  }
+  for (ev = environ; ev && *ev; ev++) {
+    if (!strncmp(*ev, "AUTOMOD_", 8) || !strncmp(*ev, "C_TRAIT_H=", 10) || !strncmp(*ev, "CC=", 3) ||
+        !strncmp(*ev, "CFLAGS=", 7) || !strncmp(*ev, "CPPFLAGS=", 9)) {
+      h = fnv_add(h, *ev, strlen(*ev) + 1);
+      if (!strncmp(*ev, "C_TRAIT_H=", 10)) {
+        size_t n = 0;
+        char *t = slurp(*ev + 10, &n);
+        if (t)
+          h = fnv_add(h, t, n);
+        free(t);
+      }
+    }
+  }
+  {
+    uint64_t e = exe_key();
+    h = fnv_add(h, &e, sizeof e);
+  }
+  bfmt(&cmd, "%s -dumpfullversion -dumpmachine 2>/dev/null", cc ? cc : (getenv("CC") ? getenv("CC") : "cc"));
+  pf = AUTOMOD_POPEN(cmd.p, "r");
+  if (!pf) {
+    *ok = 0;
+  } else {
+    size_t r;
+    while ((r = fread(buf, 1, sizeof buf, pf)) > 0)
+      bput(&ver, buf, r);
+    if (AUTOMOD_PCLOSE(pf) != 0)
+      *ok = 0;
+  }
+  if (ver.p)
+    h = fnv_add(h, ver.p, ver.n);
+  free(cmd.p);
+  free(ver.p);
+  return h;
+}
+
+/* An output is as the run left it when its size and modification time are: a rewrite changes the time, so the
+ * outputs aren't read again. */
+#if defined(__APPLE__)
+#define RC_MTIME(st) (st).st_mtimespec
+#else
+#define RC_MTIME(st) (st).st_mtim
+#endif
+
+static void rc_stat_line(Buf *o, const char *path, const struct stat *st) {
+  bfmt(o, "file %lld.%09ld %lld %s\n", (long long)RC_MTIME(*st).tv_sec, (long)RC_MTIME(*st).tv_nsec,
+       (long long)st->st_size, path);
+}
+
+static void rc_list(const char *dir, Buf *o) {
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  if (!d)
+    return;
+  while ((e = readdir(d)) != NULL) {
+    Buf p = {0};
+    struct stat st;
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, "manifest"))
+      continue;
+    bfmt(&p, "%s/%s", dir, e->d_name);
+    if (stat(p.p, &st) == 0 && S_ISDIR(st.st_mode)) {
+      rc_list(p.p, o);
+    } else if (stat(p.p, &st) == 0 && S_ISREG(st.st_mode)) {
+      rc_stat_line(o, p.p, &st);
+    }
+    free(p.p);
+  }
+  closedir(d);
+}
+
+/* 1 when the manifest is the one for key, and every file it names is as the run left it */
+static int rc_valid(uint64_t key) {
+  FILE *f = fopen(RC_MANIFEST, "r");
+  char line[4096];
+  int ok = 0, nfiles = 0;
+  if (!f)
+    return 0;
+  if (!fgets(line, sizeof line, f) || strcmp(line, "automod manifest 1\n"))
+    goto done;
+  if (!fgets(line, sizeof line, f))
+    goto done;
+  {
+    char want[64];
+    snprintf(want, sizeof want, "key %016llx\n", (unsigned long long)key);
+    if (strcmp(line, want))
+      goto done;
+  }
+  while (fgets(line, sizeof line, f)) {
+    long long sec = 0, size = 0;
+    long nsec = 0;
+    char path[4096];
+    struct stat st;
+    size_t l = strlen(line);
+    if (l && line[l - 1] == '\n')
+      line[--l] = 0;
+    if (sscanf(line, "file %lld.%ld %lld %4095[^\n]", &sec, &nsec, &size, path) != 4)
+      goto done;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || (long long)st.st_size != size ||
+        (long long)RC_MTIME(st).tv_sec != sec || (long)RC_MTIME(st).tv_nsec != nsec)
+      goto done;
+    nfiles++;
+  }
+  ok = nfiles > 0;
+done:
+  fclose(f);
+  return ok;
+}
+
+static void rc_replay(void) {
+  size_t n = 0;
+  char *t = slurp(RC_ERR, &n);
+  if (t && n)
+    fwrite(t, 1, n, stderr);
+  free(t);
+}
+
+static void rc_restore(void) {
+  size_t n = 0;
+  char *t;
+  if (g_rc_saved < 0 || getpid() != g_rc_pid)
+    return;
+  fflush(stderr);
+  dup2(g_rc_saved, 2);
+  close(g_rc_saved);
+  g_rc_saved = -1;
+  t = slurp(RC_ERR, &n);
+  if (t && n)
+    fwrite(t, 1, n, stderr);
+  fflush(stderr);
+  free(t);
+}
+
+static void rc_capture(void) {
+  int fd;
+  mkdirs(RC_ERR);
+  fd = open(RC_ERR, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0)
+    return;
+  fflush(stderr);
+  g_rc_saved = dup(2);
+  dup2(fd, 2);
+  close(fd);
+  g_rc_pid = getpid();
+  g_rc_on = 1;
+  atexit(rc_restore);
+}
+
+static void rc_write(const char *out) {
+  Buf m = {0}, l = {0};
+  FILE *f;
+  struct stat st;
+  rc_restore();
+  rc_list(AUTO_DIR, &l);
+  if (stat(out, &st) == 0 && S_ISREG(st.st_mode))
+    rc_stat_line(&l, out, &st);
+  bfmt(&m, "automod manifest 1\nkey %016llx\n", (unsigned long long)g_rc_key);
+  bputs(&m, l.p ? l.p : "");
+  f = fopen(RC_MANIFEST, "w");
+  if (f) {
+    fwrite(m.p, 1, m.n, f);
+    fclose(f);
+  }
+  free(m.p);
+  free(l.p);
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "types"))
     return ta_run(argv[2], stdout, 0);
@@ -24554,6 +24796,17 @@ int main(int argc, char **argv) {
   } else if (!out)
     out = AUTO_DIR;
   nroot = normpath(root);
+  if (!strcmp(cmd, "hub") && !*nroot && g_cpp != CPP_CC && !getenv("AUTOMOD_NO_RUN_CACHE")) {
+    int ok = 0;
+    g_rc_key = rc_key(argc, argv, out, &ok);
+    if (ok && rc_valid(g_rc_key)) {
+      rc_replay();
+      exit(0);
+    }
+    unlink(RC_MANIFEST);
+    if (ok)
+      rc_capture();
+  }
   for (; i < argc; i++) { /* skip duplicates (entry file also in the glob) */
     char *np = normpath(argv[i]);
     int dup = 0;
@@ -24744,5 +24997,7 @@ int main(int argc, char **argv) {
     fputc('\n', stdout);
   } else
     usage();
+  if (g_rc_on)
+    rc_write(out);
   return 0;
 }

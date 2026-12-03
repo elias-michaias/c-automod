@@ -150,6 +150,8 @@ The header has two parts, in this order: every module's types (typedefs, struct,
 
 Templates and packages would need one dependency per instance, so the hub hashes each group's signatures into a stamp and depends on the stamp instead. [Stamps](build.md#stamps) has the details.
 
+A hub run that changed nothing stops before it loads a module. Its inputs are the command line and the files on it, the automod binary, the environment variables automod reads (`AUTOMOD_*`, `C_TRAIT_H`, `CC`, `CFLAGS`, `CPPFLAGS`), the C and header files in the project and `automod.conf` (but not the header the run writes), and the C compiler's version. A successful run writes `.automod/manifest`, which records those inputs and the size and modification time of each file the run left under `.automod`, plus the header. The next run compares its inputs with the manifest, and skips only when both match. A run that fails removes the manifest, and a skipped run writes the stderr of the run that produced its outputs again. `AUTOMOD_NO_RUN_CACHE=1` turns the check off. On the dispatch project of 200 instances, an unchanged `automod hub` takes about 8 ms, down from about 80 ms.
+
 ## The editor
 
 The language server runs the same hub on the unsaved buffers, and writes the same header. On POSIX systems it regenerates in a forked child, so the child's memory goes away with it, and a failure there doesn't take the server down. On Windows it regenerates in the server's own process, and a failure jumps back to the server.
