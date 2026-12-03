@@ -800,7 +800,7 @@ static int g_dispatch = DISP_OFF; /* dispatch= in automod.conf */
 enum { TPL_INLINE, TPL_SOURCE };
 static int g_templates = TPL_INLINE;
 static int g_mono;     /* dispatch=mono: the build compiles monomorphized copies of the modules */
-static int g_mono_hdr; /* while the monomorphized header is written: no dispatch macros, so no builtins */
+static int g_mono_run; /* the monomorphized build's run: its header has no dispatch macros, its modules are copies */
 /* unity=on (opt-in): the module files are compiled in unity/group<k>.c, several to a
  * translation unit. unity_group sets how many (0 puts them all in one, which compiles
  * slowest in a parallel build), and unity_exclude names the modules that stay separate. */
@@ -3263,6 +3263,7 @@ static const char *pp_word(const Tok *k, const char *kw, size_t *len) {
 /* Everything the hub writes besides the header goes in this folder, in the project's root: the
  * build files, mods/, stamps/, unity/, gen/, the symbols, and the vendored copies. */
 #define AUTO_DIR ".automod"
+#define MONO_DIR AUTO_DIR "/mono"
 
 /* The folder that instance sources go in (templates=source): gen, or gen= in automod.conf, in
  * the generated folder autodir. */
@@ -7902,7 +7903,7 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
         }
       }
       /* the monomorphized header declares the candidates but no operation: its calls name them */
-      if (g_mono_hdr)
+      if (g_mono_run)
         goto next_op;
       if (g_infer == 2) {
         /* the types pass's header: the table types the calls, and an op with explicit arguments first is
@@ -8648,10 +8649,22 @@ static char *unity_rel(const char *udir, const char *src) {
 /* The source file of module m: an instance's is its file in the gen folder. */
 static char *member_src(const Mod *m, const char *gd) {
   Buf b = {0};
-  if (m->unit)
+  if (m->unit) {
+    const char *u = AUTO_DIR "/units/";
+    if (g_mono_run && !strncmp(m->unit, u, strlen(u))) {
+      bfmt(&b, "%s/units/%s", MONO_DIR, m->unit + strlen(u));
+      return b.p;
+    }
     return xstrdup(m->unit);
-  if (!m->is_inst)
+  }
+  if (!m->is_inst) {
+    if (g_mono_run) {
+      const char *base = strrchr(m->path, '/');
+      bfmt(&b, "%s/%s", MONO_DIR, base ? base + 1 : m->path);
+      return b.p;
+    }
     return xstrdup(m->path);
+  }
   bfmt(&b, "%s/%s.c", gd, m->modname);
   return b.p;
 }
@@ -19465,6 +19478,10 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
       hd = xstrdup(".");
     }
     frel = unity_rel(hd, dir);
+    if (!*frel) {
+      free(frel);
+      frel = xstrdup(".");
+    }
     size_t *gl = xrealloc(NULL, n * sizeof *gl), *gh = xrealloc(NULL, n * sizeof *gh),
            *ord = xrealloc(NULL, n * sizeof *ord);
     int *state = calloc(n ? n : 1, sizeof *state);
@@ -19615,7 +19632,11 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
       if (ug[i] >= 0)
         continue; /* in a unity file: its group has the object */
       memset(&e, 0, sizeof e);
-      bfmt(&ob, "%s.o", ms[i].noext);
+      if (g_mono_run) {
+        const char *base = strrchr(ms[i].noext, '/');
+        bfmt(&ob, "%s/%s.o", MONO_DIR, base ? base + 1 : ms[i].noext);
+      } else
+        bfmt(&ob, "%s.o", ms[i].noext);
       e.out = ob.p;
       e.src = member_src(&ms[i], gd);
       PUSH(deps.v, deps.n, deps.c, dep_file(dir, ms[i].modname));
@@ -24485,8 +24506,6 @@ static void vendor_refresh(const char *confdir, VCopies *vc) {
  * which read the monomorphized header there. The analyzer's rows give each call's argument types; a call is matched
  * to its token by its callee, its enclosing function, and its order among the callee's calls in that module. A call
  * the build can't resolve is an error: there is no fallback. */
-#define MONO_DIR AUTO_DIR "/mono"
-
 static char **mono_names; /* each dispatch operation's call name, NAME_ */
 static size_t mono_nnames, mono_cnames;
 
@@ -24801,7 +24820,7 @@ static void mono_module(const Mod *ms, size_t n, size_t k, Buf *out) {
 }
 
 /* Copies each file a monomorphized file includes by name into MONO_DIR, flat, by base name, from srcdir. */
-static void mono_copy_includes(const char *text, size_t n, const char *srcdir, int depth) {
+static void mono_copy_includes(const char *text, size_t n, const char *srcdir, const char *dstdir, int depth) {
   size_t i;
   if (depth > 4)
     return;
@@ -24823,7 +24842,7 @@ static void mono_copy_includes(const char *text, size_t n, const char *srcdir, i
     name = xstrndup(q, e);
     if (strcmp(name, "mod.h") && !strchr(name, '/')) {
       bfmt(&src, "%s%s%s", srcdir, *srcdir ? "/" : "", name);
-      bfmt(&dst, "%s/%s", MONO_DIR, name);
+      bfmt(&dst, "%s/%s", dstdir, name);
       body = slurp(src.p, &l);
       if (body) {
         FILE *f = fopen(dst.p, "wb");
@@ -24831,7 +24850,7 @@ static void mono_copy_includes(const char *text, size_t n, const char *srcdir, i
           fwrite(body, 1, l, f);
           fclose(f);
         }
-        mono_copy_includes(body, l, srcdir, depth + 1);
+        mono_copy_includes(body, l, srcdir, dstdir, depth + 1);
         free(body);
       }
     }
@@ -24849,17 +24868,78 @@ static void mono_write(const char *path, const Buf *b) {
   fclose(f);
 }
 
-/* The monomorphized build: the header the copies read, and the copies, in MONO_DIR. */
+/* Whether a file the monomorphized build reads, or one it includes by a relative path, has a GNU builtin, _Generic,
+ * or __typeof__: the monomorphized output has none. depth bounds the includes followed. */
+static void mono_check_file(const char *path, int depth) {
+  size_t l = 0, i;
+  char *t = slurp(path, &l);
+  const char *bad[] = {"__builtin", "_Generic", "__typeof__"};
+  size_t b;
+  Buf dir = {0};
+  const char *slash;
+  if (!t)
+    return;
+  for (b = 0; b < 3; b++)
+    if (strstr(t, bad[b])) {
+      Buf msg = {0};
+      bfmt(&msg, "the monomorphized output still has %s", bad[b]);
+      die(msg.p, path);
+    }
+  slash = strrchr(path, '/');
+  if (depth < 4)
+    for (i = 0; i + 10 < l; i++) {
+      size_t e = 0;
+      char *name;
+      if ((i > 0 && t[i - 1] != '\n') || strncmp(t + i, "#include \"", 10))
+        continue;
+      while (i + 10 + e < l && t[i + 10 + e] != '"' && t[i + 10 + e] != '\n')
+        e++;
+      if (i + 10 + e >= l || t[i + 10 + e] != '"')
+        continue;
+      name = xstrndup(t + i + 10, e);
+      if (strcmp(name, "mod.h")) {
+        Buf p2 = {0};
+        if (slash)
+          bfmt(&p2, "%.*s/%s", (int)(slash - path), path, name);
+        else
+          bfmt(&p2, "%s", name);
+        mono_check_file(p2.p, depth + 1);
+        free(p2.p);
+      }
+      free(name);
+    }
+  free(dir.p);
+  free(t);
+}
+
+/* every file under dir, checked */
+static void mono_check_tree(const char *dir) {
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  if (!d)
+    return;
+  while ((e = readdir(d)) != NULL) {
+    Buf p = {0};
+    struct stat st;
+    if (e->d_name[0] == '.')
+      continue;
+    bfmt(&p, "%s/%s", dir, e->d_name);
+    if (stat(p.p, &st) == 0 && S_ISDIR(st.st_mode))
+      mono_check_tree(p.p);
+    else if (stat(p.p, &st) == 0 && S_ISREG(st.st_mode))
+      mono_check_file(p.p, 0);
+    free(p.p);
+  }
+  closedir(d);
+}
+
+/* The monomorphized build: the build's own run in MONO_DIR, with the monomorphized header and the modules' copies in
+ * place of the sources, and then the copies. Its header, objects, and build files are the builtin build's, in the
+ * same places, with the copies as their sources. */
 static void mono_build(Mod *ms, size_t n, const char *out) {
   Buf hdr = {0};
   size_t k;
-  char *od = dirof(out);
-  if (g_unity == UNITY_ON)
-    die("dispatch=mono doesn't support unity=on yet", "automod.conf");
-  if (g_fragments == FRAG_ON)
-    die("dispatch=mono doesn't support fragments=on yet", "automod.conf");
-  if (g_templates == TPL_SOURCE)
-    die("dispatch=mono doesn't support templates=source yet", "automod.conf");
+  (void)out;
   mkdirs(MONO_DIR "/x");
   mono_collect_names(ms, n);
   /* an instance's body is in the header, and a call in a template would need the same rewrite */
@@ -24877,25 +24957,10 @@ static void mono_build(Mod *ms, size_t n, const char *out) {
       }
     free(t);
   }
-  g_mono_hdr = 1;
   bfmt(&hdr, "%s/mod.h", MONO_DIR);
-  run_hub(ms, n, hdr.p, AUTO_DIR);
-  g_mono_hdr = 0;
-  {
-    size_t hl = 0, b;
-    char *ht = slurp(hdr.p, &hl);
-    const char *bad[] = {"__builtin", "_Generic", "__typeof__"};
-    if (ht) {
-      for (b = 0; b < 3; b++)
-        if (strstr(ht, bad[b])) {
-          Buf msg = {0};
-          bfmt(&msg, "the monomorphized header still has %s", bad[b]);
-          die(msg.p, hdr.p);
-        }
-      mono_copy_includes(ht, hl, od, 0);
-      free(ht);
-    }
-  }
+  g_mono_run = 1;
+  run_hub(ms, n, hdr.p, MONO_DIR);
+  g_mono_run = 0;
   for (k = 0; k < n; k++) {
     Buf dst = {0}, text = {0};
     const char *base;
@@ -24910,12 +24975,55 @@ static void mono_build(Mod *ms, size_t n, const char *out) {
     mono_write(dst.p, &text);
     dl = strrchr(ms[k].path, '/') ? (size_t)(strrchr(ms[k].path, '/') - ms[k].path) : 0;
     dir = xstrndup(ms[k].path, dl);
-    mono_copy_includes(ms[k].src, ms[k].srclen, dir, 0);
+    mono_copy_includes(ms[k].src, ms[k].srclen, dir, MONO_DIR, 0);
     free(dir);
     free(dst.p);
     free(text.p);
   }
-  free(od);
+  /* a template's unit (its members' file, as the builtin build compiles it) with the monomorphized header */
+  for (k = 0; k < n; k++) {
+    const char *u = AUTO_DIR "/units/";
+    Buf src = {0}, dst = {0};
+    char *text, *hit, *dir;
+    size_t l = 0, dl;
+    if (!ms[k].unit || strncmp(ms[k].unit, u, strlen(u)))
+      continue;
+    text = slurp(ms[k].unit, &l);
+    if (!text)
+      continue;
+    bfmt(&dst, "%s/units/%s", MONO_DIR, ms[k].unit + strlen(u));
+    mkdirs(dst.p);
+    {
+      Buf b = {0};
+      const char *inc = "#include \"../../mod.h\"";
+      size_t il = strlen(inc);
+      for (hit = text; *hit;) {
+        char *f = strstr(hit, inc);
+        if (!f) {
+          bputs(&b, hit);
+          break;
+        }
+        bput(&b, hit, (size_t)(f - hit));
+        bputs(&b, "#include \"../mod.h\"");
+        hit = f + il;
+      }
+      mono_write(dst.p, &b);
+      free(b.p);
+    }
+    dl = strrchr(ms[k].path, '/') ? (size_t)(strrchr(ms[k].path, '/') - ms[k].path) : 0;
+    dir = xstrndup(ms[k].path, dl);
+    {
+      Buf ud = {0};
+      bfmt(&ud, "%s/units", MONO_DIR);
+      mono_copy_includes(text, l, dir, ud.p, 0);
+      free(ud.p);
+    }
+    free(dir);
+    free(text);
+    free(src.p);
+    free(dst.p);
+  }
+  mono_check_tree(MONO_DIR);
   free(hdr.p);
 }
 

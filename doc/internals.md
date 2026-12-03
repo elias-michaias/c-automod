@@ -166,11 +166,15 @@ Go-to-definition doesn't read the header. The hub also writes a symbol table, `.
 
 ## The monomorphized build (dispatch=mono)
 
-With `dispatch=mono`, the build compiles copies of the modules instead of the sources. In each copy, a dispatch call names the candidate its argument types select, so the copy has no dispatch macro, no GNU builtin, and no `_Generic`. The copies and the header they read are in `.automod/mono/`. The sources and `mod.h` are unchanged, so editors and the builtin form still see the dispatch calls.
+With `dispatch=mono`, the build is a second hub run into `.automod/mono/`. Its header has no dispatch macro, and each module's copy names, for each dispatch call, the candidate its argument types select. The copies compile as strict C99, and the header and copies have no GNU builtin, `_Generic`, or `__typeof__`; the hub checks this and fails otherwise. The sources, `mod.h`, and the builtin build are unchanged, so editors and the builtin form still see the dispatch calls.
 
-The analyzer's rows give each call's argument types. A call is matched to its token by its callee, its enclosing function, and its order among that callee's calls in the module. Calls with no matching instance are errors, with no fallback. The copies compile as strict C99 (`-std=c99 -pedantic-errors`). On the dispatch project, the monomorphized units produce the same machine code as the builtin ones, and they compile about 60% faster for syntax checking and about 47% faster for a full `-O2` compile.
+The analyzer's rows give each call's argument types. A call is matched to its token by its callee, its enclosing function, and its order among that callee's calls in the module. A call no instance takes is an error, with no fallback.
 
-Not yet supported, and refused with an error: `unity=on`, `fragments=on`, `templates=source`, a dispatch call inside a template body, a call in a directive, and an operation with explicit arguments. The build files don't yet point at the copies.
+The monomorphized run uses the same writers as the builtin build, in `.automod/mono/`: the unity files, the fragments, the instance sources of `templates=source`, the signatures and stamps, and the build files (`deps.mk`, `automod.ninja`, and the rest). Their sources are the copies, and the copies include what they need from the same directory. A template's unit (the file its members compile from) gets a copy with the monomorphized header.
+
+Not supported yet: a dispatch call inside a template body or in a directive, and an operation with explicit arguments or with type arguments that come from elsewhere. These are refused with an error.
+
+Measured on the dispatch project (20 callers, 200 instances), compiling with one job at `-O0`: plain 2.9 s builtin against 1.6 s monomorphized, unity 2.8 s against 1.1 s, fragments 3.0 s against 1.6 s. With `templates=source` the instance files dominate (12.6 s against 10.7 s), because each instance file still parses the full header. The machine code calls the same functions in both builds. `tests/cases/mono` checks this for each configuration: the program's output, the call targets, the absence of builtins, and the strict C99 compile.
 
 ## Renaming and vendoring
 
