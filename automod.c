@@ -2842,6 +2842,15 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
 static Tok *lex_file(const char *path, const char *src, size_t len, size_t *cnt);
 static void push_marker(TV *o, const char *text);
 
+/* the line marker that starts or resumes a file's text: #line in the canonical output, which -pedantic takes as C99,
+ * and the # N form the analyzer reads */
+static void bmarker(Pp *pp, Buf *b, int line, const char *file) {
+  if (pp && pp->canon)
+    bfmt(b, "#line %d \"%s\"\n", line, file);
+  else
+    bfmt(b, "# %d \"%s\"\n", line, file);
+}
+
 /* the canonical mode's -I directories (searched before the profile's) and -D macros, NAME or NAME=VALUE */
 static const char **g_cpp_incs;
 static size_t g_cpp_ninc;
@@ -2894,7 +2903,7 @@ static void pp_sysinclude(Pp *pp, const Tok *dt, size_t dn, size_t from, int dep
     saved = pp->cur;
     savedidx = pp->sysidx1;
     dl = pp->dline;
-    bfmt(&mk, "# 1 \"%s\"\n", pb.p);
+    bmarker(pp, &mk, 1, pb.p);
     push_marker(pp->aout, mk.p);
     free(mk.p);
     pp->cur = pb.p;
@@ -2903,7 +2912,7 @@ static void pp_sysinclude(Pp *pp, const Tok *dt, size_t dn, size_t from, int dep
     pp->cur = saved;
     pp->sysidx1 = savedidx;
     memset(&mk, 0, sizeof mk);
-    bfmt(&mk, "# %d \"%s\"\n", dl + 1, saved);
+    bmarker(pp, &mk, dl + 1, saved);
     push_marker(pp->aout, mk.p);
     free(mk.p);
     free(sub);
@@ -3061,14 +3070,14 @@ static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
     const char *saved = pp->cur;
     int dl = pp->dline;
     Buf mk = {0};
-    bfmt(&mk, "# 1 \"%s\"\n", path);
+    bmarker(pp, &mk, 1, path);
     push_marker(pp->aout, mk.p);
     free(mk.p);
     pp->cur = path;
     pp_stream(pp, toks, cnt, sub, depth + 1, 1, pp->aout);
     pp->cur = saved;
     memset(&mk, 0, sizeof mk);
-    bfmt(&mk, "# %d \"%s\"\n", dl + 1, saved);
+    bmarker(pp, &mk, dl + 1, saved);
     push_marker(pp->aout, mk.p);
     free(mk.p);
     free(sub);
@@ -3177,7 +3186,7 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
           /* the lines after the directive are numbered as they were in the file */
           {
             Buf mk = {0};
-            bfmt(&mk, "# %d \"%s\"\n", pp->dline + 1, pp->cur);
+            bmarker(pp, &mk, pp->dline + 1, pp->cur);
             push_marker(pp->aout, mk.p);
             free(mk.p);
           }
@@ -18813,7 +18822,7 @@ static void cache_prune(const char *dir) {
 
 /* The analyzer's input from analysis-mode tokens: C text, with a marker wherever the file or the line changes. A token
  * a macro produced is written on the current line: its line is its definition's, not the use's. */
-static void analysis_text(const TV *v, Buf *o) {
+static void analysis_text(const TV *v, Buf *o, int canon) {
   int cur = 0, bol = 1, sp = 1;
   size_t oc = 0, i;
   Buf qb = {0}; /* the quoted name of the file the last marker named */
@@ -18825,7 +18834,10 @@ static void analysis_text(const TV *v, Buf *o) {
       if (!bol)
         bputc(o, '\n');
       bput(o, t->s, t->len);
-      if (sscanf(t->s + 1, " %d", &nl) == 1)
+      const char *mkn = t->s + 1;
+      if (!strncmp(mkn, "line", 4))
+        mkn += 4;
+      if (sscanf(mkn, " %d", &nl) == 1)
         cur = nl;
       if (strchr(t->s, '"')) {
         const char *a = strchr(t->s, '"'), *b = strchr(a + 1, '"');
@@ -18844,7 +18856,10 @@ static void analysis_text(const TV *v, Buf *o) {
       if (t->line < cur || t->line > cur + 8 || (t->line == cur && oc > (size_t)t->col)) {
         if (!bol)
           bputc(o, '\n');
-        bfmt(o, "# %d %.*s\n", t->line, (int)qb.n, qb.p);
+        if (canon)
+          bfmt(o, "#line %d %.*s\n", t->line, (int)qb.n, qb.p);
+        else
+          bfmt(o, "# %d %.*s\n", t->line, (int)qb.n, qb.p);
         cur = t->line;
         bol = 1;
         sp = 1;
@@ -18933,12 +18948,12 @@ static void analysis_input(const char *text, size_t len, const char *cpath, cons
   pp->aout = &out;
   pp->incdir = cdir;
   pp->cur = cpath;
-  bfmt(&mk, "# 1 \"%s\"\n", cpath);
+  bmarker(pp, &mk, 1, cpath);
   push_marker(&out, mk.p);
   free(mk.p);
   toks = lex(text, len, &cnt);
   pp_stream(pp, toks, cnt, dir, 0, 1, &out);
-  analysis_text(&out, o);
+  analysis_text(&out, o, pp->canon);
   free(toks);
   free(out.v);
   free_pp(pp);
