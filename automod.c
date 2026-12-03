@@ -2959,7 +2959,28 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
           mundef(pp, dt[0].s, dt[0].len);
       } else if (on && wis(w, wl, "include")) {
         pp->dline = t->line + (int)adj;
-        pp_include(pp, dt, dn, dir, depth);
+        if (emit && pp->analysis && dn && isp(&dt[0], "<")) {
+          /* a system header is the compiler's to read: its #include stays in the output, as written */
+          Buf ib = {0};
+          size_t q;
+          bputs(&ib, "#include ");
+          for (q = 0; q < dn; q++) {
+            if (q && dt[q].ws)
+              bputc(&ib, ' ');
+            bput(&ib, dt[q].s, dt[q].len);
+          }
+          bputc(&ib, '\n');
+          push_marker(pp->aout, ib.p);
+          free(ib.p);
+          /* the lines after the directive are numbered as they were in the file */
+          {
+            Buf mk = {0};
+            bfmt(&mk, "# %d \"%s\"\n", pp->dline + 1, pp->cur);
+            push_marker(pp->aout, mk.p);
+            free(mk.p);
+          }
+        } else
+          pp_include(pp, dt, dn, dir, depth);
       } else if (on && emit && pp->analysis && wis(w, wl, "line")) {
         Buf lb = {0};
         int nl = 0;
@@ -18666,6 +18687,11 @@ static void analysis_input(const char *text, size_t len, const char *cpath, cons
     die("out of memory", NULL);
   define_text(pp, "__STDC__", "1");
   define_text(pp, "__STDC_VERSION__", "199901L");
+  define_text(pp, "__GNUC__", "14");
+  define_text(pp, "__GNUC_MINOR__", "2");
+  define_text(pp, "__linux__", "1");
+  define_text(pp, "__x86_64__", "1");
+  define_text(pp, "__LP64__", "1");
   pp->analysis = 1;
   pp->aout = &out;
   pp->incdir = cdir;
@@ -27761,6 +27787,19 @@ static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "types"))
     return ta_run(argv[2], stdout, 0);
+  if (argc == 3 && !strcmp(argv[1], "cpp")) {
+    /* the local preprocessor's output for a file, as a unit's copy would be made */
+    size_t len = 0;
+    char *text = slurp(argv[2], &len);
+    Buf o = {0};
+    if (!text) {
+      fprintf(stderr, "automod: cannot read %s\n", argv[2]);
+      return 1;
+    }
+    analysis_input(text, len, argv[2], dirof(argv[2]), dirof(argv[2]), &o);
+    fwrite(o.p, 1, o.n, stdout);
+    return 0;
+  }
   const char *cmd, *root = "", *out = NULL, *ext = NULL;
   if (argc == 2 && (!strcmp(argv[1], "help") || !strcmp(argv[1], "--help") ||
                     !strcmp(argv[1], "-h"))) {
