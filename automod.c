@@ -799,6 +799,8 @@ static int g_dispatch = DISP_OFF; /* dispatch= in automod.conf */
  * compiled once like any module, and the header declares its functions. */
 enum { TPL_INLINE, TPL_SOURCE };
 static int g_templates = TPL_INLINE;
+static int g_mono;     /* dispatch=mono: the build compiles monomorphized copies of the modules */
+static int g_mono_hdr; /* while the monomorphized header is written: no dispatch macros, so no builtins */
 /* unity=on (opt-in): the module files are compiled in unity/group<k>.c, several to a
  * translation unit. unity_group sets how many (0 puts them all in one, which compiles
  * slowest in a parallel build), and unity_exclude names the modules that stay separate. */
@@ -7011,7 +7013,7 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
     for (k = 0; k < ms[f].ntag; k++)
       if (!in_list(seen, ns, ms[f].tag[k])) {
         bputs(pub, ms[f].tag[k]);
-        PUSH(seen, ns, cs, ms[f].tag[k]);
+        PUSH(seen, ns, cs, xstrdup(ms[f].tag[k]));
       }
   /* Each struct/union/enum defined in the module gets a typedef of its own
    * name, so sources use `Name` without writing a typedef themselves. */
@@ -7899,6 +7901,9 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
           free(fn);
         }
       }
+      /* the monomorphized header declares the candidates but no operation: its calls name them */
+      if (g_mono_hdr)
+        goto next_op;
       if (g_infer == 2) {
         /* the types pass's header: the table types the calls, and an op with explicit arguments first is
          * NAME_ without them, so the analyzer types the call by its values */
@@ -21294,8 +21299,11 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
           g_dispatch = DISP_C11;
         else if (!strcmp(val, "builtin"))
           g_dispatch = DISP_BUILTIN;
-        else {
-          fprintf(stderr, "automod: automod.conf: bad dispatch value: %s (off, c11, or builtin)\n",
+        else if (!strcmp(val, "mono")) {
+          g_dispatch = DISP_BUILTIN;
+          g_mono = 1;
+        } else {
+          fprintf(stderr, "automod: automod.conf: bad dispatch value: %s (off, c11, builtin, or mono)\n",
                   val);
           automod_bail();
         }
@@ -24470,6 +24478,447 @@ static void vendor_refresh(const char *confdir, VCopies *vc) {
   free(root.p);
 }
 
+/* ---------- the monomorphized build ---------- */
+
+/* In a monomorphized build each dispatch call names the candidate its argument types select, so the files the
+ * compiler reads have no dispatch macro and no GNU builtin. The build compiles copies of the modules from MONO_DIR,
+ * which read the monomorphized header there. The analyzer's rows give each call's argument types; a call is matched
+ * to its token by its callee, its enclosing function, and its order among the callee's calls in that module. A call
+ * the build can't resolve is an error: there is no fallback. */
+#define MONO_DIR AUTO_DIR "/mono"
+
+static char **mono_names; /* each dispatch operation's call name, NAME_ */
+static size_t mono_nnames, mono_cnames;
+
+static int mono_is_name(const char *s, size_t len) {
+  size_t i;
+  for (i = 0; i < mono_nnames; i++)
+    if (strlen(mono_names[i]) == len && !memcmp(mono_names[i], s, len))
+      return 1;
+  return 0;
+}
+
+/* whether a directive's text names a dispatch operation, as a whole identifier */
+static int mono_names_in(const char *s, size_t len) {
+  size_t i, q;
+  for (i = 0; i < len; i++) {
+    if (!idchar((unsigned char)s[i]) || (i > 0 && idchar((unsigned char)s[i - 1])))
+      continue;
+    for (q = i; q < len && idchar((unsigned char)s[q]); q++)
+      ;
+    if (mono_is_name(s + i, q - i))
+      return 1;
+    i = q;
+  }
+  return 0;
+}
+
+static void mono_collect_names(const Mod *ms, size_t n) {
+  size_t i, j;
+  for (i = 0; i < n; i++) {
+    if (!ms[i].is_inst)
+      continue;
+    for (j = 0; j < ms[i].nops; j++) {
+      char *nm = join3p(ms[i].ops[j].name, "_");
+      size_t k;
+      int seen = 0;
+      for (k = 0; k < mono_nnames && !seen; k++)
+        seen = !strcmp(mono_names[k], nm);
+      if (seen)
+        free(nm);
+      else
+        PUSH(mono_names, mono_nnames, mono_cnames, nm);
+    }
+  }
+}
+
+/* An argument's type as the conditional expression gives it: a value's top-level qualifiers are dropped, and so is
+ * the qualifier of a pointer itself (T *const). A pointee's const stays: it's part of the type. */
+static char *mono_norm(const char *t) {
+  Buf b = {0};
+  const char *s = t;
+  size_t l;
+  if (!strchr(t, '*') && !strncmp(t, "const ", 6))
+    s = t + 6;
+  bputs(&b, s);
+  l = b.n;
+  if (l >= 6 && (!strcmp(b.p + l - 6, "*const") || (l >= 7 && !strcmp(b.p + l - 7, "* const")))) {
+    l -= (b.p[l - 1] == 't' && b.p[l - 2] == 's') ? 5 : 6;
+    while (l > 0 && b.p[l - 1] == ' ')
+      l--;
+    b.n = l;
+    b.p[l] = 0;
+  }
+  return b.p;
+}
+
+/* the candidate of callee's operation whose dispatch types the argument types select, or NULL with why */
+static char *mono_pick(const Mod *ms, size_t n, const char *callee, char **argty, size_t nargs, const char **why) {
+  size_t t, j, k, p;
+  char opn[256];
+  size_t cl = strlen(callee);
+  const Op *op = NULL;
+  const char *tmpl = NULL;
+  if (cl < 2 || cl >= sizeof opn)
+    return NULL;
+  memcpy(opn, callee, cl - 1);
+  opn[cl - 1] = 0;
+  for (t = 0; t < n && !op; t++)
+    if (ms[t].is_inst && ms[t].tmpl)
+      for (j = 0; j < ms[t].nops && !op; j++)
+        if (!strcmp(ms[t].ops[j].name, opn)) {
+          op = &ms[t].ops[j];
+          tmpl = ms[t].tmpl;
+        }
+  if (!op) {
+    *why = "not a dispatch operation";
+    return NULL;
+  }
+  if (op->nundis || op->arity == 0 || op->ndpos == 0) {
+    *why = "the monomorphized build can't select it: it has explicit arguments or no dispatched one";
+    return NULL;
+  }
+  for (p = 0; p < op->ndpos; p++)
+    if ((size_t)op->dpos[p] >= nargs) {
+      *why = "the call has fewer arguments than the operation dispatches on";
+      return NULL;
+    }
+  for (k = 0; k < n; k++) {
+    Buf fnb = {0};
+    char **tyv;
+    int *ptrv;
+    size_t set = 0;
+    int ok = 1, match = 1;
+    if (!ms[k].is_inst || !ms[k].tmpl || strcmp(ms[k].tmpl, tmpl))
+      continue;
+    bfmt(&fnb, "%s_%s", ms[k].modname, opn + strlen(tmpl) + 1);
+    tyv = xrealloc(NULL, op->ndpos * sizeof *tyv);
+    ptrv = xrealloc(NULL, op->ndpos * sizeof *ptrv);
+    for (p = 0; p < op->ndpos && ok; p++) {
+      int isptr = 0;
+      char *base = dispatch_type(&ms[k], fnb.p, (size_t)op->dpos[p], &isptr);
+      if (!base)
+        ok = 0;
+      else {
+        tyv[p] = base;
+        ptrv[p] = isptr;
+        set++;
+      }
+    }
+    for (p = 0; p < op->ndpos && ok && match; p++) {
+      char *a = mono_norm(argty[op->dpos[p]]);
+      match = !strcmp(a, tyv[p]) || (ptrv[p] && !strncmp(a, "const ", 6) && !strcmp(a + 6, tyv[p]));
+      free(a);
+    }
+    for (p = 0; p < set; p++)
+      free(tyv[p]);
+    free(tyv);
+    free(ptrv);
+    if (ok && match)
+      return fnb.p;
+    free(fnb.p);
+  }
+  *why = "no instance takes these argument types";
+  return NULL;
+}
+
+/* one call of a dispatch operation, as the analyzer's rows give it: the callee, the enclosing function, and the
+ * argument types in order */
+typedef struct {
+  char *callee, *enc;
+  char **ty;
+  size_t nty, cty;
+} MonoGroup;
+
+static void mono_group_free(MonoGroup *g, size_t ng) {
+  size_t i, a;
+  for (i = 0; i < ng; i++) {
+    free(g[i].callee);
+    free(g[i].enc);
+    for (a = 0; a < g[i].nty; a++)
+      free(g[i].ty[a]);
+    free(g[i].ty);
+  }
+  free(g);
+}
+
+/* the module's call groups, from c<k>.rows; have is 0 when the analyzer wrote no rows for the module */
+static MonoGroup *mono_rows(size_t k, size_t *ng, int *have) {
+  Buf path = {0};
+  char *t;
+  size_t n = 0, cg = 0;
+  MonoGroup *g = NULL;
+  char *q;
+  bfmt(&path, "%s/types/c%lu.rows", AUTO_DIR, (unsigned long)k);
+  t = slurp(path.p, &n);
+  free(path.p);
+  *ng = 0;
+  *have = t != NULL;
+  if (!t)
+    return NULL;
+  for (q = t; *q;) {
+    char *e = strchr(q, '\n'), *fld[6], *cur, *hash, *at;
+    size_t f;
+    if (e)
+      *e = 0;
+    cur = q;
+    for (f = 0; f < 6 && cur; f++) {
+      char *tab = f < 5 ? strchr(cur, '\t') : NULL;
+      fld[f] = cur;
+      if (f < 5) {
+        if (tab) {
+          *tab = 0;
+          cur = tab + 1;
+        } else
+          cur = NULL;
+      }
+    }
+    q = e ? e + 1 : q + strlen(q);
+    if (f < 6 || strcmp(fld[3], "CallArg"))
+      continue;
+    hash = strchr(fld[4], '#');
+    at = hash ? strchr(hash, '@') : NULL;
+    if (!hash || !at)
+      continue;
+    *hash = 0;
+    {
+      long idx = atol(hash + 1);
+      size_t x;
+      int fresh = idx == 0 || *ng == 0 || strcmp(g[*ng - 1].callee, fld[4]) || strcmp(g[*ng - 1].enc, at + 1);
+      if (fresh) {
+        MonoGroup ng1;
+        ng1.callee = xstrdup(fld[4]);
+        ng1.enc = xstrdup(at + 1);
+        ng1.ty = NULL;
+        ng1.nty = ng1.cty = 0;
+        PUSH(g, *ng, cg, ng1);
+      }
+      for (x = g[*ng - 1].nty; x <= (size_t)idx; x++) {
+        char *z = NULL;
+        PUSH(g[*ng - 1].ty, g[*ng - 1].nty, g[*ng - 1].cty, z);
+      }
+      free(g[*ng - 1].ty[idx]);
+      g[*ng - 1].ty[idx] = xstrdup(fld[5]);
+    }
+  }
+  free(t);
+  return g;
+}
+
+/* a call to rewrite: the token's offset and length, its callee, its enclosing function, and its new name */
+typedef struct {
+  size_t off, len;
+  char *callee, *enc, *fn;
+} MonoEdit;
+
+static const char *mono_enclosing(const Mod *m, size_t off) {
+  size_t f;
+  for (f = 0; f < m->nit; f++) {
+    const Item *it = &m->it[f];
+    if (it->is_type || !it->name || it->eoff <= it->soff)
+      continue;
+    if (it->soff <= off && off < it->eoff)
+      return it->name;
+  }
+  return "";
+}
+
+/* the module's monomorphized text: its source with each dispatch call's name replaced by the candidate's */
+static void mono_module(const Mod *ms, size_t n, size_t k, Buf *out) {
+  const Mod *m = &ms[k];
+  size_t cnt = 0, i, ne = 0, ce = 0, ng = 0, a, pos = 0;
+  Tok *t = lex(m->src, m->srclen, &cnt);
+  MonoEdit *ed = NULL;
+  MonoGroup *gr = NULL;
+  int have = 0;
+  const char *why = "";
+  for (i = 0; i < cnt; i++) {
+    const Tok *x = &t[i];
+    if (x->kind == T_PP) {
+      if (mono_names_in(x->s, x->len))
+        fail_at(m, x->line, "the monomorphized build can't rewrite a dispatch call in a directive");
+      continue;
+    }
+    if (x->kind != T_ID || i + 1 >= cnt || !tp(&t[i + 1], '(') || !mono_is_name(x->s, x->len))
+      continue;
+    if (i > 0 && (tp(&t[i - 1], '.') || (t[i - 1].kind == T_P && t[i - 1].len == 2 && !memcmp(t[i - 1].s, "->", 2))))
+      continue;
+    {
+      MonoEdit e;
+      e.off = x->off;
+      e.len = x->len;
+      e.callee = xstrndup(x->s, x->len);
+      e.enc = xstrdup(mono_enclosing(m, x->off));
+      e.fn = NULL;
+      PUSH(ed, ne, ce, e);
+    }
+  }
+  free(t);
+  bfmt(out, "#line 1 ");
+  put_c_string(out, m->path);
+  bputc(out, '\n');
+  if (ne == 0) {
+    bput(out, m->src, m->srclen);
+    return;
+  }
+  gr = mono_rows(k, &ng, &have);
+  if (!have)
+    die("the monomorphized build has no analyzer rows for this module's calls", m->path);
+  for (a = 0; a < ne; a++) {
+    size_t g, seen = 0, b, which = (size_t)-1;
+    char *fn;
+    for (b = 0; b < a; b++)
+      if (!strcmp(ed[b].callee, ed[a].callee))
+        seen++;
+    for (g = 0; g < ng && which == (size_t)-1; g++)
+      if (!strcmp(gr[g].callee, ed[a].callee) && seen-- == 0)
+        which = g;
+    if (which == (size_t)-1)
+      die("the monomorphized build can't match a dispatch call to the analyzer's rows", m->path);
+    if (strcmp(gr[which].enc, ed[a].enc))
+      die("the monomorphized build's rows put a dispatch call in another function", m->path);
+    fn = mono_pick(ms, n, ed[a].callee, gr[which].ty, gr[which].nty, &why);
+    if (!fn) {
+      Buf msg = {0};
+      bfmt(&msg, "%s: %s", ed[a].callee, why);
+      die(msg.p, m->path);
+    }
+    ed[a].fn = fn;
+  }
+  for (a = 0; a < ne; a++) {
+    bput(out, m->src + pos, ed[a].off - pos);
+    bputs(out, ed[a].fn);
+    pos = ed[a].off + ed[a].len;
+  }
+  bput(out, m->src + pos, m->srclen - pos);
+  for (a = 0; a < ne; a++) {
+    free(ed[a].callee);
+    free(ed[a].enc);
+    free(ed[a].fn);
+  }
+  free(ed);
+  mono_group_free(gr, ng);
+}
+
+/* Copies each file a monomorphized file includes by name into MONO_DIR, flat, by base name, from srcdir. */
+static void mono_copy_includes(const char *text, size_t n, const char *srcdir, int depth) {
+  size_t i;
+  if (depth > 4)
+    return;
+  for (i = 0; i < n; i++) {
+    size_t e = 0;
+    const char *q;
+    char *name, *body;
+    Buf src = {0}, dst = {0};
+    size_t l = 0;
+    if (i > 0 && text[i - 1] != '\n')
+      continue;
+    if (n - i < 10 || strncmp(text + i, "#include \"", 10))
+      continue;
+    q = text + i + 10;
+    while (i + 10 + e < n && q[e] != '"' && q[e] != '\n')
+      e++;
+    if (i + 10 + e >= n || q[e] != '"')
+      continue;
+    name = xstrndup(q, e);
+    if (strcmp(name, "mod.h") && !strchr(name, '/')) {
+      bfmt(&src, "%s%s%s", srcdir, *srcdir ? "/" : "", name);
+      bfmt(&dst, "%s/%s", MONO_DIR, name);
+      body = slurp(src.p, &l);
+      if (body) {
+        FILE *f = fopen(dst.p, "wb");
+        if (f) {
+          fwrite(body, 1, l, f);
+          fclose(f);
+        }
+        mono_copy_includes(body, l, srcdir, depth + 1);
+        free(body);
+      }
+    }
+    free(name);
+    free(src.p);
+    free(dst.p);
+  }
+}
+
+static void mono_write(const char *path, const Buf *b) {
+  FILE *f = fopen(path, "wb");
+  if (!f)
+    die("cannot write the monomorphized file", path);
+  fwrite(b->p ? b->p : "", 1, b->n, f);
+  fclose(f);
+}
+
+/* The monomorphized build: the header the copies read, and the copies, in MONO_DIR. */
+static void mono_build(Mod *ms, size_t n, const char *out) {
+  Buf hdr = {0};
+  size_t k;
+  char *od = dirof(out);
+  if (g_unity == UNITY_ON)
+    die("dispatch=mono doesn't support unity=on yet", "automod.conf");
+  if (g_fragments == FRAG_ON)
+    die("dispatch=mono doesn't support fragments=on yet", "automod.conf");
+  if (g_templates == TPL_SOURCE)
+    die("dispatch=mono doesn't support templates=source yet", "automod.conf");
+  mkdirs(MONO_DIR "/x");
+  mono_collect_names(ms, n);
+  /* an instance's body is in the header, and a call in a template would need the same rewrite */
+  for (k = 0; k < n; k++) {
+    size_t cnt = 0, i;
+    Tok *t;
+    if (!ms[k].npar || !ms[k].src)
+      continue;
+    t = lex(ms[k].src, ms[k].srclen, &cnt);
+    for (i = 0; i + 1 < cnt; i++)
+      if (t[i].kind == T_ID && mono_is_name(t[i].s, t[i].len) && tp(&t[i + 1], '(')) {
+        int line = t[i].line;
+        free(t);
+        fail_at(&ms[k], line, "the monomorphized build doesn't rewrite a dispatch call inside a template yet");
+      }
+    free(t);
+  }
+  g_mono_hdr = 1;
+  bfmt(&hdr, "%s/mod.h", MONO_DIR);
+  run_hub(ms, n, hdr.p, AUTO_DIR);
+  g_mono_hdr = 0;
+  {
+    size_t hl = 0, b;
+    char *ht = slurp(hdr.p, &hl);
+    const char *bad[] = {"__builtin", "_Generic", "__typeof__"};
+    if (ht) {
+      for (b = 0; b < 3; b++)
+        if (strstr(ht, bad[b])) {
+          Buf msg = {0};
+          bfmt(&msg, "the monomorphized header still has %s", bad[b]);
+          die(msg.p, hdr.p);
+        }
+      mono_copy_includes(ht, hl, od, 0);
+      free(ht);
+    }
+  }
+  for (k = 0; k < n; k++) {
+    Buf dst = {0}, text = {0};
+    const char *base;
+    char *dir;
+    size_t dl;
+    if (ms[k].npar || ms[k].is_inst || !ms[k].modname || !ms[k].src)
+      continue;
+    mono_module(ms, n, k, &text);
+    base = strrchr(ms[k].path, '/');
+    base = base ? base + 1 : ms[k].path;
+    bfmt(&dst, "%s/%s", MONO_DIR, base);
+    mono_write(dst.p, &text);
+    dl = strrchr(ms[k].path, '/') ? (size_t)(strrchr(ms[k].path, '/') - ms[k].path) : 0;
+    dir = xstrndup(ms[k].path, dl);
+    mono_copy_includes(ms[k].src, ms[k].srclen, dir, 0);
+    free(dir);
+    free(dst.p);
+    free(text.p);
+  }
+  free(od);
+  free(hdr.p);
+}
+
 /* ---------- a run that changed nothing ---------- */
 
 /* A hub run whose inputs are the same as the last successful run's writes the same outputs, so it stops before it
@@ -24918,6 +25367,8 @@ int main(int argc, char **argv) {
               ms[0].path);
   } else if (!strcmp(cmd, "hub")) {
     run_hub(ms, n, out, AUTO_DIR);
+    if (g_mono)
+      mono_build(ms, n, out);
   } else if (!strcmp(cmd, "gen")) {
     Buf d = {0};
     for (k = 0; k < n; k++) {

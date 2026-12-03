@@ -164,6 +164,14 @@ Go-to-definition doesn't read the header. The hub also writes a symbol table, `.
 
 `--cpp=cc` runs the system preprocessor once, as `cc -E -DAUTOMOD_SCAN`, over the module files. `AUTOMOD_SCAN` is defined for that run, and the header puts its body under `#ifndef AUTOMOD_SCAN`, so the scan sees your code and none of automod's own macros.
 
+## The monomorphized build (dispatch=mono)
+
+With `dispatch=mono`, the build compiles copies of the modules instead of the sources. In each copy, a dispatch call names the candidate its argument types select, so the copy has no dispatch macro, no GNU builtin, and no `_Generic`. The copies and the header they read are in `.automod/mono/`. The sources and `mod.h` are unchanged, so editors and the builtin form still see the dispatch calls.
+
+The analyzer's rows give each call's argument types. A call is matched to its token by its callee, its enclosing function, and its order among that callee's calls in the module. Calls with no matching instance are errors, with no fallback. The copies compile as strict C99 (`-std=c99 -pedantic-errors`). On the dispatch project, the monomorphized units produce the same machine code as the builtin ones, and they compile about 60% faster for syntax checking and about 47% faster for a full `-O2` compile.
+
+Not yet supported, and refused with an error: `unity=on`, `fragments=on`, `templates=source`, a dispatch call inside a template body, a call in a directive, and an operation with explicit arguments. The build files don't yet point at the copies.
+
 ## Renaming and vendoring
 
 `automod rename` is the same machinery pointed at a package. The lexer and the scanner find every name the package declares, and the renamer rewrites those identifiers with a prefix. The copies differ from the originals only in identifiers. The tests check that with clang's AST: the AST of each renamed file must equal the AST of the original with the same renames applied, and the text must differ only where an identifier does.
