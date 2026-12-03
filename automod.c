@@ -6454,7 +6454,7 @@ static size_t se_next_id(void) {
 }
 
 /* the statement kinds a hoisted block can be placed before */
-enum { SEK_PLAIN, SEK_IF, SEK_WHILE, SEK_FOR, SEK_DO, SEK_ELSEIF, SEK_NO };
+enum { SEK_PLAIN, SEK_IF, SEK_WHILE, SEK_FOR, SEK_DO, SEK_ELSEIF, SEK_WRAP, SEK_NO };
 
 /* the kind of the statement that starts at st. kwend is the end of its first word (or st). A statement right after an else
  * or a do is only a loop, or an else-if (its block goes inside the else), since a declaration can't follow one: it's
@@ -6486,7 +6486,7 @@ static int se_kind(const char *s, size_t n, size_t st, size_t *kwend) {
            (e - i == 4 && !memcmp(s + i, "goto", 4)) || (e - i == 6 && !memcmp(s + i, "switch", 6)))
     return SEK_NO;
   else if (aelse || ado)
-    return SEK_NO;
+    return SEK_WRAP;
   return kind;
 }
 
@@ -6896,7 +6896,8 @@ static int se_elseif(const char *s, size_t n, SeSite *x, size_t kif, size_t kwen
 
 /* a statement expression that is an operand of the statement starting at st (its block goes before the statement, or
  * before the statement's loop or if head's condition) */
-static int se_plain(const char *s, size_t n, SeSite *x, size_t astart, size_t st, const char *type, LwState *w) {
+static int se_plain(const char *s, size_t n, SeSite *x, size_t astart, size_t st, const char *type, LwState *w,
+                    size_t wrap_end) {
   size_t gs = 0, ge = 0, ls = 0, le = 0, q;
   int mode = se_guard(s, n, astart, x->p, &gs, &ge);
   char name[32];
@@ -6910,6 +6911,10 @@ static int se_plain(const char *s, size_t n, SeSite *x, size_t astart, size_t st
     return 0;
   snprintf(name, sizeof name, "automod_se_%zu", se_next_id());
   ins = se_hoist_text(s, n, x, mode, gs, ge, type, name, ls, x->c);
+  if (wrap_end) {
+    lw_edit(w, lw_ws(s, n, st), lw_ws(s, n, st), "{ ");
+    lw_edit(w, wrap_end, wrap_end, " }");
+  }
   lw_edit(w, lw_ws(s, n, st), lw_ws(s, n, st), ins.p);
   free(ins.p);
   bputs(&nl, name);
@@ -7049,11 +7054,18 @@ static int stmt_operands(const char *s, size_t n, const char **rt, size_t nr, Bu
       close = gnu_close(s, n, open);
       if (!(open < x->p && x->p < close))
         continue;
-      if (se_plain(s, n, x, open + 1, sst[j], rt[x->rank], &w))
+      if (se_plain(s, n, x, open + 1, sst[j], rt[x->rank], &w, 0))
         any = 1;
       continue;
     }
-    if (se_plain(s, n, x, sst[j], sst[j], rt[x->rank], &w))
+    if (kind == SEK_WRAP) {
+      /* a simple statement after an else or a do: it gets braces, so the block has a place to go */
+      size_t end = se_stmt_end(s, n, sst[j], 0);
+      if (end && se_plain(s, n, x, sst[j], sst[j], rt[x->rank], &w, end))
+        any = 1;
+      continue;
+    }
+    if (se_plain(s, n, x, sst[j], sst[j], rt[x->rank], &w, 0))
       any = 1;
   }
   free(order);
