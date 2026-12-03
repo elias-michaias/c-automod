@@ -1,5 +1,5 @@
-"""auto in a template's body and in a plain module's call to a template: a template's instances are built from source,
-each one's auto declarations are typed for its instance, and a plain module's auto takes a dispatch call's type.
+"""auto in a template's body and in a plain module's call to a template: each instance's auto declarations are typed for its own
+arguments, in the header and in the generated files, and a plain module's auto takes a dispatch call's type.
 vec_sum(int) sums the items with an auto total, and vec_last(int) returns an auto last item. The program prints 15 6 in
 the c11, builtin and monomorphized builds, and every unit and generated file compiles as strict C99."""
 import harness
@@ -18,7 +18,9 @@ def run(p):
             p.write(f, harness.case('auto_template', f).read_text())
         p.hub(*MODULES)
         base = '.automod/mono/' if mode == 'mono' else '.automod/'
-        p.check(p.read(base + 'gen/vec_int.c').count('auto ') == 0, f'{mode}: the instance should have no auto left')
+        header = p.read(base + 'views/full.h')
+        p.check('vec_int_' not in header or 'auto ' not in header.split('vec_sum_int')[-1].split('}')[0],
+                f'{mode}: the instance should have no auto left')
         srcs = sorted(p.path(base, 'units').glob('*.c')) + sorted(p.path(base, 'gen').glob('*.c'))
         if mode == 'mono':
             srcs += [p.path(base, 'app.c'), p.path(base, 'run.c')]

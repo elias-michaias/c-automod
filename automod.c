@@ -18566,9 +18566,6 @@ static int rows_same(const char *a, size_t na, const char *b, size_t nb) {
  * system declarations, so the unit is typed from it only when the analyzer leaves nothing unresolved and skips no
  * body; otherwise the caller uses the system preprocessor's. AUTOMOD_CHECK_LOCAL=1 types the unit both ways, reports
  * a unit whose rows differ, and leaves the choice to the caller. Returns 1 when the local rows stand. */
-/* set while the auto pass analyzes a copy: the system preprocessor reads it, as the build compiles it */
-static int g_auto_cc;
-
 static int types_local(const char *cpath, const Buf *text, const char *dir, const char *cdir, const char *ip,
                        const char *rp) {
   Buf o = {0};
@@ -18576,7 +18573,7 @@ static int types_local(const char *cpath, const Buf *text, const char *dir, cons
   static int check = -1;
   if (check < 0)
     check = getenv("AUTOMOD_CHECK_LOCAL") != NULL;
-  if (*g_cppflags || g_auto_cc)
+  if (*g_cppflags)
     return 0;
   analysis_input(text->p, text->n, cpath, dir, cdir, &o);
   write_str(ip, &o);
@@ -18744,9 +18741,9 @@ static int auto_is_sig(const char *s, size_t n, size_t i) {
   return e < n && (s[e] == '=' || s[e] == ';' || s[e] == ',');
 }
 
-/* the auto and __auto_type keywords of a unit's text that make a type, in order, each with its position. With logical,
- * the positions follow the text's #line directives; without, they are the text's own lines, as the analyzer's copy
- * numbers them. Comments, strings and directives are skipped. */
+/* the auto and __auto_type keywords of a text that make a type, in order, each with its position: the line and column,
+ * and the file, as the analyzer names them. With logical, the lines and names follow the text's #line directives, and
+ * file0 is the name of a text without one. Comments, strings and directives are skipped. */
 static AutoSite *auto_sites(const char *s, size_t n, const char *file0, int logical, size_t *nout) {
   AutoSite *a = NULL;
   size_t na = 0, ca = 0, i = 0, col0 = 0;
@@ -18780,8 +18777,22 @@ static AutoSite *auto_sites(const char *s, size_t n, const char *file0, int logi
         while (k < e && (s[k] == ' ' || s[k] == '\t'))
           k++;
         v = strtol(s + k, &end, 10);
-        if (logical && end && end > s + k && end <= s + e)
+        if (logical && end && end > s + k && end <= s + e) {
+          size_t q = (size_t)(end - s), z;
+          char *f;
           line = v - 1;
+          while (q < e && s[q] != '"')
+            q++;
+          if (q < e) {
+            z = ++q;
+            while (z < e && s[z] != '"')
+              z++;
+            f = xstrndup(s + q, z - q);
+            free(file);
+            file = xstrdup(strrchr(f, '/') ? strrchr(f, '/') + 1 : f);
+            free(f);
+          }
+        }
       }
       i = e;
       bol = 0;
@@ -18845,50 +18856,13 @@ static AutoSite *auto_sites(const char *s, size_t n, const char *file0, int logi
   return a;
 }
 
-static char *auto_dirof(const char *p) {
-  const char *sl = strrchr(p, '/');
-  return sl ? xstrndup(p, (size_t)(sl - p)) : xstrdup(".");
-}
 
 /* the header a unit includes: its #include "...mod.h" */
-static char *auto_header(const char *text, size_t len) {
-  const char *q = text, *e = text + len;
-  while (q < e) {
-    const char *at = strstr(q, "#include \"");
-    const char *z;
-    if (!at || at >= e)
-      break;
-    z = strchr(at + 10, '"');
-    if (z && z - (at + 10) >= 5 && !memcmp(z - 5, "mod.h", 5))
-      return xstrndup(at + 10, (size_t)(z - (at + 10)));
-    q = at + 10;
-  }
-  return NULL;
-}
 
-/* the root the hub runs in (the project's own folder): the auto pass's paths are under it, and whether the instances
- * of templates are source files, as the pass reads them (the types pass's child builds them inline) */
+/* the root the hub runs in (the project's own folder), and the header's path as the build includes it: the auto pass's
+ * paths are under the root, and the header is read for the types of the copies it analyzes */
 static const char *g_auto_root = "";
-static int g_auto_src;
-
-/* whether a template in these modules has an auto in its body. Such a template is built from source, so each of its
- * instances is a file of its own, which the pass can rewrite. */
-static int auto_in_templates(const Mod *ms, size_t n) {
-  size_t k;
-  for (k = 0; k < n; k++) {
-    AutoSite *sites;
-    size_t nsite = 0, i;
-    if (!ms[k].has_mem || !ms[k].src)
-      continue;
-    sites = auto_sites(ms[k].src, ms[k].srclen, ms[k].path, 1, &nsite);
-    for (i = 0; i < nsite; i++)
-      free(sites[i].file);
-    free(sites);
-    if (nsite)
-      return 1;
-  }
-  return 0;
-}
+static const char *g_auto_out = "mod.h";
 
 /* A plain module with an auto declaration is compiled from its unit, as an unprefixed one is: the unit is where
  * auto_units writes the types, and the source keeps the keyword. */
@@ -18946,33 +18920,23 @@ static int auto_header_span(const char *text, size_t len, size_t *s, size_t *e) 
   return 0;
 }
 
-/* The copy the analyzer reads. Its lines are the text's own lines: a #line directive becomes a blank line, so the
- * analyzer's line numbers and columns are read from this copy. In types mode the header's include line becomes
- * auto-env.h, which holds the types pass's decls.h and synth.h. */
-static char *auto_analysis(const char *text, size_t len, size_t hs, size_t he, int types, size_t *nout) {
+/* The copy the analyzer reads: the file's text with #line 1 naming it first, so its lines are the lines the module
+ * has. The header's include line becomes env, the header the analysis reads it in. */
+static char *auto_analysis(const char *text, size_t len, size_t hs, size_t he, const char *env, const char *name,
+                           size_t *nout) {
   Buf b = {0};
   size_t pos = 0;
+  bfmt(&b, "#line 1 \"%s\"\n", name);
   while (pos < len) {
     const char *nl = memchr(text + pos, '\n', len - pos);
-    size_t e = nl ? (size_t)(nl - text) : len, k = pos, emit = e;
+    size_t e = nl ? (size_t)(nl - text) : len;
     int has_nl = nl != NULL;
-    if (types && pos == hs) {
-      bputs(&b, "#include \"auto-env.h\"");
-      emit = pos;
+    if (env && pos == hs) {
+      bfmt(&b, "#include \"%s\"", env);
       e = he;
     } else {
-      while (k < e && (text[k] == ' ' || text[k] == '\t'))
-        k++;
-      if (k < e && text[k] == '#') {
-        size_t d = k + 1;
-        while (d < e && (text[d] == ' ' || text[d] == '\t'))
-          d++;
-        if (e - d >= 4 && !memcmp(text + d, "line", 4))
-          emit = pos;
-      }
+      bput(&b, text + pos, e - pos);
     }
-    if (emit > pos && emit == e && !(types && pos == hs))
-      bput(&b, text + pos, emit - pos);
     if (has_nl)
       bputc(&b, '\n');
     pos = e + (has_nl ? 1 : 0);
@@ -18987,11 +18951,26 @@ static char *auto_analysis(const char *text, size_t len, size_t hs, size_t he, i
  * synth.h, so a dispatch call's type is the instance it picks. The copy replaces the header's include by those two,
  * and a #line puts the next line back at its number. Without the types pass, the copy keeps the include, and the
  * header of this build is read. */
-/* the file the pass rewrites for m: its unit; a template's instance built from source, its generated file; or a plain
- * module the monomorphized build compiles, its copy in MONO_DIR. NULL for the rest. *plain says it is the last. */
+/* the unit the pass rewrites for m: its unit, or for a plain module the monomorphized build compiles, its copy in
+ * MONO_DIR. NULL for the rest, including the template instances, which are rewritten in their sources. *plain says
+ * it is the last. */
+/* the path under the root */
+static char *auto_path(const char *root, const char *rel) {
+  Buf b = {0};
+  if (root && *root)
+    bfmt(&b, "%s/%s", root, rel);
+  else
+    bfmt(&b, "%s", rel);
+  return b.p;
+}
+
+/* the unit a module is compiled from, which the pass rewrites: its unit, or for a plain module the monomorphized
+ * build compiles, its copy in MONO_DIR. NULL for the rest. *plain says it is the last. */
 static char *auto_target(const Mod *m, int *plain) {
   char *t;
   *plain = 0;
+  if (m->is_inst)
+    return NULL;
   if (m->unit) {
     t = xstrdup(m->unit);
     if (g_mono_run && !strncmp(t, AUTO_DIR "/units/", strlen(AUTO_DIR "/units/"))) {
@@ -19003,14 +18982,7 @@ static char *auto_target(const Mod *m, int *plain) {
     }
     return t;
   }
-  if (m->is_inst && g_auto_src) {
-    char *gd = source_dir(g_mono_run ? MONO_DIR : AUTO_DIR);
-    t = xrealloc(NULL, strlen(gd) + strlen(m->modname) + 4);
-    sprintf(t, "%s/%s.c", gd, m->modname);
-    free(gd);
-    return t;
-  }
-  if (g_mono_run && m->modname && !m->npar && !m->is_inst && !m->has_mem && m->src) {
+  if (g_mono_run && m->modname && !m->npar && !m->has_mem && m->src) {
     const char *b = strrchr(m->path, '/');
     char *base;
     b = b ? b + 1 : m->path;
@@ -19024,227 +18996,328 @@ static char *auto_target(const Mod *m, int *plain) {
   return NULL;
 }
 
-/* the auto pass's copy of each target: its name and stem, with the auto- prefix, so it never overwrites the target */
-static void auto_names(const char *target, char **stem, char **cstem, char **copy) {
+/* the name of a file without its folder */
+static const char *base_of(const char *path) {
+  const char *sl = strrchr(path, '/');
+  return sl ? sl + 1 : path;
+}
+
+/* the stem of a file's name, without its folder and .c */
+static char *auto_stem(const char *target) {
   const char *sl = strrchr(target, '/');
-  *stem = xstrdup(sl ? sl + 1 : target);
-  if (strlen(*stem) > 2 && !strcmp(*stem + strlen(*stem) - 2, ".c"))
-    (*stem)[strlen(*stem) - 2] = 0;
-  *cstem = xrealloc(NULL, strlen(*stem) + 6);
-  sprintf(*cstem, "auto-%s", *stem);
+  char *s = xstrdup(sl ? sl + 1 : target);
+  if (strlen(s) > 2 && !strcmp(s + strlen(s) - 2, ".c"))
+    s[strlen(s) - 2] = 0;
+  return s;
+}
+
+/* the copy a stem is analyzed as: auto-<stem>.c, so it never overwrites the file it copies */
+static void auto_names(const char *stem, char **cstem, char **copy) {
+  *cstem = xrealloc(NULL, strlen(stem) + 6);
+  sprintf(*cstem, "auto-%s", stem);
   *copy = xrealloc(NULL, strlen(*cstem) + 3);
   sprintf(*copy, "%s.c", *cstem);
 }
 
-/* The types pass's analysis of the auto declarations, run in this child once its tuples are final, so the dispatch
- * calls have their instances' types. Each target's copy is analyzed in the types folder, and its rows are kept there
- * for the hub, which writes the types. */
+/* whether the rows of the types pass are the ones to read: the child that types them ran in this build, or this is the
+ * monomorphized stage, where the builtin run's rows are the same declarations */
+static int auto_rows_ready(void) {
+  return g_types_ran || (getenv("AUTOMOD_MONO_STAGE") && types_pass_ready());
+}
+
+/* The types pass's analysis of the auto declarations, run in its child once the tuples are final, so a dispatch call
+ * has its instance's type. The child has the hub's whole state, the instances included. Each unit's text and each
+ * instance's source is analyzed as a copy in the types folder, and its rows are kept there for the hub. */
 static void auto_types(const Mod *ms, size_t n, const char *autodir) {
   size_t k;
-  Buf dirb = {0};
-  bfmt(&dirb, "%s%s%s/types", g_auto_root && *g_auto_root ? g_auto_root : "", g_auto_root && *g_auto_root ? "/" : "", autodir);
+  char *dir = auto_path(g_auto_root, autodir), *tdir, *cdir = xstrdup(g_auto_root && *g_auto_root ? g_auto_root : ".");
+  tdir = xrealloc(NULL, strlen(dir) + 8);
+  sprintf(tdir, "%s/types", dir);
   for (k = 0; k < n; k++) {
-    int plain = 0;
-    char *t = auto_target(&ms[k], &plain), *text = NULL, *stem, *cstem, *copy, *analysis;
-    size_t len = 0, nsite = 0, hs = 0, he = 0, alen = 0, i;
+    char *stem, *cstem, *copy, *text = NULL, *atext = NULL, *analysis, *rf;
+    size_t len = 0, alen_src = 0, nsite = 0, hs = 0, he = 0, alen = 0, i;
     AutoSite *sites;
-    Buf full = {0}, tb = {0}, ef = {0}, rf = {0};
-    int unres = 0, ul = 0;
+    Buf tb = {0};
+    int plain = 0, unres = 0, ul = 0, own = 0;
     char *un = NULL;
-    if (!t)
-      continue;
-    if (ms[k].is_inst && g_auto_src && !g_mono_run) {
-      char *gd = source_dir(AUTO_DIR);
-      text = instance_source(&ms[k], gd, "mod.h", &len);
+    if (ms[k].is_inst) {
+      char *gd;
+      if (!ms[k].modname || !ms[k].src)
+        continue;
+      stem = xstrdup(ms[k].modname);
+      text = ms[k].src;
+      len = ms[k].srclen;
+      gd = source_dir(AUTO_DIR);
+      atext = instance_source(&ms[k], gd, "mod.h", &alen_src);
       free(gd);
-    } else {
-      bfmt(&full, "%s%s%s", g_auto_root && *g_auto_root ? g_auto_root : "", g_auto_root && *g_auto_root ? "/" : "", t);
-      text = slurp(full.p, &len);
-      free(full.p);
-      memset(&full, 0, sizeof full);
-    }
-    if (!text) {
-      free(t);
-      continue;
-    }
-    auto_names(t, &stem, &cstem, &copy);
-    sites = auto_sites(text, len, copy, 0, &nsite);
-    for (i = 0; i < nsite; i++)
-      free(sites[i].file);
-    free(sites);
-    if (nsite && auto_header_span(text, len, &hs, &he)) {
-      bfmt(&ef, "%s/auto-env.h", dirb.p);
-      {
-        Buf eb = {0};
-        bputs(&eb, "#include \"mod.h\"\n#include \"synth.h\"\n");
-        write_str(ef.p, &eb);
-        free(eb.p);
+      sites = auto_sites(atext, alen_src, ms[k].path, 1, &nsite);
+      for (i = 0; i < nsite; i++)
+        free(sites[i].file);
+      free(sites);
+      if (!nsite) {
+        free(stem);
+        free(atext);
+        continue;
       }
-      analysis = auto_analysis(text, len, hs, he, 1, &alen);
+    } else {
+      char *t = auto_target(&ms[k], &plain), *full;
+      if (!t)
+        continue;
+      full = auto_path(g_auto_root, t);
+      text = slurp(full, &len);
+      own = 1;
+      free(full);
+      if (!text) {
+        free(t);
+        continue;
+      }
+      stem = auto_stem(t);
+      free(t);
+      atext = text;
+      alen_src = len;
+      sites = auto_sites(atext, alen_src, ms[k].path, 1, &nsite);
+      for (i = 0; i < nsite; i++)
+        free(sites[i].file);
+      free(sites);
+    }
+    auto_names(stem, &cstem, &copy);
+    if (nsite && auto_header_span(atext, alen_src, &hs, &he)) {
+      Buf eb = {0};
+      char *ef = xrealloc(NULL, strlen(tdir) + 16);
+      sprintf(ef, "%s/auto-env.h", tdir);
+      bputs(&eb, "#include \"mod.h\"\n#include \"synth.h\"\n");
+      write_str(ef, &eb);
+      free(eb.p);
+      free(ef);
+      analysis = auto_analysis(atext, alen_src, hs, he, "auto-env.h", base_of(ms[k].path), &alen);
       bput(&tb, analysis, alen);
       free(analysis);
-      bfmt(&rf, "%s/%s.rows", dirb.p, cstem);
-      /* the project's headers are read as the build reads them: from the root, as -I. */
-      g_auto_cc = 1;
-      unit_decls(dirb.p, cstem, &tb, g_auto_root && *g_auto_root ? g_auto_root : ".", ms[k].path, rf.p, "mod.h", &unres, &un, &ul);
-      g_auto_cc = 0;
+      rf = xrealloc(NULL, strlen(tdir) + strlen(cstem) + 8);
+      sprintf(rf, "%s/%s.rows", tdir, cstem);
+      unit_decls(tdir, cstem, &tb, cdir, ms[k].path, rf, "mod.h", &unres, &un, &ul);
       {
-        Buf c1 = {0}, c2 = {0};
-        bfmt(&c1, "%s/%s", dirb.p, copy);
-        bfmt(&c2, "%s/%s.i", dirb.p, cstem);
-        unlink(c1.p);
-        unlink(c2.p);
-        free(c1.p);
-        free(c2.p);
+        char *c1 = xrealloc(NULL, strlen(tdir) + strlen(copy) + 4), *c2 = xrealloc(NULL, strlen(tdir) + strlen(cstem) + 8);
+        sprintf(c1, "%s/%s", tdir, copy);
+        sprintf(c2, "%s/%s.i", tdir, cstem);
+        unlink(c1);
+        unlink(c2);
+        free(c1);
+        free(c2);
       }
+      free(rf);
     }
     free(tb.p);
-    free(ef.p);
-    free(rf.p);
     free(un);
-    free(text);
-    free(t);
+    if (ms[k].is_inst)
+      free(atext);
+    if (own)
+      free(text);
     free(stem);
     free(cstem);
     free(copy);
   }
-  free(dirb.p);
+  free(tdir);
+  free(cdir);
+  free(dir);
 }
 
-/* The rewrite of each auto declaration in the targets: the type its initializer has, written in place. With the types
- * pass, the types are its rows; without it, each target is analyzed here, in a copy beside it. */
-static void auto_units(const Mod *ms, size_t n, const char *root) {
-  size_t k;
-  for (k = 0; k < n; k++) {
-    Buf full = {0}, tb = {0}, out = {0}, sf = {0}, cf = {0}, cr = {0}, rf = {0};
-    char *unit, *text, *stem, *cstem, *copy, *analysis = NULL, *rows_path, *hdr = NULL, *udir = NULL, *parent = NULL;
-    size_t len = 0, nsite = 0, nl = 0, i, pos = 0, nar = 0, car = 0, hs = 0, he = 0, alen = 0;
-    AutoSite *sites;
-    AutoRow *ar = NULL;
-    char **rows;
-    int unres = 0, ul = 0, rc = 0, plain = 0;
-    char *un = NULL;
-    unit = auto_target(&ms[k], &plain);
-    if (!unit)
+/* The text with each auto declaration's type written in, into out: 1 when there is one. The text analyzed is atext,
+ * the module's text as the build reads it, and the text rewritten is text, the module's own, whose sites are the same
+ * declarations (the lines follow the #line directives of both). The types are the rows of the types pass when they're
+ * ready; without it, the copy is analyzed here, beside the header. A declaration with no row stops the build, unless
+ * the analyzer names the reason. */
+static int auto_rewrite(const Mod *m, const char *stem, const char *text, size_t len, const char *atext, size_t alen_src,
+                        const char *root, Buf *out) {
+  char *cstem, *copy, *rows_path = NULL, *analysis = NULL, *hdr = NULL, *un = NULL;
+  size_t nsite = 0, nst = 0, hs = 0, he = 0, alen = 0, i, pos = 0, nl = 0, nar = 0, car = 0;
+  AutoSite *sites, *st;
+  AutoRow *ar = NULL;
+  char **rows;
+  Buf rf = {0}, tb = {0};
+  int unres = 0, ul = 0, rc = 0, ready = auto_rows_ready();
+  auto_names(stem, &cstem, &copy);
+  sites = auto_sites(atext, alen_src, m->path, 1, &nsite);
+  if (!nsite) {
+    free(sites);
+    free(cstem);
+    free(copy);
+    return 0;
+  }
+  /* the text rewritten has the same auto declarations, in the same order, as the text analyzed: they are matched by
+   * their order, since a generated text's lines don't need to be the module's */
+  st = auto_sites(text, len, m->path, 1, &nst);
+  if (nst != nsite)
+    die("the auto declarations of a template's source don't match its generated text", m->path);
+  if (!auto_header_span(atext, alen_src, &hs, &he))
+    die("a module has no header to read the types from", m->path);
+  if (ready) {
+    char *dir = auto_path(root, AUTO_DIR "/types");
+    bfmt(&rf, "%s/%s.rows", dir, cstem);
+    free(dir);
+    rows_path = rf.p;
+  } else {
+    char *sf = auto_path(root, AUTO_DIR "/auto-units");
+    char *cdir = xstrdup(root && *root ? root : "."), *fv = auto_path(root, AUTO_DIR "/views/full.h");
+    mkdirs(sf);
+    if (access(fv, F_OK) == 0)
+      hdr = xstrdup("../views/full.h");
+    else
+      hdr = g_auto_out[0] == '/' ? xstrdup(g_auto_out) : join("../..", g_auto_out);
+    free(fv);
+    analysis = auto_analysis(atext, alen_src, hs, he, hdr, base_of(m->path), &alen);
+    bput(&tb, analysis, alen);
+    bfmt(&rf, "%s/%s.rows", sf, cstem);
+    rows_path = rf.p;
+    rc = unit_decls(sf, cstem, &tb, cdir, m->path, rows_path, hdr, &unres, &un, &ul);
+    if (rc != 0)
+      die("the type analyzer failed on a unit with an auto declaration", m->path);
+    free(sf);
+    free(cdir);
+  }
+  rows = lines_of(rows_path, &nl);
+  for (i = 0; i < nl; i++) {
+    char *file, *nm, *tyr, *kind;
+    int line;
+    AutoRow x;
+    char *c1 = strchr(rows[i], '\t'), *c2 = c1 ? strchr(c1 + 1, '\t') : NULL;
+    long col = c2 ? atol(c2 + 1) : 0;
+    if (!row_split(rows[i], &file, &nm, &tyr, &line, &kind))
       continue;
-    bfmt(&full, "%s%s%s", root && *root ? root : "", root && *root ? "/" : "", unit);
-    text = slurp(full.p, &len);
-    if (!text) {
-      free(full.p);
-      free(unit);
+    if (strcmp(kind, "AutoDecl") && strcmp(kind, "AutoRefuse"))
       continue;
-    }
-    auto_names(unit, &stem, &cstem, &copy);
-    sites = auto_sites(text, len, copy, 0, &nsite);
-    if (!nsite) {
-      free(text);
-      free(sites);
-      free(full.p);
-      free(unit);
-      free(stem);
-      free(cstem);
-      free(copy);
-      continue;
-    }
-    if (!auto_header_span(text, len, &hs, &he))
-      die("a unit has no header to read the types from", full.p);
-    hdr = auto_header(text, len);
-    rows_path = NULL;
-    if (g_types_ran) {
-      bfmt(&rf, "%s%s%s/types/%s.rows", root && *root ? root : "", root && *root ? "/" : "", AUTO_DIR, cstem);
-      rows_path = rf.p;
-    } else {
-      if (plain) {
-        bfmt(&sf, "%s%s%s", root && *root ? root : "", root && *root ? "/" : "", MONO_DIR);
-        bfmt(&cf, "%s%s%s/views", root && *root ? root : "", root && *root ? "/" : "", MONO_DIR);
-      } else {
-        udir = auto_dirof(unit);
-        parent = auto_dirof(udir);
-        bfmt(&sf, "%s%s%s/auto-units", root && *root ? root : "", root && *root ? "/" : "", parent);
-        bfmt(&cf, "%s%s%s/views", root && *root ? root : "", root && *root ? "/" : "", parent);
-      }
-      mkdirs(sf.p);
-      analysis = auto_analysis(text, len, hs, he, 0, &alen);
-      bput(&tb, analysis, alen);
-      bfmt(&rf, "%s/%s.rows", sf.p, cstem);
-      rows_path = rf.p;
-      g_auto_cc = 1;
-      rc = unit_decls(sf.p, cstem, &tb, cf.p, ms[k].path, rows_path, hdr, &unres, &un, &ul);
-      g_auto_cc = 0;
-      free(tb.p);
-      free(analysis);
-      if (rc != 0)
-        die("the type analyzer failed on a unit with an auto declaration", full.p);
-    }
-    rows = lines_of(rows_path, &nl);
-    for (i = 0; i < nl; i++) {
-      char *c1 = strchr(rows[i], '\t'), *c2 = c1 ? strchr(c1 + 1, '\t') : NULL;
-      long col = c2 ? atol(c2 + 1) : 0;
-      char *file, *nm, *tyr, *kind;
-      int line;
-      AutoRow x;
-      if (!row_split(rows[i], &file, &nm, &tyr, &line, &kind))
+    x.file = file;
+    x.kind = kind;
+    x.ty = tyr;
+    x.line = line;
+    x.col = col;
+    PUSH(ar, nar, car, x);
+  }
+  for (i = 0; i < nsite; i++) {
+    AutoSite *x = &sites[i];
+    size_t r, ord = 0, seen = 0, j;
+    const char *ty = NULL, *refuse = NULL;
+    char where[512];
+    snprintf(where, sizeof where, "%s:%ld", m->path, x->line);
+    /* the declarations of a line are typed in the order they're written: the rows match the sites by that order */
+    for (j = 0; j < i; j++)
+      if (sites[j].line == x->line)
+        ord++;
+    for (r = 0; r < nar; r++) {
+      if (ar[r].line != x->line || strcmp(ar[r].file, x->file))
         continue;
-      if (strcmp(kind, "AutoDecl") && strcmp(kind, "AutoRefuse"))
-        continue;
-      x.file = file;
-      x.kind = kind;
-      x.ty = tyr;
-      x.line = line;
-      x.col = col;
-      PUSH(ar, nar, car, x);
-    }
-    for (i = 0; i < nsite; i++) {
-      AutoSite *x = &sites[i];
-      size_t r;
-      const char *ty = NULL, *refuse = NULL;
-      char where[512];
-      snprintf(where, sizeof where, "%s:%ld", x->file, x->line);
-      for (r = 0; r < nar; r++) {
-        if (strcmp(ar[r].file, x->file) || ar[r].line != x->line || ar[r].col != x->col)
-          continue;
+      if (seen++ == ord) {
         if (!strcmp(ar[r].kind, "AutoRefuse"))
           refuse = ar[r].ty;
         else
           ty = ar[r].ty;
         break;
       }
-      if (refuse)
-        die(refuse, where);
-      if (!ty) {
-        if (unres && ul == x->line && un)
-          die("the type of this auto depends on a name that isn't declared here", un);
-        die("the type of this auto can't be inferred: the analyzer couldn't type its body, so a name in it is unknown or unsupported", where);
-      }
-      bput(&out, text + pos, x->off - pos);
-      bput(&out, ty, strlen(ty));
-      pos = x->off + x->len;
     }
-    bput(&out, text + pos, len - pos);
-    write_str(full.p, &out);
-    if (g_types_ran)
-      unlink(rows_path);
-    for (i = 0; i < nsite; i++)
-      free(sites[i].file);
-    free(ar);
-    free(sites);
-    free(rows);
+    if (refuse)
+      die(refuse, where);
+    if (!ty) {
+      if (unres && ul == x->line && un)
+        die("the type of this auto depends on a name that isn't declared here", un);
+      die("the type of this auto can't be inferred: the analyzer couldn't type its body, so a name in it is unknown or unsupported", where);
+    }
+    bput(out, text + pos, st[i].off - pos);
+    bput(out, ty, strlen(ty));
+    pos = st[i].off + st[i].len;
+  }
+  bput(out, text + pos, len - pos);
+  if (!ready) {
+    char *sf = auto_path(root, AUTO_DIR "/auto-units"), *c1 = NULL, *c2 = NULL;
+    c1 = xrealloc(NULL, strlen(sf) + strlen(copy) + 4);
+    sprintf(c1, "%s/%s", sf, copy);
+    c2 = xrealloc(NULL, strlen(sf) + strlen(cstem) + 8);
+    sprintf(c2, "%s/%s.i", sf, cstem);
+    unlink(c1);
+    unlink(c2);
+    unlink(rows_path);
+    free(c1);
+    free(c2);
+    free(sf);
+  }
+  for (i = 0; i < nsite; i++)
+    free(sites[i].file);
+  for (i = 0; i < nst; i++)
+    free(st[i].file);
+  free(sites);
+  free(st);
+  free(ar);
+  free(rows);
+  free(analysis);
+  free(tb.p);
+  free(rf.p);
+  free(hdr);
+  free(un);
+  free(cstem);
+  free(copy);
+  return 1;
+}
+
+/* the auto declarations of the units and plain copies, rewritten in their files */
+static void auto_units(const Mod *ms, size_t n, const char *root) {
+  size_t k;
+  for (k = 0; k < n; k++) {
+    int plain = 0;
+    char *t, *full, *text, *stem;
+    size_t len = 0;
+    Buf out = {0};
+    if (ms[k].is_inst)
+      continue;
+    t = auto_target(&ms[k], &plain);
+    if (!t)
+      continue;
+    full = auto_path(root, t);
+    text = slurp(full, &len);
+    if (!text) {
+      free(full);
+      free(t);
+      continue;
+    }
+    stem = auto_stem(t);
+    if (auto_rewrite(&ms[k], stem, text, len, text, len, root, &out))
+      write_str(full, &out);
     free(out.p);
     free(text);
-    free(full.p);
-    free(unit);
     free(stem);
-    free(cstem);
-    free(copy);
-    free(hdr);
-    free(udir);
-    free(parent);
-    free(sf.p);
-    free(cf.p);
-    free(cr.p);
-    free(rf.p);
-    free(un);
+    free(full);
+    free(t);
   }
+}
+
+/* the auto declarations of the template instances, rewritten in their sources before they're parsed, so the header and
+ * the generated files have the types too */
+static size_t auto_instances(Mod *ms, size_t n, const char *root) {
+  size_t k, changed = 0;
+  for (k = 0; k < n; k++) {
+    Buf out = {0};
+    size_t nsite = 0, i, al = 0;
+    AutoSite *sites;
+    char *gd, *at;
+    if (!ms[k].is_inst || !ms[k].modname || !ms[k].src)
+      continue;
+    gd = source_dir(AUTO_DIR);
+    at = instance_source(&ms[k], gd, "mod.h", &al);
+    free(gd);
+    sites = auto_sites(at, al, ms[k].path, 1, &nsite);
+    for (i = 0; i < nsite; i++)
+      free(sites[i].file);
+    free(sites);
+    if (!nsite) {
+      free(at);
+      continue;
+    }
+    if (auto_rewrite(&ms[k], ms[k].modname, ms[k].src, ms[k].srclen, at, al, root, &out)) {
+      ms[k].src = out.p;
+      ms[k].srclen = out.n;
+      ms[k].tok = lex(ms[k].src, ms[k].srclen, &ms[k].ntok);
+      changed++;
+    }
+    free(at);
+  }
+  return changed;
 }
 
 /* A unit of a caller or an instance: its rows for base, from unit_decls. failed is set when the analyzer failed. */
@@ -27607,9 +27680,7 @@ int main(int argc, char **argv) {
     char *gd = source_dir(AUTO_DIR);
 #if !defined(_WIN32)
     g_auto_root = nroot;
-    if (auto_in_templates(ms, n))
-      g_templates = TPL_SOURCE;
-    g_auto_src = g_templates == TPL_SOURCE;
+    g_auto_out = out;
     auto_prepare(&ms, &n, nroot, out);
 #endif
     unprefix_modules(&ms, &n, nroot, out);
@@ -27647,6 +27718,10 @@ int main(int argc, char **argv) {
       free(ud.p);
     }
     expand_templates(&ms, &n, &c, gd, nroot);
+#if !defined(_WIN32)
+    if (!g_infer && auto_rows_ready())
+      auto_instances(ms, n, nroot);
+#endif
     for (k = 0; k < n; k++) {
       free(ms[k].rtok);
       ms[k].rtok = NULL;
@@ -27693,6 +27768,14 @@ int main(int argc, char **argv) {
       mono_stage_finish(ms, n);
 #if !defined(_WIN32)
     if (!g_infer) {
+      /* without the types pass, an instance is analyzed in the header this build writes: when one changes, the
+       * header is written again with it */
+      if (!auto_rows_ready() && auto_instances(ms, n, nroot)) {
+        if (g_mono_run && !g_infer)
+          run_hub(ms, n, MONO_DIR "/mod.h", MONO_DIR);
+        else
+          run_hub(ms, n, out, AUTO_DIR);
+      }
       auto_units(ms, n, nroot);
     }
 #endif

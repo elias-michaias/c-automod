@@ -1,7 +1,7 @@
 """auto and __auto_type: a declaration whose type is its initializer's compiles as the concrete type. The build's unit has
 the type written in, and the source keeps the keyword. geo.c has auto, __auto_type and const auto, and auto int keeps its
-storage class. The program prints 18 (4 + 9 + 3 + 2) and 7: tpl.c's template body has an auto, so its instances are
-built from source, each in a file the pass types. A type with no C name (anon.c), a declaration with no initializer
+storage class. The program prints 18 (4 + 9 + 3 + 2) and 7: tpl.c's template body has an auto, and its instance is typed in the
+header. A type with no C name (anon.c), a declaration with no initializer
 (noinit.c) and an initializer that names an undeclared function (undeclared.c) stop the build."""
 import harness
 
