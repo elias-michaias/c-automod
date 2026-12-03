@@ -10,8 +10,8 @@ FLAGS = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.']
 VEC = '''#define module vec
 #define unprefixed
 #include "mod.h"
-struct vec { int items[8]; int len; };
-int push(struct vec *v, int x) { if (v->len == 8) return 0; v->items[v->len++] = x; return 1; }
+struct t { int items[8]; int len; };
+int push(struct t *v, int x) { if (v->len == 8) return 0; v->items[v->len++] = x; return 1; }
 int helper(int x) { return x + 1; }
 '''
 VEC_MORE = '''#define module vec
@@ -21,7 +21,7 @@ int twice(int x) { return helper(helper(x)); }
 APP = '''#define module app
 #define import (vec)
 #include "mod.h"
-int app_run(void) { struct vec a = {{0}, 0}; vec_push(&a, 1); return vec_twice(3) + vec_helper(0); }
+int app_run(void) { vec_t a = {{0}, 0}; vec_push(&a, 1); return vec_twice(3) + vec_helper(0); }
 '''
 MAIN = '''#define module main
 #define import (app)
@@ -32,13 +32,13 @@ int main(void) { printf("%d\\n", app_run()); return 0; }
 TVEC = '''#define module vec
 #define unprefixed
 #include "mod.h"
-struct vec(t) { t items[8]; int len; };
-int push(t)(struct vec(t) *v, t x) { if (v->len == 8) return 0; v->items[v->len++] = x; return 1; }
+struct vec_t(t) { t items[8]; int len; };
+int vec_t_push(t)(struct vec_t(t) *v, t x) { if (v->len == 8) return 0; v->items[v->len++] = x; return 1; }
 '''
 TAPP = '''#define module app
 #define import (vec)
 #include "mod.h"
-int app_run(void) { vec(int) a = {{0}, 0}; vec_int_push(&a, 1); vec_int_push(&a, 2); return a.len; }
+int app_run(void) { vec_t(int) a = {{0}, 0}; vec_t_int_push(&a, 1); vec_t_int_push(&a, 2); return a.len; }
 '''
 
 
@@ -59,10 +59,10 @@ def run(p):
     p.hub('vec.c', 'vec_more.c', 'app.c', 'main.c')
 
     unit = p.read('.automod/units/vec.c')
-    p.check('int vec_push(struct vec *v' in unit, 'the unit should compile the renamed push')
+    p.check('int vec_push(struct vec_t *v' in unit, 'the unit should compile the renamed push')
     p.check('int push(' not in unit, 'the unit should not have the unprefixed name')
     p.check('int vec_helper(' in unit, 'helper should be renamed too')
-    p.check('int vec_helper(int x);' in p.header() and 'int vec_push(struct vec *v, int x);' in p.header(),
+    p.check('int vec_helper(int x);' in p.header() and 'int vec_push(struct vec_t *v, int x);' in p.header(),
             'the header should declare the prefixed names')
     p.check('int push(' not in p.header(), 'the header should not declare the unprefixed name')
     p.check('int push(' in p.read('vec.c'), 'the source should keep its names')
@@ -82,8 +82,8 @@ def run(p):
 
     # the copy keeps the lines: an error in the source points at its own line
     r = project('unp-lines', {
-        'vec.c': '#define module vec\n#define unprefixed\n#include "mod.h"\nstruct vec { int len; };\n'
-                 'int push(struct vec *v, int x) { return nothing_here; }\n',
+        'vec.c': '#define module vec\n#define unprefixed\n#include "mod.h"\nstruct t { int len; };\n'
+                 'int push(struct t *v, int x) { return nothing_here; }\n',
     })
     r.hub('vec.c')
     r.cc(*FLAGS, '-c', '.automod/units/vec.c', '-o', 'vec.o', ok=False, msg='vec.c:5')
@@ -94,8 +94,16 @@ def run(p):
     t.hub('vec.c', 'app.c', 'main.c')
     t.cc(*FLAGS, '-c', 'app.c', '-o', 'app.o')
     t.cc(*FLAGS, '-c', 'main.c', '-o', 'main.o')
-    t.check('vec_int_push' in t.header(), 'the template instance should use the prefixed name')
+    t.check('vec_t_int_push' in t.header(), 'the template instance should use its own name')
     t.note('unprefixed: a template renames its members ok')
+
+    # the module's own name is refused as a declared name: its type is t
+    r = project('unp-ownname', {
+        'vec.c': '#define module vec\n#define unprefixed\n#include "mod.h"\nstruct vec { int len; };\n'
+                 'int push(struct vec *v) { return v->len; }\n',
+    })
+    r.hub('vec.c', ok=False, msg="name the main type t")
+    r.note('unprefixed: the module\'s own name is refused, the main type is t ok')
 
     # a name used as a member can't be renamed: the member access would break
     r = project('unp-member', {

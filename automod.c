@@ -26353,10 +26353,10 @@ static void unp_blank_marker(Buf *b) {
   }
 }
 
-/* a name the module declares that isn't renamed: its own name, a name already prefixed, main, and statics */
+/* a name the module declares that isn't renamed: one already prefixed, and main */
 static int unp_kept(const char *name, const char *mod) {
   size_t l = strlen(mod);
-  return !strcmp(name, mod) || (!strncmp(name, mod, l) && name[l] == '_') || !strcmp(name, "main");
+  return (!strncmp(name, mod, l) && name[l] == '_') || !strcmp(name, "main");
 }
 
 static int unp_static(const char *text) {
@@ -26474,9 +26474,20 @@ static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char
         size_t q;
         if (it->text && unp_static(it->text))
           continue;
-        for (q = 0; q < 3; q++)
-          if (c[q] && !unp_kept(c[q], ms[i].modname))
+        for (q = 0; q < 3; q++) {
+          if (!c[q])
+            continue;
+          if (!strcmp(c[q], ms[i].modname)) {
+            /* the module's name is its prefix: the main type is t, which becomes <module>_t, as in OCaml */
+            char msg[256];
+            snprintf(msg, sizeof msg,
+                     "'%s' is the module's own name, and it would become %s_%s: name the main type t, which is %s_t",
+                     c[q], ms[i].modname, c[q], ms[i].modname);
+            fail_at(&ms[j], it->oline, msg);
+          }
+          if (!unp_kept(c[q], ms[i].modname))
             unp_add(&decl, &nd, &cd, c[q]);
+        }
       }
     }
     for (j = i; j < *np; j++)
