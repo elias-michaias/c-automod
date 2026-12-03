@@ -6446,44 +6446,47 @@ static int se_pure(const char *s, size_t a, size_t b) {
   return ok;
 }
 
+/* the names of the hoisted blocks: unique in the unit across the passes, since a later pass's block can be inside an
+ * earlier one's */
+static size_t g_se_names;
+static size_t se_next_id(void) {
+  return g_se_names++;
+}
+
 /* the statement kinds a hoisted block can be placed before */
-enum { SEK_PLAIN, SEK_IF, SEK_WHILE, SEK_FOR, SEK_DO, SEK_NO };
+enum { SEK_PLAIN, SEK_IF, SEK_WHILE, SEK_FOR, SEK_DO, SEK_ELSEIF, SEK_NO };
 
 /* the kind of the statement that starts at st. kwend is the end of its first word (or st). A statement right after an else
- * or a do is only a loop, since a declaration can't follow one: it's SEK_NO otherwise. */
+ * or a do is only a loop, or an else-if (its block goes inside the else), since a declaration can't follow one: it's
+ * SEK_NO otherwise. */
 static int se_kind(const char *s, size_t n, size_t st, size_t *kwend) {
-  size_t i = lw_ws(s, n, st), e = i, k;
-  static const char *const refuse[] = {"else", "case", "default", "goto", "switch", "do", NULL};
-  static const char *const loops[] = {"while", "for", "do", NULL};
-  int after = 0, kind = SEK_PLAIN;
+  size_t i = lw_ws(s, n, st), e = i;
+  int aelse = 0, ado = 0, kind = SEK_PLAIN;
   *kwend = i;
   if (st >= 4 && !memcmp(s + st - 4, "else", 4) && (st < 5 || !(isalnum((unsigned char)s[st - 5]) || s[st - 5] == '_')))
-    after = 1;
+    aelse = 1;
   if (st >= 2 && !memcmp(s + st - 2, "do", 2) && (st < 3 || !(isalnum((unsigned char)s[st - 3]) || s[st - 3] == '_')))
-    after = 1;
+    ado = 1;
   if (i >= n || !(isalpha((unsigned char)s[i]) || s[i] == '_'))
-    return after ? SEK_NO : SEK_PLAIN;
+    return aelse || ado ? SEK_NO : SEK_PLAIN;
   while (e < n && (isalnum((unsigned char)s[e]) || s[e] == '_'))
     e++;
   *kwend = e;
-  for (k = 0; refuse[k]; k++)
-    if (strlen(refuse[k]) == e - i && !memcmp(refuse[k], s + i, e - i) && strcmp(refuse[k], "do"))
-      return SEK_NO;
-  if (strlen("if") == e - i && !memcmp(s + i, "if", 2))
-    kind = after ? SEK_NO : SEK_IF;
-  else if (strlen("while") == e - i && !memcmp(s + i, "while", 5))
+  if (e - i == 2 && !memcmp(s + i, "if", 2))
+    kind = ado ? SEK_NO : aelse ? SEK_ELSEIF : SEK_IF;
+  else if (e - i == 5 && !memcmp(s + i, "while", 5))
     kind = SEK_WHILE;
-  else if (strlen("for") == e - i && !memcmp(s + i, "for", 3))
+  else if (e - i == 3 && !memcmp(s + i, "for", 3))
     kind = SEK_FOR;
-  else if (strlen("do") == e - i && !memcmp(s + i, "do", 2))
+  else if (e - i == 2 && !memcmp(s + i, "do", 2))
     kind = SEK_DO;
-  if (after && kind == SEK_PLAIN)
+  else if (e - i == 4 && !memcmp(s + i, "else", 4))
     return SEK_NO;
-  if (after && kind == SEK_IF)
+  else if ((e - i == 4 && !memcmp(s + i, "case", 4)) || (e - i == 7 && !memcmp(s + i, "default", 7)) ||
+           (e - i == 4 && !memcmp(s + i, "goto", 4)) || (e - i == 6 && !memcmp(s + i, "switch", 6)))
     return SEK_NO;
-  for (k = 0; loops[k]; k++)
-    if (strlen(loops[k]) == e - i && !memcmp(loops[k], s + i, e - i))
-      return kind;
+  else if (aelse || ado)
+    return SEK_NO;
   return kind;
 }
 
@@ -6632,39 +6635,83 @@ static Buf se_hoist_text(const char *s, size_t n, SeSite *x, int mode, size_t gs
   return ins;
 }
 
-/* the end of a loop's or an if's body from b: a block, or a simple statement (not one that starts a statement with a
- * keyword) up to its ';'. 0 when it's neither. */
-static int se_body_end(const char *s, size_t n, size_t b, size_t *end) {
-  size_t k = lw_ws(s, n, b), d = 0, i;
-  size_t kwe = 0;
+/* the end (after it) of the statement that starts at k, after its whitespace, or 0: a block, a simple statement up to its
+ * ';', or an if (its else included), while, for or do with its body */
+static size_t se_stmt_end(const char *s, size_t n, size_t k, int depth) {
+  size_t i, e, open, close, w;
+  if (depth > 64)
+    return 0;
+  k = lw_ws(s, n, k);
   if (k >= n)
     return 0;
   if (s[k] == '{') {
     size_t c = lw_close(s, n, k);
-    if (c >= n)
-      return 0;
-    *end = c + 1;
-    return 1;
+    return c < n ? c + 1 : 0;
   }
-  if (se_kind(s, n, k, &kwe) != SEK_PLAIN || (kwe > k && (strlen("return") == kwe - k) && 0))
-    return 0;
-  for (i = k; i < n; i++) {
-    if (s[i] == '"' || s[i] == '\'') {
-      i = lw_lit(s, n, i) - 1;
-      continue;
-    }
-    if (s[i] == '(' || s[i] == '{')
-      d++;
-    else if (s[i] == ')' || s[i] == '}') {
-      if (!d)
+  if (isalpha((unsigned char)s[k]) || s[k] == '_') {
+    size_t kwe = k;
+    while (kwe < n && (isalnum((unsigned char)s[kwe]) || s[kwe] == '_'))
+      kwe++;
+    if ((kwe - k == 2 && !memcmp(s + k, "if", 2)) || (kwe - k == 5 && !memcmp(s + k, "while", 5)) ||
+        (kwe - k == 3 && !memcmp(s + k, "for", 3))) {
+      open = lw_ws(s, n, kwe);
+      if (open >= n || s[open] != '(')
         return 0;
-      d--;
-    } else if (s[i] == ';' && d == 0) {
-      *end = i + 1;
-      return 1;
+      close = gnu_close(s, n, open);
+      if (close >= n)
+        return 0;
+      e = se_stmt_end(s, n, close + 1, depth + 1);
+      if (!e)
+        return 0;
+      if (kwe - k == 2) {
+        w = lw_ws(s, n, e);
+        if (w + 4 <= n && !memcmp(s + w, "else", 4) && !(w + 4 < n && (isalnum((unsigned char)s[w + 4]) || s[w + 4] == '_')))
+          return se_stmt_end(s, n, w + 4, depth + 1);
+      }
+      return e;
+    }
+    if (kwe - k == 2 && !memcmp(s + k, "do", 2)) {
+      size_t semi;
+      e = se_stmt_end(s, n, kwe, depth + 1);
+      if (!e)
+        return 0;
+      w = lw_ws(s, n, e);
+      if (w + 5 > n || memcmp(s + w, "while", 5))
+        return 0;
+      open = lw_ws(s, n, w + 5);
+      if (open >= n || s[open] != '(')
+        return 0;
+      close = gnu_close(s, n, open);
+      if (close >= n)
+        return 0;
+      semi = lw_ws(s, n, close + 1);
+      return semi < n && s[semi] == ';' ? semi + 1 : 0;
+    }
+  }
+  {
+    size_t d = 0;
+    for (i = k; i < n; i++) {
+      if (s[i] == '"' || s[i] == '\'') {
+        i = lw_lit(s, n, i) - 1;
+        continue;
+      }
+      if (s[i] == '(' || s[i] == '{')
+        d++;
+      else if (s[i] == ')' || s[i] == '}') {
+        if (!d)
+          return 0;
+        d--;
+      } else if (s[i] == ';' && d == 0)
+        return i + 1;
     }
   }
   return 0;
+}
+
+/* the end of a loop's body from b, a statement (see se_stmt_end): 1 and the end, or 0 */
+static int se_body_end(const char *s, size_t n, size_t b, size_t *end) {
+  *end = se_stmt_end(s, n, b, 0);
+  return *end != 0;
 }
 
 /* the sites of the text other than x that lie in [a, b] */
@@ -6704,8 +6751,8 @@ static int se_loop(const char *s, size_t n, size_t st, size_t kwend, int kind, S
   char name[32], flag[40];
   Buf cb = {0}, ins = {0}, e1 = {0};
   size_t kwp = lw_ws(s, n, st);
-  snprintf(name, sizeof name, "automod_se_%zu", x->rank);
-  snprintf(flag, sizeof flag, "automod_first_%zu", x->rank);
+  snprintf(name, sizeof name, "automod_se_%zu", se_next_id());
+  snprintf(flag, sizeof flag, "automod_first_%zu", se_next_id());
   open = lw_ws(s, n, kwend);
   if (kind != SEK_DO && (open >= n || s[open] != '('))
     return 0;
@@ -6806,6 +6853,47 @@ static int se_loop(const char *s, size_t n, size_t st, size_t kwend, int kind, S
   return 1;
 }
 
+/* a statement expression in the head of an if after an else: the else gets a block, { block; if (cond') ... }, which
+ * closes after the whole if (and its own else) */
+static int se_elseif(const char *s, size_t n, SeSite *x, size_t kif, size_t kwend, const char *type, LwState *w) {
+  size_t open = lw_ws(s, n, kwend), close, end, gs = 0, ge = 0, ls = 0, le = 0, q;
+  int mode;
+  char name[32];
+  Buf ins, cb = {0}, e1 = {0};
+  if (open >= n || s[open] != '(')
+    return 0;
+  close = gnu_close(s, n, open);
+  if (close >= n || !(open < x->p && x->e <= close))
+    return 0;
+  end = se_stmt_end(s, n, kif, 0);
+  if (!end)
+    return 0;
+  mode = se_guard(s, n, open + 1, x->p, &gs, &ge);
+  if (mode == SE_NO)
+    return 0;
+  for (q = x->b; q < x->c; q++)
+    if (s[q] == '\n' && q + 1 < x->c && s[lw_ws(s, n, q + 1)] == '#')
+      return 0;
+  if (!lw_last_stmt(s, n, x->b, x->c, &ls, &le) || !lw_expr_stmt(s, ls, le))
+    return 0;
+  snprintf(name, sizeof name, "automod_se_%zu", se_next_id());
+  ins = se_hoist_text(s, n, x, mode, gs, ge, type, name, ls, x->c);
+  for (q = open + 1; q < x->p; q++)
+    bputc(&cb, s[q] == '\n' ? ' ' : s[q]);
+  bputs(&cb, name);
+  for (q = x->e; q < close; q++)
+    bputc(&cb, s[q] == '\n' ? ' ' : s[q]);
+  bputs(&e1, "{ ");
+  bput(&e1, ins.p, ins.n);
+  bfmt(&e1, "if (%.*s)", (int)cb.n, cb.p);
+  lw_edit(w, kif, close + 1, e1.p);
+  lw_edit(w, end, end, " }");
+  free(ins.p);
+  free(cb.p);
+  free(e1.p);
+  return 1;
+}
+
 /* a statement expression that is an operand of the statement starting at st (its block goes before the statement, or
  * before the statement's loop or if head's condition) */
 static int se_plain(const char *s, size_t n, SeSite *x, size_t astart, size_t st, const char *type, LwState *w) {
@@ -6820,7 +6908,7 @@ static int se_plain(const char *s, size_t n, SeSite *x, size_t astart, size_t st
       return 0;
   if (!lw_last_stmt(s, n, x->b, x->c, &ls, &le) || !lw_expr_stmt(s, ls, le))
     return 0;
-  snprintf(name, sizeof name, "automod_se_%zu", x->rank);
+  snprintf(name, sizeof name, "automod_se_%zu", se_next_id());
   ins = se_hoist_text(s, n, x, mode, gs, ge, type, name, ls, x->c);
   lw_edit(w, lw_ws(s, n, st), lw_ws(s, n, st), ins.p);
   free(ins.p);
@@ -6944,6 +7032,11 @@ static int stmt_operands(const char *s, size_t n, const char **rt, size_t nr, Bu
     kind = se_kind(s, n, sst[j], &kwend);
     if (kind == SEK_NO)
       continue;
+    if (kind == SEK_ELSEIF) {
+      if (se_elseif(s, n, x, lw_ws(s, n, sst[j]), kwend, rt[x->rank], &w))
+        any = 1;
+      continue;
+    }
     if (kind == SEK_WHILE || kind == SEK_FOR || kind == SEK_DO) {
       if (se_loop(s, n, sst[j], kwend, kind, x, v, ns, rt[x->rank], &w))
         any = 1;
@@ -7026,57 +7119,64 @@ static char *stmt_rows(const Mod *m, const char *stem, const char *text, size_t 
   return rp;
 }
 
-/* the statement expressions' operands in each module's unit: analyzed, and the operands hoisted */
+/* the statement expressions' operands in each module's unit: analyzed, and the operands hoisted. A pass lowers the sites
+ * with no statement expression inside them, so the passes run until nothing changes: each one on the text the last left,
+ * re-analyzed, so an outer block is lowered once its inner ones are. */
 static void stmt_units(const Mod *ms, size_t n, const char *root) {
   size_t k;
   for (k = 0; k < n; k++) {
-    int plain = 0;
-    char *t, *full, *text, *stem, *rp;
-    size_t len = 0, nl = 0, nr = 0, q;
-    char **rows;
-    const char **rt;
-    const char *base;
-    Buf out = {0};
+    int plain = 0, iter;
+    char *t, *full;
     if (ms[k].is_inst || !ms[k].unit)
       continue;
     t = auto_target(&ms[k], &plain);
     if (!t)
       continue;
     full = auto_path(root, t);
-    text = slurp(full, &len);
-    if (!text || !text_has_stmt_expr(text, len)) {
-      free(text);
-      free(full);
-      free(t);
-      continue;
-    }
-    stem = auto_stem(t);
-    rp = stmt_rows(&ms[k], stem, text, len, root);
-    if (rp) {
-      base = base_of(ms[k].path);
-      rows = lines_of(rp, &nl);
-      rt = calloc(nl ? nl : 1, sizeof *rt);
-      if (!rt)
-        die("out of memory", NULL);
-      for (q = 0; q < nl; q++) {
-        char *file, *nm, *tyr, *kind;
-        int line;
-        if (!row_split(rows[q], &file, &nm, &tyr, &line, &kind) || strcmp(file, base))
-          continue;
-        if (!strcmp(kind, "StmtExprValue"))
-          rt[nr++] = tyr;
-        else if (!strcmp(kind, "StmtExprRefuse"))
-          rt[nr++] = NULL;
+    for (iter = 0; iter < 8; iter++) {
+      char *text, *stem, *rp;
+      size_t len = 0, nl = 0, nr = 0, q;
+      char **rows;
+      const char **rt;
+      const char *base;
+      Buf out = {0};
+      int changed = 0;
+      text = slurp(full, &len);
+      if (!text || !text_has_stmt_expr(text, len)) {
+        free(text);
+        break;
       }
-      if (stmt_operands(text, len, rt, nr, &out))
+      stem = auto_stem(t);
+      rp = stmt_rows(&ms[k], stem, text, len, root);
+      if (rp) {
+        base = base_of(ms[k].path);
+        rows = lines_of(rp, &nl);
+        rt = calloc(nl ? nl : 1, sizeof *rt);
+        if (!rt)
+          die("out of memory", NULL);
+        for (q = 0; q < nl; q++) {
+          char *file, *nm, *tyr, *kind;
+          int line;
+          if (!row_split(rows[q], &file, &nm, &tyr, &line, &kind) || strcmp(file, base))
+            continue;
+          if (!strcmp(kind, "StmtExprValue"))
+            rt[nr++] = tyr;
+          else if (!strcmp(kind, "StmtExprRefuse"))
+            rt[nr++] = NULL;
+        }
+        changed = stmt_operands(text, len, rt, nr, &out);
+        free(rt);
+        free(rows);
+        free(rp);
+      }
+      free(stem);
+      free(text);
+      if (changed)
         write_str(full, &out);
-      free(rt);
-      free(rows);
-      free(rp);
+      free(out.p);
+      if (!changed)
+        break;
     }
-    free(out.p);
-    free(stem);
-    free(text);
     free(full);
     free(t);
   }
