@@ -446,6 +446,10 @@ A `#define` in a module's file reaches its importers, under the same `#if`. Thre
 
 Macros are expanded by a built-in preprocessor (`--cpp=local`), which reads your project's headers. It doesn't read system headers, so a macro from one, such as `INT_MAX` in an array size, is unknown to it. For those, use `--cpp=cc`, which runs the system preprocessor once. See [config.md](config.md#the-preprocessor).
 
+### Statement expressions
+
+A statement expression that stands alone as a statement, `({ BODY });`, is written in the unit as the block `{ BODY }`, and a `__extension__` before it goes too. Nested ones in the body are handled the same way. The line count stays the same. A file with one gets a unit, as a file with `auto` does. Other positions, such as an initializer, a return, or an argument, are not lowered yet and stay as written.
+
 ## Appendix: c11 and strict C99
 
 With `typedefs=c11`, a defining file declares its typedef twice. Which combinations build:

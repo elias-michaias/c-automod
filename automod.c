@@ -5683,6 +5683,171 @@ static int text_has_code(const char *t, size_t n) {
   return 0;
 }
 
+/* The end of a logical line that starts at i (a preprocessor directive, with its continuations) */
+static size_t lw_pp_end(const char *s, size_t n, size_t i) {
+  while (i < n && s[i] != '\n') {
+    if (s[i] == '\\' && i + 1 < n && s[i + 1] == '\n')
+      i++;
+    i++;
+  }
+  return i;
+}
+
+/* whether the directive's '#' at i starts a line */
+static int lw_bol(const char *s, size_t i) {
+  while (i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t'))
+    i--;
+  return i == 0 || s[i - 1] == '\n';
+}
+
+/* the next position at or after i that isn't whitespace, a comment, or a directive line's text */
+static size_t lw_ws(const char *s, size_t n, size_t i) {
+  for (;;) {
+    while (i < n && isspace((unsigned char)s[i]))
+      i++;
+    if (i + 1 < n && s[i] == '/' && s[i + 1] == '/') {
+      while (i < n && s[i] != '\n')
+        i++;
+      continue;
+    }
+    if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/'))
+        i++;
+      i = i + 2 < n ? i + 2 : n;
+      continue;
+    }
+    if (i < n && s[i] == '#' && lw_bol(s, i)) {
+      i = lw_pp_end(s, n, i);
+      continue;
+    }
+    return i;
+  }
+}
+
+/* the position after the string or character literal that starts at i */
+static size_t lw_lit(const char *s, size_t n, size_t i) {
+  char q = s[i];
+  i++;
+  while (i < n && s[i] != q && s[i] != '\n') {
+    if (s[i] == '\\')
+      i++;
+    i++;
+  }
+  return i < n && s[i] == q ? i + 1 : i;
+}
+
+/* the '}' that closes the '{' at i, or n */
+static size_t lw_close(const char *s, size_t n, size_t i) {
+  size_t d = 0;
+  while (i < n) {
+    i = lw_ws(s, n, i);
+    if (i >= n)
+      break;
+    if (s[i] == '"' || s[i] == '\'') {
+      i = lw_lit(s, n, i);
+      continue;
+    }
+    if (s[i] == '{')
+      d++;
+    else if (s[i] == '}' && --d == 0)
+      return i;
+    i++;
+  }
+  return n;
+}
+
+/* whether the text has a '({' outside comments, literals, and directive lines: a module with one gets a unit, which the
+ * lowering changes */
+static int text_has_stmt_expr(const char *s, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    i = lw_ws(s, n, i);
+    if (i >= n)
+      break;
+    if (s[i] == '"' || s[i] == '\'') {
+      i = lw_lit(s, n, i);
+      continue;
+    }
+    if (s[i] == '(' && lw_ws(s, n, i + 1) < n && s[lw_ws(s, n, i + 1)] == '{')
+      return 1;
+    i++;
+  }
+  return 0;
+}
+
+/* A statement expression that stands alone as a statement, ({ BODY });, is the block { BODY }: its value is unused, so
+ * the '(', the ')' and the ';' go, and a __extension__ before it goes too. The body is lowered the same way, so a
+ * statement expression in it is handled as well. Nothing else changes: the newlines a removed piece spans are kept, so
+ * every line keeps its number. A statement expression anywhere else, and one in a macro's definition, stays as written. */
+static void lower_stmt_exprs(const char *s, size_t n, Buf *o) {
+  char *drop = calloc(n ? n : 1, 1);
+  size_t i = 0, ext_s = 0, ext_e = 0;
+  int stmt = 1, ext_ok = 0;
+  size_t k;
+  if (!drop)
+    die("out of memory", NULL);
+  while (i < n) {
+    size_t j;
+    i = lw_ws(s, n, i);
+    if (i >= n)
+      break;
+    if (s[i] == '"' || s[i] == '\'') {
+      i = lw_lit(s, n, i);
+      stmt = 0;
+      ext_ok = 0;
+      continue;
+    }
+    if (isalnum((unsigned char)s[i]) || s[i] == '_') {
+      j = i;
+      while (j < n && (isalnum((unsigned char)s[j]) || s[j] == '_'))
+        j++;
+      if (j - i == 13 && !memcmp(s + i, "__extension__", 13) && stmt) {
+        ext_ok = 1;
+        ext_s = i;
+        ext_e = j;
+      } else {
+        ext_ok = 0;
+        stmt = (j - i == 4 && !memcmp(s + i, "else", 4)) || (j - i == 2 && !memcmp(s + i, "do", 2));
+      }
+      i = j;
+      continue;
+    }
+    if (s[i] == '(') {
+      size_t q = lw_ws(s, n, i + 1), c, r, sc;
+      if (stmt && q < n && s[q] == '{' && (c = lw_close(s, n, q)) < n && (r = lw_ws(s, n, c + 1)) < n &&
+          s[r] == ')' && (sc = lw_ws(s, n, r + 1)) < n && s[sc] == ';') {
+        if (ext_ok)
+          for (k = ext_s; k < ext_e; k++)
+            drop[k] = 1;
+        drop[i] = 1;
+        for (k = c + 1; k <= sc; k++)
+          drop[k] = 1;
+        stmt = 1;
+        ext_ok = 0;
+        i++;
+        continue;
+      }
+      stmt = 0;
+      ext_ok = 0;
+      i++;
+      continue;
+    }
+    stmt = s[i] == '{' || s[i] == '}' || s[i] == ';';
+    ext_ok = 0;
+    i++;
+  }
+  for (k = 0; k < n; k++) {
+    if (!drop[k])
+      bputc(o, s[k]);
+    else if (s[k] == '\n')
+      bputc(o, '\n');
+  }
+  bputc(o, 0);
+  o->n--;
+  free(drop);
+}
+
 static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t srclen, const char *root,
                        const char *out) {
   Mod nm_mod;
@@ -5708,13 +5873,16 @@ static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t src
   bfmt(&ub, "#define CMOD_IS_UNIT 1 /* automod: unit for %s, generated: do not edit */\n#line 1 ", g_hub);
   put_c_string(&ub, path);
   bputc(&ub, '\n');
-  hit = strstr(mtext, inc);
+  Buf lo = {0};
+  lower_stmt_exprs(mtext, srclen, &lo);
+  hit = strstr(lo.p, inc);
   if (hit) {
-    bput(&ub, mtext, (size_t)(hit - mtext));
+    bput(&ub, lo.p, (size_t)(hit - lo.p));
     bfmt(&ub, "#include \"%s\"", hdr);
     bputs(&ub, hit + strlen(inc));
   } else
-    bputs(&ub, mtext);
+    bputs(&ub, lo.p);
+  free(lo.p);
   if (empty_unit)
     bputs(&ub, "\ntypedef int automod_empty_unit_t;\n");
   if (root && *root)
@@ -19390,7 +19558,7 @@ static void auto_prepare(Mod **msp, size_t *np, const char *root, const char *ou
     for (i = 0; i < nsite; i++)
       free(sites[i].file);
     free(sites);
-    if (!nsite)
+    if (!nsite && !text_has_stmt_expr(m->src, m->srclen))
       continue;
     nm = module_unit(m, m->path, xstrndup(m->src, m->srclen), m->srclen, root, out);
     if (m->pkg)
