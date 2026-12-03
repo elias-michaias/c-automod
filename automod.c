@@ -2856,6 +2856,7 @@ static const char **g_cpp_incs;
 static size_t g_cpp_ninc;
 static const char **g_cpp_defs;
 static size_t g_cpp_ndef;
+static const char *g_cpp_std = "gnu11";
 
 /* the directory at index i of the search for a system header: the -I directories, then the profile's; NULL past the end */
 static const char *sysdir_at(size_t i) {
@@ -18939,8 +18940,9 @@ static void analysis_input(const char *text, size_t len, const char *cpath, cons
     die("out of memory", NULL);
   if (g_canon_cpp) {
     size_t k;
-    for (k = 0; automod_profile[k]; k++)
-      pp_define_line(pp, automod_profile[k]);
+    const char *const *prof = !strcmp(g_cpp_std, "c99") ? automod_profile_c99 : automod_profile_gnu11;
+    for (k = 0; prof[k]; k++)
+      pp_define_line(pp, prof[k]);
     for (k = 0; k < g_cpp_ndef; k++) {
       const char *eq = strchr(g_cpp_defs[k], '=');
       if (eq) {
@@ -23478,7 +23480,7 @@ static void print_usage(FILE *f) {
       "       automod link  [-r root] [-e ext] entry.c files...\n"
       "       automod lsp   [-o mod.h] [files...]\n"
       "       automod rename -o outdir PREFIX files...\n"
-      "       automod cpp   [-I dir] [-D name[=value]] file.c\n",
+      "       automod cpp   [-std=c99|gnu11] [-I dir] [-D name[=value]] file.c\n",
       f);
 }
 
@@ -28064,6 +28066,14 @@ int main(int argc, char **argv) {
     Buf o = {0};
     g_canon_cpp = 1;
     for (i = 2; i < (size_t)argc - 1; i++) {
+      if (!strncmp(argv[i], "-std=", 5)) {
+        if (strcmp(argv[i] + 5, "c99") && strcmp(argv[i] + 5, "gnu11")) {
+          fprintf(stderr, "automod cpp: -std takes c99 or gnu11\n");
+          return 2;
+        }
+        g_cpp_std = argv[i] + 5;
+        continue;
+      }
       char opt = argv[i][0] == '-' ? argv[i][1] : 0;
       const char *v = argv[i] + 2;
       if (opt != 'I' && opt != 'D')
