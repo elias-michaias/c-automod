@@ -26300,6 +26300,194 @@ static void rc_write(const char *out) {
   free(l.p);
 }
 
+/* ---------- unprefixed modules ----------
+ * A module whose file says #define unprefixed writes its own names without the module's prefix: push, in module vec,
+ * is vec_push for every file that imports vec. The build compiles a copy of each file in which each name the module
+ * declares is renamed to <module>_<name>. The copy keeps every line, so #line still points at the source. */
+
+/* whether the line from s to lend is #define unprefixed */
+static int unp_marker_line(const char *s, const char *lend) {
+  const char *q = s;
+  while (q < lend && (*q == ' ' || *q == '\t'))
+    q++;
+  if (!(q < lend && *q == '#'))
+    return 0;
+  q++;
+  while (q < lend && (*q == ' ' || *q == '\t'))
+    q++;
+  if (!((size_t)(lend - q) >= 6 && !memcmp(q, "define", 6)))
+    return 0;
+  q += 6;
+  while (q < lend && (*q == ' ' || *q == '\t'))
+    q++;
+  return (size_t)(lend - q) >= 10 && !memcmp(q, "unprefixed", 10) &&
+         ((size_t)(lend - q) == 10 || !idchar((unsigned char)q[10]));
+}
+
+static int unprefixed_src(const Mod *m) {
+  const char *s = m->src, *e = m->src + m->srclen;
+  while (s < e) {
+    const char *le = memchr(s, '\n', (size_t)(e - s));
+    if (unp_marker_line(s, le ? le : e))
+      return 1;
+    if (!le)
+      break;
+    s = le + 1;
+  }
+  return 0;
+}
+
+/* the copy has no marker: it's the module's file, not a directive of the template's */
+static void unp_blank_marker(Buf *b) {
+  char *s = b->p, *e = b->p + b->n;
+  while (s < e) {
+    char *le = memchr(s, '\n', (size_t)(e - s));
+    if (unp_marker_line(s, le ? le : e)) {
+      char *z;
+      for (z = s; z < (le ? le : e); z++)
+        *z = ' ';
+    }
+    if (!le)
+      break;
+    s = le + 1;
+  }
+}
+
+/* a name the module declares that isn't renamed: its own name, a name already prefixed, main, and statics */
+static int unp_kept(const char *name, const char *mod) {
+  size_t l = strlen(mod);
+  return !strcmp(name, mod) || (!strncmp(name, mod, l) && name[l] == '_') || !strcmp(name, "main");
+}
+
+static int unp_static(const char *text) {
+  size_t i = strspn(text, " \t\r\n");
+  return !strncmp(text + i, "static", 6) && !idchar((unsigned char)text[i + 6]);
+}
+
+static void unp_add(char ***v, size_t *n, size_t *c, const char *s) {
+  size_t i;
+  for (i = 0; i < *n; i++)
+    if (!strcmp((*v)[i], s))
+      return;
+  PUSH(*v, *n, *c, xstrdup(s));
+}
+
+static int unp_has(char **v, size_t n, const char *s, size_t l) {
+  size_t i;
+  for (i = 0; i < n; i++)
+    if (strlen(v[i]) == l && !memcmp(v[i], s, l))
+      return 1;
+  return 0;
+}
+
+/* the copy of one file: the declared names it uses, renamed. The build compiles the copy (its unit), as it does a
+ * split module's; the module's items are the copy's. */
+static void unp_rewrite(Mod *m, const char *root, const char *out, char **decl, size_t nd, const char *mod) {
+  size_t x, pos = 0;
+  Buf b = {0};
+  Buf want = {0};
+  for (x = 0; x < m->ntok; x++) {
+    const Tok *t = &m->tok[x];
+    size_t i;
+    if (t->kind != T_ID)
+      continue;
+    for (i = 0; i < nd; i++) {
+      size_t l = strlen(decl[i]);
+      if (t->len == l && !memcmp(t->s, decl[i], l)) {
+        if (x > 0 && (tp(&m->tok[x - 1], '.') ||
+                      (m->tok[x - 1].kind == T_P && m->tok[x - 1].len == 2 && !memcmp(m->tok[x - 1].s, "->", 2)))) {
+          fail_at(m, t->line, "a name the module declares is also a member name here, and renaming it would break "
+                              "the member access: rename one of them");
+        }
+        break;
+      }
+    }
+    {
+      /* the prefixed form is the module's: a file that already uses it for something else would clash */
+      size_t ml = strlen(mod);
+      if (t->len > ml + 1 && !memcmp(t->s, mod, ml) && t->s[ml] == '_' &&
+          unp_has(decl, nd, t->s + ml + 1, t->len - ml - 1))
+        fail_at(m, t->line, "this name is the prefixed form of a name the module declares, which the module renames to it");
+    }
+  }
+  for (x = 0; x < m->ntok; x++) {
+    const Tok *t = &m->tok[x];
+    size_t i;
+    if (t->kind != T_ID)
+      continue;
+    for (i = 0; i < nd; i++) {
+      size_t l = strlen(decl[i]);
+      if (t->len == l && !memcmp(t->s, decl[i], l)) {
+        size_t off = t->off;
+        bput(&b, m->src + pos, off - pos);
+        want.n = 0;
+        bfmt(&want, "%s_%s", mod, decl[i]);
+        bput(&b, want.p, want.n);
+        pos = off + t->len;
+        break;
+      }
+    }
+  }
+  bput(&b, m->src + pos, m->srclen - pos);
+  unp_blank_marker(&b);
+  free(want.p);
+  {
+    Mod nm = module_unit(m, m->path, b.p, b.n, root, out);
+    detect_template(&nm);
+    *m = nm;
+  }
+}
+
+/* The unprefixed modules: every file of a module that has one of its files marked is renamed together, since its
+ * names are the module's. */
+static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char *out) {
+  Mod *ms = *msp;
+  size_t i, j;
+  for (i = 0; i < *np; i++) {
+    char **decl = NULL;
+    size_t nd = 0, cd = 0, k;
+    int first = 1, any = 0;
+    if (!ms[i].modname)
+      continue;
+    for (j = 0; j < i; j++)
+      if (ms[j].modname && !strcmp(ms[j].modname, ms[i].modname))
+        first = 0;
+    if (!first)
+      continue;
+    for (j = i; j < *np; j++)
+      if (ms[j].modname && !strcmp(ms[j].modname, ms[i].modname))
+        any |= unprefixed_src(&ms[j]);
+    if (!any)
+      continue;
+    for (j = i; j < *np; j++) {
+      if (!ms[j].modname || strcmp(ms[j].modname, ms[i].modname))
+        continue;
+      /* the names are the file's declarations, as the scan reads them: a throwaway copy is preprocessed and parsed */
+      Mod tmp = load_text(ms[j].path, xstrndup(ms[j].src, ms[j].srclen), ms[j].srclen, root);
+      preprocess_local(&tmp);
+      parse(&tmp);
+      for (k = 0; k < tmp.nit; k++) {
+        const Item *it = &tmp.it[k];
+        const char *c[3] = {it->name, it->def1, it->def2};
+        if (it->kind != I_BODY)
+          continue;
+        size_t q;
+        if (it->text && unp_static(it->text))
+          continue;
+        for (q = 0; q < 3; q++)
+          if (c[q] && !unp_kept(c[q], ms[i].modname))
+            unp_add(&decl, &nd, &cd, c[q]);
+      }
+    }
+    for (j = i; j < *np; j++)
+      if (ms[j].modname && !strcmp(ms[j].modname, ms[i].modname))
+        unp_rewrite(&ms[j], root, out, decl, nd, ms[i].modname);
+    for (k = 0; k < nd; k++)
+      free(decl[k]);
+    free(decl);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "types"))
     return ta_run(argv[2], stdout, 0);
@@ -26440,6 +26628,7 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(cmd, "hub")) {
     char *gd = source_dir(AUTO_DIR);
+    unprefix_modules(&ms, &n, nroot, out);
     split_members(&ms, &n, &c, nroot, out);
     for (k = 0; k < n; k++)
       pkg_expand(&ms[k], ms, n);

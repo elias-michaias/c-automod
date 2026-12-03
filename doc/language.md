@@ -396,6 +396,31 @@ Every name in a program is a C name, so names have to be unique, and some are re
 
 A plain module's name isn't a prefix requirement, and two plain modules that both declare a non-`static` `dist2` aren't caught by automod. The linker reports `multiple definition`. 
 
+### Unprefixed names
+
+A plain module can write its own names without the prefix. With `#define unprefixed` in its files, `push` in module `vec` is `vec_push` to every file that imports `vec`:
+
+```c
+/* vec.c */
+#define module vec
+#define unprefixed
+#include "mod.h"
+struct vec { int items[8]; int len; };
+int push(struct vec *v, int x) { return v->len++, x; }   /* the importers' vec_push */
+
+/* app.c */
+#define module app
+#define import (vec)
+#include "mod.h"
+int app_run(void) { struct vec a = {{0}, 0}; return vec_push(&a, 1); }
+```
+
+The build compiles a copy of each file of the module, in which each name the module declares is renamed `<module>_<name>`, and the header declares the prefixed names. The source keeps `push`, and the copy keeps every line, so an error points at the source line. Every file of the module is renamed together, so `helper`, declared in one file and called from another, is `vec_helper` in both. Static names keep their names, and so do the module's own name and `main`.
+
+Two things are refused: a declared name used as a member (`p->push` in the same file), since renaming it would break the access, and a file that already uses the prefixed form (`vec_push`) for something else. A template with `#define unprefixed` renames its members the same way, `push(t)` becomes `vec_push(t)`, and instances are `vec_int_push`.
+
+This is a prototype. Macros keep their names, and a macro body that uses a declared name isn't renamed, so write such a macro with the prefixed name. Enum constants keep their names. A local variable with a declared name is renamed with it, and the editor shows the source's names, not the prefixed ones. Signatures and functors aren't covered yet.
+
 ## Macros and preprocessing
 
 A `#define` in a module's file reaches its importers, under the same `#if`. Three things don't: `module`, `import`, and `fileid`; macros in a private region; and macros the file later `#undef`s.
