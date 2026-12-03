@@ -6416,36 +6416,165 @@ static SeSite *se_sites(const char *s, size_t n, size_t *nout) {
   return v;
 }
 
-/* whether a statement expression at p may be hoisted, given its statement starts at st: no conditional operator, comma
- * or keyword statement before it in the statement */
-static int se_context(const char *s, size_t n, size_t st, size_t p) {
-  size_t i = lw_ws(s, n, st), d = 0;
-  static const char *const kws[] = {"if", "while", "for", "switch", "do", "else", "case", "default", "goto", NULL};
-  if (i >= p)
-    return 1;
-  if (s[i] && (isalpha((unsigned char)s[i]) || s[i] == '_')) {
-    size_t e = i;
-    size_t k;
-    while (e < n && (isalnum((unsigned char)s[e]) || s[e] == '_'))
-      e++;
-    for (k = 0; kws[k]; k++)
-      if (strlen(kws[k]) == e - i && !memcmp(kws[k], s + i, e - i))
-        return 0;
+enum { SE_NO, SE_PLAIN, SE_AND, SE_OR, SE_THEN, SE_ELSE };
+
+/* whether the tokens of s[a..b) are an expression that can be evaluated twice: no calls, assignments, increments,
+ * commas, braces or literals */
+static int se_pure(const char *s, size_t a, size_t b) {
+  size_t n = 0, k;
+  LwTok *t = lw_toks(s, a, b, &n);
+  int ok = n > 0;
+  for (k = 0; ok && k < n; k++) {
+    char c = t[k].k;
+    int adj_prev = k > 0 && t[k - 1].b == t[k].a, adj_next = k + 1 < n && t[k + 1].a == t[k].b;
+    if (c == 'w') {
+      if (k + 1 < n && t[k + 1].k == '(' && !lw_is(s, &t[k], "sizeof"))
+        ok = 0;
+    } else if (c == ')' || c == ']') {
+      if (k + 1 < n && t[k + 1].k == '(')
+        ok = 0;
+    } else if (strchr("!~+-*&/%|^<>[]().", c)) {
+      if ((c == '+' || c == '-') && adj_next && t[k + 1].k == c)
+        ok = 0;
+    } else if (c == '=') {
+      if (!((adj_prev && strchr("=!<>", t[k - 1].k)) || (adj_next && t[k + 1].k == '=')))
+        ok = 0;
+    } else
+      ok = 0;
   }
-  for (i = st; i < p; i++) {
-    if (s[i] == '"' || s[i] == '\'') {
-      i = lw_lit(s, n, i) - 1;
+  free(t);
+  return ok;
+}
+
+/* whether the statement from st starts with a keyword that a hoisted block can't go before: a loop or branch head */
+static int se_keyword_start(const char *s, size_t n, size_t st) {
+  static const char *const kws[] = {"if", "while", "for", "switch", "do", "else", "case", "default", "goto", NULL};
+  size_t i = lw_ws(s, n, st), e = i, k;
+  if (i >= n || !(isalpha((unsigned char)s[i]) || s[i] == '_'))
+    return 0;
+  while (e < n && (isalnum((unsigned char)s[e]) || s[e] == '_'))
+    e++;
+  for (k = 0; kws[k]; k++)
+    if (strlen(kws[k]) == e - i && !memcmp(kws[k], s + i, e - i))
+      return 1;
+  return 0;
+}
+
+/* whether the statement from st starts with the return keyword: its position, or -1 */
+static long lw_return_at(const char *s, size_t n, size_t st) {
+  size_t k = lw_ws(s, n, st);
+  if (k + 6 <= n && !memcmp(s + k, "return", 6) && !(k + 6 < n && (isalnum((unsigned char)s[k + 6]) || s[k + 6] == '_')))
+    return (long)k;
+  return -1;
+}
+
+/* How a statement expression at p is reached, from the statement start st. A conditional operator (&&, ||, ?:) is
+ * handled only when the expression is the right operand (or the branch) of one at the statement's top level, and the
+ * condition is pure: the block is then guarded by the condition, which is s[*gs..*ge). Anything else with a conditional
+ * before p is SE_NO, and so is a top-level comma. */
+static int se_guard(const char *s, size_t n, size_t st, size_t p, size_t *gs, size_t *ge) {
+  enum { MAXOP = 256 };
+  struct {
+    size_t pos, len;
+    char k;
+  } ops[MAXOP];
+  size_t no = 0, i = st, d = 0, last = 0, m = 0, k;
+  long ret = lw_return_at(s, n, st);
+  int cond = 0;
+  if (ret >= 0 && (size_t)ret < p) {
+    ops[no].pos = (size_t)ret;
+    ops[no].len = 6;
+    ops[no].k = 'R';
+    no++;
+  }
+  while (i < p) {
+    char c = s[i];
+    if (c == '"' || c == '\'') {
+      i = lw_lit(s, n, i);
       continue;
     }
-    if (s[i] == '(')
+    if (c == '(' || c == '[') {
       d++;
-    else if (s[i] == ')' && d)
-      d--;
-    else if (s[i] == '?' || (s[i] == '&' && i + 1 < n && s[i + 1] == '&') ||
-             (s[i] == '|' && i + 1 < n && s[i + 1] == '|') || (s[i] == ',' && d == 0))
-      return 0;
+    } else if (c == ')' || c == ']') {
+      if (d)
+        d--;
+    } else if (d == 0 && i + 1 < p && ((c == '&' && s[i + 1] == '&') || (c == '|' && s[i + 1] == '|'))) {
+      if (no >= MAXOP)
+        return SE_NO;
+      ops[no].pos = i;
+      ops[no].len = 2;
+      ops[no].k = c == '&' ? 'A' : 'O';
+      no++;
+      cond = 1;
+      i += 2;
+      continue;
+    } else if (d == 0 && (c == '?' || c == ':')) {
+      if (no >= MAXOP)
+        return SE_NO;
+      ops[no].pos = i;
+      ops[no].len = 1;
+      ops[no].k = c == '?' ? 'Q' : 'C';
+      no++;
+      cond = 1;
+    } else if (d == 0 && c == '=' && !(i > 0 && strchr("=!<>", s[i - 1])) && !(i + 1 < n && s[i + 1] == '=')) {
+      if (no >= MAXOP)
+        return SE_NO;
+      ops[no].pos = i;
+      ops[no].len = 1;
+      ops[no].k = 'E';
+      no++;
+    } else if (d == 0 && c == ',') {
+      return SE_NO;
+    } else if (d > 0 && ((c == '&' && i + 1 < p && s[i + 1] == '&') || (c == '|' && i + 1 < p && s[i + 1] == '|') ||
+                         c == '?' || c == ':')) {
+      return SE_NO;
+    }
+    i++;
   }
-  return 1;
+  if (!cond)
+    return SE_PLAIN;
+  for (k = 0; k < no; k++)
+    if (ops[k].k == 'A' || ops[k].k == 'O' || ops[k].k == 'Q' || ops[k].k == 'C')
+      last = k;
+  if (lw_ws(s, n, ops[last].pos + ops[last].len) != p)
+    return SE_NO;
+  {
+    int mode;
+    size_t end = last;
+    if (ops[last].k == 'C') {
+      long q = -1;
+      for (k = last; k-- > 0;)
+        if (ops[k].k == 'Q') {
+          q = (long)k;
+          break;
+        }
+      if (q < 0)
+        return SE_NO;
+      m = (size_t)q;
+      end = m;
+      mode = SE_ELSE;
+    } else if (ops[last].k == 'Q') {
+      mode = SE_THEN;
+    } else {
+      mode = ops[last].k == 'A' ? SE_AND : SE_OR;
+    }
+    /* a condition starts after the last thing that binds looser than it: an assignment, a return, a '?' or ':', and for
+     * '&&' also a '||' (the tighter one). A '||' condition keeps an earlier '&&' in it. */
+    {
+      size_t start = st;
+      for (k = 0; k < end; k++) {
+        char c = ops[k].k;
+        int sep = c == 'E' || c == 'R' || c == 'Q' || c == 'C' || (mode == SE_AND && c == 'O');
+        if (sep)
+          start = ops[k].pos + ops[k].len;
+      }
+      *gs = start;
+      *ge = mode == SE_ELSE ? ops[m].pos : ops[last].pos;
+    }
+    if (*gs >= *ge || !se_pure(s, *gs, *ge))
+      return SE_NO;
+    return mode;
+  }
 }
 
 /* the text with the operand statement expressions hoisted, given the value type of each one in analyzer order (NULL
@@ -6484,18 +6613,29 @@ static int stmt_operands(const char *s, size_t n, const char **rt, size_t nr, Bu
       break;
     if (i == v[j].p) {
       SeSite *x = &v[j];
-      if (!x->nested && x->ok && rt[x->rank] && se_context(s, n, st, i)) {
-        size_t ls = 0, le = 0, q;
+      if (!x->nested && x->ok && rt[x->rank] && !se_keyword_start(s, n, st)) {
+        size_t ls = 0, le = 0, q, gs = 0, ge = 0;
+        int mode = se_guard(s, n, st, i, &gs, &ge);
         int clean = 1;
         for (q = x->b; q < x->c; q++)
           if (s[q] == '\n' && q + 1 < x->c && s[lw_ws(s, n, q + 1)] == '#')
             clean = 0;
-        if (clean && lw_last_stmt(s, n, x->b, x->c, &ls, &le) && lw_expr_stmt(s, ls, le)) {
+        if (mode != SE_NO && clean && lw_last_stmt(s, n, x->b, x->c, &ls, &le) && lw_expr_stmt(s, ls, le)) {
           char name[32];
           Buf ins = {0};
           snprintf(name, sizeof name, "automod_se_%zu", x->rank);
-          bfmt(&ins, "%s %s; ", rt[x->rank], name);
-          for (q = x->b; q < ls; q++)
+          if (mode == SE_PLAIN || mode == SE_THEN || mode == SE_ELSE)
+            bfmt(&ins, "%s %s; ", rt[x->rank], name);
+          else
+            bfmt(&ins, "%s %s = 0; ", rt[x->rank], name);
+          if (mode != SE_PLAIN) {
+            bputs(&ins, mode == SE_AND || mode == SE_THEN ? "if (" : "if (!(");
+            for (q = gs; q < ge; q++)
+              bputc(&ins, s[q] == '\n' ? ' ' : s[q]);
+            bputs(&ins, mode == SE_AND || mode == SE_THEN ? ") " : ")) ");
+          }
+          bputc(&ins, '{');
+          for (q = x->b + 1; q < ls; q++)
             bputc(&ins, s[q] == '\n' ? ' ' : s[q]);
           bfmt(&ins, "%s = ", name);
           for (q = ls; q <= x->c; q++)
