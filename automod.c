@@ -4688,6 +4688,18 @@ static void blank_marker(char *buf, size_t a) {
   }
 }
 
+/* the end of a declaration's text: a definition that ends in '}' also takes the ';' after it, if that's next */
+static size_t semi_end(const char *src, size_t srclen, size_t a, size_t b) {
+  size_t e = b, k = b;
+  while (e > a && (src[e - 1] == ' ' || src[e - 1] == '\t' || src[e - 1] == '\n'))
+    e--;
+  if (e == a || src[e - 1] != '}')
+    return b;
+  while (k < srclen && (src[k] == ' ' || src[k] == '\t'))
+    k++;
+  return k < srclen && src[k] == ';' ? k + 1 : b;
+}
+
 static void blank_decl(char *buf, size_t a, size_t b) {
   blank_span(buf, a, b);
   blank_marker(buf, a);
@@ -5090,7 +5102,7 @@ static void split_members_multi(Mod **msp, size_t *np, size_t *cp, const char *r
   mtext = xstrndup(copy, srclen);
   for (k = 0; k < nit; k++)
     if (grp[k] > 0 && t.it[k].eoff > t.it[k].soff)
-      blank_decl(mtext, t.it[k].soff, t.it[k].eoff);
+      blank_decl(mtext, t.it[k].soff, semi_end(copy, srclen, t.it[k].soff, t.it[k].eoff));
   for (j = 0; j < nmem; j++)
     blank_span(mtext, src->mems[j].off, src->mems[j].off + src->mems[j].len);
   for (k = 0; k < ns; k++)
@@ -5101,7 +5113,7 @@ static void split_members_multi(Mod **msp, size_t *np, size_t *cp, const char *r
     ttext = xstrndup(copy, srclen);
     for (k = 0; k < nit; k++)
       if (grp[k] >= 0 && grp[k] != (int)j + 1 && t.it[k].eoff > t.it[k].soff)
-        blank_decl(ttext, t.it[k].soff, t.it[k].eoff);
+        blank_decl(ttext, t.it[k].soff, semi_end(copy, srclen, t.it[k].soff, t.it[k].eoff));
     for (k = 0; k < ns; k++)
       blank_marker(ttext, sp[k].soff);
     for (k = 0; k < nmem; k++)
@@ -5298,10 +5310,11 @@ static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, c
         const Item *it = &t.it[k];
         if (grp[k] < 0)
           continue;
+        /* a struct, union, or enum definition's ';' is the declaration's too: blanked with it */
         if (grp[k] == 1)
-          blank_decl(mtext, it->soff, it->eoff);
+          blank_decl(mtext, it->soff, semi_end(copy, srclen, it->soff, it->eoff));
         else
-          blank_decl(ttext, it->soff, it->eoff);
+          blank_decl(ttext, it->soff, semi_end(copy, srclen, it->soff, it->eoff));
       }
       free(grp);
       for (k = 0; k < ndn; k++)
@@ -5376,9 +5389,52 @@ static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, c
 
 /* A module's unit: the file's text as the build compiles it, with #line pointing at the file and #include "mod.h"
  * pointing at the header from .automod/units/. src is the module as the file made it; mtext is its module part. */
+/* whether a text has code, past its directives and comments: a unit with none is an empty translation unit, which
+ * ISO C doesn't allow */
+static int text_has_code(const char *t, size_t n) {
+  size_t i = 0;
+  int bol = 1;
+  while (i < n) {
+    char c = t[i];
+    if (c == '\n') {
+      bol = 1;
+      i++;
+      continue;
+    }
+    if (c == ' ' || c == '\t' || c == '\r') {
+      i++;
+      continue;
+    }
+    if (bol && c == '#') {
+      while (i < n && t[i] != '\n')
+        i++;
+      continue;
+    }
+    bol = 0;
+    if (c == '/' && i + 1 < n && t[i + 1] == '/') {
+      while (i < n && t[i] != '\n')
+        i++;
+      continue;
+    }
+    if (c == '/' && i + 1 < n && t[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(t[i] == '*' && t[i + 1] == '/'))
+        i++;
+      i += 2;
+      continue;
+    }
+    return 1;
+  }
+  return 0;
+}
+
 static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t srclen, const char *root,
                        const char *out) {
   Mod nm_mod;
+  /* a template-only file's unit has no code of its own: it declares a name, so it is a translation unit. The name is
+   * in the unit only, not in the module's text, which the headers read. */
+  int empty_unit = !text_has_code(mtext, srclen);
+
   /* the module's unit: the file's text as the build compiles it, with #line pointing at the file
    * and #include "mod.h" pointing at the header from .automod/units/ */
   Buf ub = {0}, up = {0}, full = {0};
@@ -5404,6 +5460,8 @@ static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t src
     bputs(&ub, hit + strlen(inc));
   } else
     bputs(&ub, mtext);
+  if (empty_unit)
+    bputs(&ub, "\ntypedef int automod_empty_unit_t;\n");
   if (root && *root)
     bfmt(&full, "%s/%s", root, up.p);
   else
@@ -5486,6 +5544,8 @@ static void record_mitem(const Mod *tm, const Mod *t, size_t j) {
   PUSH(g_dnames, g_ndn, g_cdn, dn.p);
 }
 
+static int src_defines_typedef(const char *s, size_t n, const char *name);
+
 static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gendir,
                              const char *root) {
   size_t i, q, nreq = 0, creq = 0, copy_start = 0, copy_end = 0;
@@ -5514,7 +5574,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         td.owner = xstrdup(tmpl_owner(&(*msp)[i]));
         td.name = dn;
         td.narg = (*msp)[i].npar;
-        td.tag = declares_own_tag(&(*msp)[i]);
+        td.tag = declares_own_tag(&(*msp)[i]) && !src_defines_typedef((*msp)[i].src, (*msp)[i].srclen, (*msp)[i].modname);
         PUSH(g_tdef, g_ntdef, g_ctdef, td);
       }
     }
@@ -7084,7 +7144,11 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
     for (i = 0; i < ms[f].nit; i++) {
       const Item *it = &ms[f].it[i];
       char *s;
-      if (it->kind != I_BODY || (it->priv && !inst) || !it->tag)
+      /* an enum's typedef comes after its body, which C99 needs to define it first (written with the body below) */
+      if (it->kind != I_BODY || (it->priv && !inst) || !it->tag || (!inst && !strncmp(it->tag, "enum ", 5)))
+        continue;
+      /* the module's own typedef of the tag is that typedef: a generated one would repeat it */
+      if (ms[f].src && src_defines_typedef(ms[f].src, ms[f].srclen, strchr(it->tag, ' ') + 1))
         continue;
       s = auto_typedef(it->tag);
       if (in_list(seen, ns, s))
@@ -7142,6 +7206,11 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
       append_aliased(pub, it->text, ms, lo, hi);
     else
       bputs(pub, it->text);
+    if (!inst && it->tag && !strncmp(it->tag, "enum ", 5)) {
+      char *ts = auto_typedef(it->tag);
+      bputs(pub, ts);
+      free(ts);
+    }
     bputs(pub, "#endif\n");
     free(cond.p);
   }
@@ -18076,11 +18145,91 @@ static void dtab_add_synth(const char *name, const char *fn, const DFn *d, char 
 }
 
 /* whether the template declares its own struct, union, or enum: its instances have the typedef the header gives them */
+/* the identifier at s[*k], skipping spaces first, or NULL-length 0 when there's none */
+static size_t dt_ident(const char *s, size_t n, size_t *k) {
+  size_t st, e;
+  while (*k < n && (s[*k] == ' ' || s[*k] == '\t' || s[*k] == '\n' || s[*k] == '\r'))
+    (*k)++;
+  st = *k;
+  if (*k >= n || !(isalpha((unsigned char)s[*k]) || s[*k] == '_'))
+    return 0;
+  e = st;
+  while (e < n && idchar((unsigned char)s[e]))
+    e++;
+  *k = e;
+  return e - st;
+}
+
+/* whether a source declares a typedef named name of a struct, union, or enum: typedef struct TAG {...} NAME;,
+ * typedef struct TAG NAME;, or the template's own form, typedef struct TAG(T) TAG(T);. A pointer typedef of the tag
+ * doesn't count. The declaration a generated forward typedef would repeat is the one this finds. */
+static int src_defines_typedef(const char *s, size_t n, const char *name) {
+  size_t i;
+  for (i = 0; i + 7 <= n; i++) {
+    size_t k = i + 7, d;
+    int depth;
+    if (memcmp(s + i, "typedef", 7) || (i && idchar((unsigned char)s[i - 1])) || (k < n && idchar((unsigned char)s[k])))
+      continue;
+    {
+      size_t kw = k;
+      int tagged = 0;
+      size_t ll = dt_ident(s, n, &kw);
+      if (ll == 6 && !memcmp(s + kw - 6, "struct", 6))
+        tagged = 1;
+      else if (ll == 5 && !memcmp(s + kw - 5, "union", 5))
+        tagged = 1;
+      else if (ll == 4 && !memcmp(s + kw - 4, "enum", 4))
+        tagged = 1;
+      if (!tagged)
+        continue;
+      k = kw;
+      if (!dt_ident(s, n, &k))
+        continue;
+    }
+    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r'))
+      k++;
+    if (k < n && s[k] == '(') {
+      depth = 0;
+      for (; k < n; k++) {
+        if (s[k] == '(')
+          depth++;
+        else if (s[k] == ')' && --depth == 0) {
+          k++;
+          break;
+        }
+      }
+    }
+    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r'))
+      k++;
+    if (k < n && s[k] == '{') {
+      depth = 0;
+      for (; k < n; k++) {
+        if (s[k] == '{')
+          depth++;
+        else if (s[k] == '}' && --depth == 0) {
+          k++;
+          break;
+        }
+      }
+    }
+    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r'))
+      k++;
+    if (k < n && s[k] == '*')
+      continue;
+    d = dt_ident(s, n, &k);
+    if (d == strlen(name) && !memcmp(s + k - d, name, d))
+      return 1;
+  }
+  return 0;
+}
+
+/* whether a generated forward typedef of the template's tag is needed: the template declares its tag, and its own
+ * source doesn't define the typedef */
 static int tmpl_has_tag(const char *tmpl) {
   size_t t;
   for (t = 0; t < g_ntmods; t++)
     if (g_tmods[t].modname && !strcmp(g_tmods[t].modname, tmpl))
-      return declares_own_tag(&g_tmods[t]);
+      return declares_own_tag(&g_tmods[t]) && !src_defines_typedef(g_tmods[t].src, g_tmods[t].srclen, tmpl);
   return 0;
 }
 
