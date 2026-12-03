@@ -174,7 +174,9 @@ The monomorphized run uses the same writers as the builtin build, in `.automod/m
 
 An operation whose copies are the explicit tuples (a manual function, such as `option_map_`, whose own type argument comes from a function argument) takes its candidates and their types from those tuples, as the builtin dispatch does.
 
-Not supported yet: a dispatch call inside a template body or in a directive, and an operation that dispatches on nothing or whose type arguments come from elsewhere without a tuple. These are refused with an error.
+A dispatch call inside a template body is rewritten per instance: each instance's text is rewritten, after all the instances exist, with the candidates its own argument types select. The build runs the monomorphized pass as a second run of the same command (`AUTOMOD_MONO_STAGE=1`), which reuses the builtin run's types-pass files.
+
+Not supported yet: a dispatch call in a directive, and an operation that dispatches on nothing or whose type arguments come from elsewhere without a tuple. These are refused with an error.
 
 Measured on the dispatch project (20 callers, 200 instances), compiling with one job at `-O0`: plain 2.9 s builtin against 1.6 s monomorphized, unity 2.8 s against 1.1 s, fragments 3.0 s against 1.6 s. With `templates=source` the instance files dominate (12.6 s against 10.7 s), because each instance file still parses the full header. The machine code calls the same functions in both builds. `tests/cases/mono` checks this for each configuration: the program's output, the call targets, the absence of builtins, and the strict C99 compile.
 

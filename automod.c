@@ -7903,7 +7903,7 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
         }
       }
       /* the monomorphized header declares the candidates but no operation: its calls name them */
-      if (g_mono_run)
+      if (g_mono_run && !g_infer)
         goto next_op;
       if (g_infer == 2) {
         /* the types pass's header: the table types the calls, and an op with explicit arguments first is
@@ -8651,14 +8651,14 @@ static char *member_src(const Mod *m, const char *gd) {
   Buf b = {0};
   if (m->unit) {
     const char *u = AUTO_DIR "/units/";
-    if (g_mono_run && !strncmp(m->unit, u, strlen(u))) {
+    if (g_mono_run && !g_infer && !strncmp(m->unit, u, strlen(u))) {
       bfmt(&b, "%s/units/%s", MONO_DIR, m->unit + strlen(u));
       return b.p;
     }
     return xstrdup(m->unit);
   }
   if (!m->is_inst) {
-    if (g_mono_run) {
+    if (g_mono_run && !g_infer) {
       const char *base = strrchr(m->path, '/');
       bfmt(&b, "%s/%s", MONO_DIR, base ? base + 1 : m->path);
       return b.p;
@@ -9654,6 +9654,17 @@ static size_t count_prefix_lines(const char *path, const char *prefix) {
       n++;
   free(text);
   return n;
+}
+
+#define TYPES_TUPLES AUTO_DIR "/types/tuples.txt"
+
+/* whether the types pass's files are there from the builtin run of this command: the rows for each unit and the tuples */
+static int types_pass_ready(void) {
+  FILE *f = fopen(TYPES_TUPLES, "r");
+  if (!f)
+    return 0;
+  fclose(f);
+  return 1;
 }
 
 /* The types pass, before the build: a child process goes on with the build up to the header, and types the
@@ -24739,7 +24750,8 @@ static char *mono_pick(const Mod *ms, size_t n, const char *callee, char **argty
 /* one call of a dispatch operation, as the analyzer's rows give it: the callee, the enclosing function, and the
  * argument types in order */
 typedef struct {
-  char *callee, *enc;
+  char *callee, *enc, *file;
+  long line;
   char **ty;
   size_t nty, cty;
 } MonoGroup;
@@ -24749,6 +24761,7 @@ static void mono_group_free(MonoGroup *g, size_t ng) {
   for (i = 0; i < ng; i++) {
     free(g[i].callee);
     free(g[i].enc);
+    free(g[i].file);
     for (a = 0; a < g[i].nty; a++)
       free(g[i].ty[a]);
     free(g[i].ty);
@@ -24757,15 +24770,13 @@ static void mono_group_free(MonoGroup *g, size_t ng) {
 }
 
 /* the module's call groups, from c<k>.rows; have is 0 when the analyzer wrote no rows for the module */
-static MonoGroup *mono_rows(size_t k, size_t *ng, int *have) {
-  Buf path = {0};
+/* the call groups of an analyzer rows file: each call's callee, enclosing function, file and line, and argument types */
+static MonoGroup *mono_read_rows(const char *path, size_t *ng, int *have) {
   char *t;
   size_t n = 0, cg = 0;
   MonoGroup *g = NULL;
   char *q;
-  bfmt(&path, "%s/types/c%lu.rows", AUTO_DIR, (unsigned long)k);
-  t = slurp(path.p, &n);
-  free(path.p);
+  t = slurp(path, &n);
   *ng = 0;
   *have = t != NULL;
   if (!t)
@@ -24798,11 +24809,14 @@ static MonoGroup *mono_rows(size_t k, size_t *ng, int *have) {
     {
       long idx = atol(hash + 1);
       size_t x;
-      int fresh = idx == 0 || *ng == 0 || strcmp(g[*ng - 1].callee, fld[4]) || strcmp(g[*ng - 1].enc, at + 1);
+      int fresh = idx == 0 || *ng == 0 || strcmp(g[*ng - 1].callee, fld[4]) || strcmp(g[*ng - 1].enc, at + 1) ||
+                  strcmp(g[*ng - 1].file, fld[0]) || g[*ng - 1].line != atol(fld[1]);
       if (fresh) {
         MonoGroup ng1;
         ng1.callee = xstrdup(fld[4]);
         ng1.enc = xstrdup(at + 1);
+        ng1.file = xstrdup(fld[0]);
+        ng1.line = atol(fld[1]);
         ng1.ty = NULL;
         ng1.nty = ng1.cty = 0;
         PUSH(g, *ng, cg, ng1);
@@ -24819,10 +24833,22 @@ static MonoGroup *mono_rows(size_t k, size_t *ng, int *have) {
   return g;
 }
 
+/* the call groups of module k, from its rows file */
+static MonoGroup *mono_rows(size_t k, size_t *ng, int *have) {
+  Buf path = {0};
+  MonoGroup *g;
+  bfmt(&path, "%s/types/c%lu.rows", AUTO_DIR, (unsigned long)k);
+  g = mono_read_rows(path.p, ng, have);
+  free(path.p);
+  return g;
+}
+
 /* a call to rewrite: the token's offset and length, its callee, its enclosing function, and its new name */
 typedef struct {
   size_t off, len;
   char *callee, *enc, *fn;
+  long line;
+  size_t index;
 } MonoEdit;
 
 static const char *mono_enclosing(const Mod *m, size_t off) {
@@ -25028,34 +25054,151 @@ static void mono_check_tree(const char *dir) {
   closedir(d);
 }
 
-/* The monomorphized build: the build's own run in MONO_DIR, with the monomorphized header and the modules' copies in
- * place of the sources, and then the copies. Its header, objects, and build files are the builtin build's, in the
- * same places, with the copies as their sources. */
-static void mono_build(Mod *ms, size_t n, const char *out) {
-  Buf hdr = {0};
+/* The analyzer's rows for the instances' bodies, read once: a call in an instance is at its template's line, in the
+ * template's file, and its enclosing function is named for the instance. */
+static MonoGroup *g_body_rows;
+static size_t g_nbody_rows;
+
+/* Rewrites each instance's calls to the candidates their argument types select, in its text, before the instance's
+ * module is preprocessed. The candidates are all the instances, so this runs once they exist. */
+static void mono_rewrite_instances(Mod *ms, size_t n) {
   size_t k;
-  (void)out;
-  mkdirs(MONO_DIR "/x");
-  mono_collect_names(ms, n);
-  /* an instance's body is in the header, and a call in a template would need the same rewrite */
+  int have = 0;
+  Buf bp = {0};
+  Mod *tmps = calloc(n ? n : 1, sizeof *tmps);
+  if (!tmps)
+    die("out of memory", NULL);
+  /* the candidates' signatures are the instances' parsed items: each instance is parsed into a copy for the lookup,
+   * and the instances themselves are parsed after their calls are rewritten */
   for (k = 0; k < n; k++) {
-    size_t cnt = 0, i;
-    Tok *t;
-    if (!ms[k].npar || !ms[k].src)
-      continue;
-    t = lex(ms[k].src, ms[k].srclen, &cnt);
-    for (i = 0; i + 1 < cnt; i++)
-      if (t[i].kind == T_ID && mono_is_name(t[i].s, t[i].len) && tp(&t[i + 1], '(')) {
-        int line = t[i].line;
-        free(t);
-        fail_at(&ms[k], line, "the monomorphized build doesn't rewrite a dispatch call inside a template yet");
-      }
-    free(t);
+    tmps[k] = ms[k];
+    if (ms[k].is_inst && ms[k].src) {
+      size_t nt = 0;
+      Tok *tk = lex(ms[k].src, ms[k].srclen, &nt);
+      tmps[k].tok = NULL;
+      tmps[k].ntok = 0;
+      tmps[k].it = NULL;
+      tmps[k].nit = 0;
+      tmps[k].cit = 0;
+      preprocess_text(&tmps[k], tk, nt);
+      free(tk);
+      parse(&tmps[k]);
+    }
   }
-  bfmt(&hdr, "%s/mod.h", MONO_DIR);
-  g_mono_run = 1;
-  run_hub(ms, n, hdr.p, MONO_DIR);
-  g_mono_run = 0;
+  mono_collect_names(ms, n);
+  bfmt(&bp, "%s/types/bodies.rows", AUTO_DIR);
+  g_body_rows = mono_read_rows(bp.p, &g_nbody_rows, &have);
+  free(bp.p);
+  for (k = 0; k < n; k++) {
+    Mod *m = &ms[k];
+    size_t cnt = 0, i, nedit = 0, ce = 0, pos = 0, a;
+    Tok *t;
+    MonoEdit *ed = NULL;
+    long *logical;
+    const char *tb, *why = "";
+    Buf out = {0};
+    if (!m->is_inst || !m->src || !m->tmpl)
+      continue;
+    tb = strrchr(m->path, '/');
+    tb = tb ? tb + 1 : m->path;
+    t = lex(m->src, m->srclen, &cnt);
+    logical = xrealloc(NULL, (cnt ? cnt : 1) * sizeof *logical);
+    {
+      /* the lines the rows give are the template's, which the instance's #line directives set */
+      long off = 0;
+      for (i = 0; i < cnt; i++) {
+        const Tok *x = &t[i];
+        if (x->kind == T_PP) {
+          const char *q = x->s + 1;
+          if (mono_names_in(x->s, x->len))
+            fail_at(m, x->line, "the monomorphized build can't rewrite a dispatch call in a directive");
+          while (*q == ' ' || *q == '\t')
+            q++;
+          if (!strncmp(q, "line", 4) && !idchar((unsigned char)q[4]))
+            off = atol(q + 4) - ((long)x->line + 1);
+          continue;
+        }
+        logical[i] = (long)x->line + off;
+      }
+    }
+    for (i = 0; i < cnt; i++) {
+      const Tok *x = &t[i];
+      if (x->kind == T_PP)
+        continue;
+      if (x->kind != T_ID || i + 1 >= cnt || !tp(&t[i + 1], '(') || !mono_is_name(x->s, x->len))
+        continue;
+      if (i > 0 && (tp(&t[i - 1], '.') || (t[i - 1].kind == T_P && t[i - 1].len == 2 && !memcmp(t[i - 1].s, "->", 2))))
+        continue;
+      {
+        MonoEdit e;
+        size_t j, seen = 0;
+        e.off = x->off;
+        e.len = x->len;
+        e.callee = xstrndup(x->s, x->len);
+        e.enc = xstrdup(m->modname);
+        e.fn = NULL;
+        /* the occurrence's index among the calls of its callee on its line, in this instance */
+        for (j = 0; j < nedit; j++)
+          if (!strcmp(ed[j].callee, e.callee) && ed[j].line == (long)x->line)
+            seen++;
+        e.line = logical[i];
+        e.index = seen;
+        PUSH(ed, nedit, ce, e);
+      }
+    }
+    free(t);
+    free(logical);
+    if (nedit == 0)
+      continue;
+    for (a = 0; a < nedit; a++) {
+      size_t g, match = 0, which = (size_t)-1;
+      size_t ml = strlen(m->modname);
+      for (g = 0; g < g_nbody_rows && which == (size_t)-1; g++) {
+        const MonoGroup *r = &g_body_rows[g];
+        if (strcmp(r->callee, ed[a].callee) || r->line != ed[a].line || strcmp(r->file, tb))
+          continue;
+        if (strncmp(r->enc, m->modname, ml) || r->enc[ml] != '_')
+          continue;
+        if (match++ == ed[a].index)
+          which = g;
+      }
+      if (which == (size_t)-1) {
+        Buf msg = {0};
+        bfmt(&msg, "the monomorphized build has no analyzer rows for %s in instance %s", ed[a].callee, m->modname);
+        die(msg.p, m->path);
+      }
+      ed[a].fn = mono_pick(tmps, n, ed[a].callee, g_body_rows[which].ty, g_body_rows[which].nty, &why);
+      if (!ed[a].fn) {
+        Buf msg = {0};
+        bfmt(&msg, "%s: %s", ed[a].callee, why);
+        die(msg.p, m->path);
+      }
+    }
+    for (a = 0; a < nedit; a++) {
+      bput(&out, m->src + pos, ed[a].off - pos);
+      bputs(&out, ed[a].fn);
+      pos = ed[a].off + ed[a].len;
+    }
+    bput(&out, m->src + pos, m->srclen - pos);
+    {
+      Tok *old = m->tok;
+      m->src = out.p;
+      m->srclen = out.n;
+      m->tok = lex(m->src, m->srclen, &m->ntok);
+      free(old);
+    }
+    for (a = 0; a < nedit; a++) {
+      free(ed[a].callee);
+      free(ed[a].enc);
+    }
+    free(ed);
+  }
+}
+
+/* The monomorphized build's copies, and their check, once its header is written. */
+static void mono_stage_finish(Mod *ms, size_t n) {
+  size_t k;
+  mono_collect_names(ms, n);
   for (k = 0; k < n; k++) {
     Buf dst = {0}, text = {0};
     const char *base;
@@ -25078,7 +25221,7 @@ static void mono_build(Mod *ms, size_t n, const char *out) {
   /* a template's unit (its members' file, as the builtin build compiles it) with the monomorphized header */
   for (k = 0; k < n; k++) {
     const char *u = AUTO_DIR "/units/";
-    Buf src = {0}, dst = {0};
+    Buf dst = {0};
     char *text, *hit, *dir;
     size_t l = 0, dl;
     if (!ms[k].unit || strncmp(ms[k].unit, u, strlen(u)))
@@ -25115,11 +25258,34 @@ static void mono_build(Mod *ms, size_t n, const char *out) {
     }
     free(dir);
     free(text);
-    free(src.p);
     free(dst.p);
   }
   mono_check_tree(MONO_DIR);
-  free(hdr.p);
+}
+
+/* The monomorphized build is a second run of the same command, with AUTOMOD_MONO_STAGE set: it does the expansion
+ * and the header in MONO_DIR, with the instances' calls rewritten. The builtin run is done first. */
+static void mono_spawn(int argc, char **argv) {
+#if !defined(_WIN32)
+  pid_t pid;
+  int st = 0;
+  (void)argc;
+  fflush(stdout);
+  fflush(stderr);
+  pid = fork();
+  if (pid < 0)
+    die("cannot start the monomorphized build", NULL);
+  if (pid == 0) {
+    setenv("AUTOMOD_MONO_STAGE", "1", 1);
+    execv("/proc/self/exe", argv);
+    _exit(127);
+  }
+  if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+    die("the monomorphized build failed", NULL);
+#else
+  (void)argc;
+  (void)argv;
+#endif
 }
 
 /* ---------- a run that changed nothing ---------- */
@@ -25452,7 +25618,12 @@ int main(int argc, char **argv) {
   } else if (!out)
     out = AUTO_DIR;
   nroot = normpath(root);
-  if (!strcmp(cmd, "hub") && !*nroot && g_cpp != CPP_CC && !getenv("AUTOMOD_NO_RUN_CACHE")) {
+  if (getenv("AUTOMOD_MONO_STAGE")) {
+    g_mono_run = 1;
+    g_mono = 0;
+  }
+  if (!strcmp(cmd, "hub") && !*nroot && g_cpp != CPP_CC && !getenv("AUTOMOD_NO_RUN_CACHE") &&
+      !getenv("AUTOMOD_MONO_STAGE")) {
     int ok = 0;
     g_rc_key = rc_key(argc, argv, out, &ok);
     if (ok && rc_valid(g_rc_key)) {
@@ -25521,7 +25692,11 @@ int main(int argc, char **argv) {
         }
     }
 #if !defined(_WIN32)
-    types_pass(AUTO_DIR);
+    if (getenv("AUTOMOD_MONO_STAGE") && !getenv("AUTOMOD_NO_TYPES_PASS") && types_pass_ready()) {
+      /* the builtin run in the same command has done the types pass: its rows and tuples are this build's */
+      g_tuples_path = xstrdup(TYPES_TUPLES);
+    } else
+      types_pass(AUTO_DIR);
 #endif
     {
       Buf ud = {0};
@@ -25537,6 +25712,8 @@ int main(int argc, char **argv) {
       free(ms[k].rtok);
       ms[k].rtok = NULL;
     }
+    if (g_mono_run && !g_infer)
+      mono_rewrite_instances(ms, n);
     free(gd);
   } else
     reject_templates(ms, n);
@@ -25569,9 +25746,14 @@ int main(int argc, char **argv) {
               "automod: note: gen would skip %s (own header or no exports)\n",
               ms[0].path);
   } else if (!strcmp(cmd, "hub")) {
-    run_hub(ms, n, out, AUTO_DIR);
+    if (g_mono_run && !g_infer)
+      run_hub(ms, n, MONO_DIR "/mod.h", MONO_DIR);
+    else
+      run_hub(ms, n, out, AUTO_DIR);
+    if (g_mono_run)
+      mono_stage_finish(ms, n);
     if (g_mono)
-      mono_build(ms, n, out);
+      mono_spawn(argc, argv);
   } else if (!strcmp(cmd, "gen")) {
     Buf d = {0};
     for (k = 0; k < n; k++) {

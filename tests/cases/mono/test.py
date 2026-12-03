@@ -23,11 +23,14 @@ FILES = ('vec.c', 'use0.c', 'use1.c', 'use2.c', 'app.c')
 
 
 def fixtures(q):
+    # vec_op1 calls vec_op0 in the template's body: a call inside an instance, resolved per instance
     q.write('types.h', 'typedef int ty0;\ntypedef double ty1;\ntypedef char ty2;\n')
     q.write('vec.c', '#define module vec\n#include "mod.h"\n#include "types.h"\n'
             'struct vec(t) { t items[8]; int len; };\n' +
-            ''.join(f'int vec_op{i}(t)(struct vec(t) *v, t x) {{ return (int)x + {i} + v->len; }}\n'
-                    for i in range(OPS)))
+            ''.join(f'int vec_op{i}(t)(struct vec(t) *v, t x) {{ {body} }}\n'
+                    for i, body in enumerate(
+                        'return vec_op0_(v, x) + 1;' if i == 1 else f'return (int)x + {i} + v->len;'
+                        for i in range(OPS))))
     for k in range(3):
         body = ''.join(f'int use{k}_{i}(void) {{ vec(ty{k}) a = {{{{0}}, 0}}; return vec_op{i}_(&a, (ty{k})1); }}\n'
                        for i in range(OPS))
@@ -65,8 +68,10 @@ def build_and_run(q, conf_extra, flags, build_dir, files=FILES, prog='app'):
                 fn = m.group(1)
             elif fn and 'call' in line:
                 t = re.search(r'<([^>]*)>', line)
-                if t:
-                    edges.add((fn, re.sub(r'\+0x[0-9a-f]+', '', t.group(1))))
+                # a call whose target is still a relocation shows its own function and an offset: the relocation
+                # line below names the target, so only a target without an offset is a call to a named function
+                if t and '+0x' not in t.group(1):
+                    edges.add((fn, t.group(1)))
             elif fn and 'R_X86_64_PLT32' in line:
                 edges.add((fn, line.split()[-1].split('-0x')[0]))
     return out, edges, objs
