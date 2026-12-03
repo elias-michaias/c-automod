@@ -2401,6 +2401,8 @@ static void emit_one(TV *out, Tok t, int paste, const HSet *hs) {
 }
 
 static void expand_all(Pp *pp, const Tok *in, size_t n, TV *out);
+static int canon_has(Pp *pp, const char *kind, size_t klen, const Tok *a, size_t an);
+static Tok numtok(const char *v, const Tok *at);
 static Macro g_builtin_mark; /* the hide-set mark of a __LINE__ or __FILE__ that expanded: it isn't a source token */
 static int rn_stop_macro(const Tok *t);
 static const char *rn_call_name;
@@ -2537,7 +2539,12 @@ static void expand_all(Pp *pp, const Tok *in, size_t n, TV *out) {
           TVPUSH(out, t);
           continue;
         }
-        subst(pp, m, args, &t, hs_add(hs_inter(t.hs, rp.hs), m), &rep);
+        if (pp->canon && ntot == 1 && !strncmp(m->name, "__has_", 6)) {
+          Tok r = numtok(canon_has(pp, m->name + 6, strlen(m->name) - 6, args[0].v, args[0].n) ? "1" : "0", &t);
+          r.hs = hs_add(t.hs, m);
+          TVPUSH(&rep, r);
+        } else
+          subst(pp, m, args, &t, hs_add(hs_inter(t.hs, rp.hs), m), &rep);
         free_tvs(args, ntot ? ntot : 1);
       }
       if (rep.n) {
@@ -2733,9 +2740,9 @@ static int eval_cond(Pp *pp, const Tok *dt, size_t dn) {
   size_t i;
   for (i = 0; i < dn; i++) {
     if (pp->canon && dt[i].kind == T_ID && !strncmp(dt[i].s, "__has_", 6) && i + 1 < dn && isp(&dt[i + 1], "(")) {
-      /* __has_include(<h>) and the feature tests: the header tests are answered by the directories, the others 0 */
+      /* __has_include(<h>) and the feature tests, answered before the expansion of the tokens */
       size_t j = i + 2, d = 1, a = i + 2;
-      int val = 0;
+      int val;
       while (j < dn && d > 0) {
         if (isp(&dt[j], "("))
           d++;
@@ -2744,8 +2751,7 @@ static int eval_cond(Pp *pp, const Tok *dt, size_t dn) {
         if (d > 0)
           j++;
       }
-      if (!strncmp(dt[i].s, "__has_include", 13) && j > a)
-        val = pp_has_include(pp, dt + a, j - a);
+      val = j < dn ? canon_has(pp, dt[i].s + 6, dt[i].len - 6, dt + a, j - a) : 0;
       TVPUSH(&in, numtok(val ? "1" : "0", &dt[i]));
       i = j;
       continue;
@@ -2836,6 +2842,24 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
 static Tok *lex_file(const char *path, const char *src, size_t len, size_t *cnt);
 static void push_marker(TV *o, const char *text);
 
+/* the canonical mode's -I directories (searched before the profile's) and -D macros, NAME or NAME=VALUE */
+static const char **g_cpp_incs;
+static size_t g_cpp_ninc;
+static const char **g_cpp_defs;
+static size_t g_cpp_ndef;
+
+/* the directory at index i of the search for a system header: the -I directories, then the profile's; NULL past the end */
+static const char *sysdir_at(size_t i) {
+  size_t k;
+  if (i < g_cpp_ninc)
+    return g_cpp_incs[i];
+  i -= g_cpp_ninc;
+  for (k = 0; automod_sysdirs[k]; k++)
+    if (k == i)
+      return automod_sysdirs[k];
+  return NULL;
+}
+
 /* the name of an angle include, <name>, from its tokens: the text between < and > */
 static char *pp_angle_name(const Tok *dt, size_t dn) {
   Buf b = {0};
@@ -2850,7 +2874,7 @@ static char *pp_angle_name(const Tok *dt, size_t dn) {
 static void pp_sysinclude(Pp *pp, const Tok *dt, size_t dn, size_t from, int depth) {
   char *nm = pp_angle_name(dt, dn);
   size_t i;
-  for (i = from; automod_sysdirs[i]; i++) {
+  for (i = from; sysdir_at(i); i++) {
     Buf pb = {0};
     size_t len = 0, cnt = 0;
     char *src;
@@ -2859,7 +2883,7 @@ static void pp_sysinclude(Pp *pp, const Tok *dt, size_t dn, size_t from, int dep
     const char *saved;
     int savedidx, dl;
     Buf mk = {0};
-    bfmt(&pb, "%s/%s", automod_sysdirs[i], nm);
+    bfmt(&pb, "%s/%s", sysdir_at(i), nm);
     src = slurp(pb.p, &len);
     if (!src) {
       free(pb.p);
@@ -2898,10 +2922,10 @@ static int pp_has_include(Pp *pp, const Tok *dt, size_t dn) {
     return 0;
   if (isp(&dt[0], "<")) {
     nm = pp_angle_name(dt, dn);
-    for (i = 0; automod_sysdirs[i]; i++) {
+    for (i = 0; sysdir_at(i); i++) {
       Buf pb = {0};
       int ok;
-      bfmt(&pb, "%s/%s", automod_sysdirs[i], nm);
+      bfmt(&pb, "%s/%s", sysdir_at(i), nm);
       ok = access(pb.p, F_OK) == 0;
       free(pb.p);
       if (ok) {
@@ -2913,25 +2937,47 @@ static int pp_has_include(Pp *pp, const Tok *dt, size_t dn) {
     return 0;
   }
   if (dt[0].kind == T_STR && dt[0].len >= 2) {
-    Buf pb = {0};
     char *q = xstrndup(dt[0].s + 1, dt[0].len - 2);
+    char *path;
     int ok = 0;
     if (pp->cur) {
       char *d = dirof(pp->cur);
-      bfmt(&pb, "%s/%s", d, q);
-      ok = access(pb.p, F_OK) == 0;
+      path = join(d, q);
+      ok = access(path, F_OK) == 0;
       free(d);
-      free(pb.p);
-      pb.p = NULL;
+      free(path);
     }
     if (!ok && pp->incdir) {
-      bfmt(&pb, "%s/%s", pp->incdir, q);
-      ok = access(pb.p, F_OK) == 0;
-      free(pb.p);
+      path = join(pp->incdir, q);
+      ok = access(path, F_OK) == 0;
+      free(path);
+    }
+    for (i = 0; !ok && pp->canon && sysdir_at(i); i++) {
+      path = join(sysdir_at(i), q);
+      ok = access(path, F_OK) == 0;
+      free(path);
     }
     free(q);
     return ok;
   }
+  return 0;
+}
+
+/* the value of a __has_ test in canonical output: kind is the name after __has_ (include, attribute, builtin, ...), a its
+ * argument's tokens. A header test asks the directories; the others are gcc 16's answers in automod_has_true */
+static int canon_has(Pp *pp, const char *kind, size_t klen, const Tok *a, size_t an) {
+  char key[256];
+  size_t i;
+  if (an == 0)
+    return 0;
+  if ((klen == 7 && !memcmp(kind, "include", 7)) || (klen == 12 && !memcmp(kind, "include_next", 12)))
+    return pp_has_include(pp, a, an);
+  if (an != 1 || a[0].kind != T_ID || klen + a[0].len + 2 > sizeof key)
+    return 0;
+  snprintf(key, sizeof key, "%.*s %.*s", (int)klen, kind, (int)a[0].len, a[0].s);
+  for (i = 0; automod_has_true[i]; i++)
+    if (!strcmp(automod_has_true[i], key))
+      return 1;
   return 0;
 }
 
@@ -2995,6 +3041,14 @@ static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
     free(path);
     path = join(pp->incdir, name);
     src = slurp(path, &len);
+  }
+  if (!src && pp->canon) {
+    size_t i;
+    for (i = 0; !src && sysdir_at(i); i++) {
+      free(path);
+      path = join(sysdir_at(i), name);
+      src = slurp(path, &len);
+    }
   }
   if (!src)
     return;
@@ -3060,7 +3114,7 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
       while (p < e && (*p == ' ' || *p == '\t'))
         p++;
       w = p;
-      while (p < e && isalpha((unsigned char)*p))
+      while (p < e && (isalnum((unsigned char)*p) || *p == '_'))
         p++;
       wl = (size_t)(p - w);
       dt = lex(p, (size_t)(e - p), &dn);
@@ -18856,6 +18910,15 @@ static void analysis_input(const char *text, size_t len, const char *cpath, cons
     size_t k;
     for (k = 0; automod_profile[k]; k++)
       pp_define_line(pp, automod_profile[k]);
+    for (k = 0; k < g_cpp_ndef; k++) {
+      const char *eq = strchr(g_cpp_defs[k], '=');
+      if (eq) {
+        char *nm = xstrndup(g_cpp_defs[k], (size_t)(eq - g_cpp_defs[k]));
+        define_text(pp, nm, eq + 1);
+        free(nm);
+      } else
+        define_text(pp, g_cpp_defs[k], "1");
+    }
     pp->canon = 1;
   } else {
     define_text(pp, "__STDC__", "1");
@@ -23383,7 +23446,8 @@ static void print_usage(FILE *f) {
       "       automod print file.c\n"
       "       automod link  [-r root] [-e ext] entry.c files...\n"
       "       automod lsp   [-o mod.h] [files...]\n"
-      "       automod rename -o outdir PREFIX files...\n",
+      "       automod rename -o outdir PREFIX files...\n"
+      "       automod cpp   [-I dir] [-D name[=value]] file.c\n",
       f);
 }
 
@@ -27961,17 +28025,39 @@ static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "types"))
     return ta_run(argv[2], stdout, 0);
-  if (argc == 3 && !strcmp(argv[1], "cpp")) {
-    /* the local preprocessor's canonical output for a file: the profile's macros, and the system headers read in full */
-    size_t len = 0;
-    g_canon_cpp = 1;
-    char *text = slurp(argv[2], &len);
+  if (argc >= 3 && !strcmp(argv[1], "cpp")) {
+    /* the local preprocessor's canonical output for a file: the profile's macros, the -D macros, and the system headers
+     * read in full, with the -I directories searched before the system's */
+    size_t len = 0, i;
+    char *text;
     Buf o = {0};
+    g_canon_cpp = 1;
+    for (i = 2; i < (size_t)argc - 1; i++) {
+      char opt = argv[i][0] == '-' ? argv[i][1] : 0;
+      const char *v = argv[i] + 2;
+      if (opt != 'I' && opt != 'D')
+        continue;
+      if (!*v) {
+        if (++i >= (size_t)argc - 1) {
+          fprintf(stderr, "usage: automod cpp [-I DIR] [-D NAME[=VALUE]] FILE\n");
+          return 2;
+        }
+        v = argv[i];
+      }
+      if (opt == 'I') {
+        g_cpp_incs = xrealloc(g_cpp_incs, (g_cpp_ninc + 1) * sizeof *g_cpp_incs);
+        g_cpp_incs[g_cpp_ninc++] = v;
+      } else {
+        g_cpp_defs = xrealloc(g_cpp_defs, (g_cpp_ndef + 1) * sizeof *g_cpp_defs);
+        g_cpp_defs[g_cpp_ndef++] = v;
+      }
+    }
+    text = slurp(argv[argc - 1], &len);
     if (!text) {
-      fprintf(stderr, "automod: cannot read %s\n", argv[2]);
+      fprintf(stderr, "automod: cannot read %s\n", argv[argc - 1]);
       return 1;
     }
-    analysis_input(text, len, argv[2], dirof(argv[2]), dirof(argv[2]), &o);
+    analysis_input(text, len, argv[argc - 1], dirof(argv[argc - 1]), dirof(argv[argc - 1]), &o);
     fwrite(o.p, 1, o.n, stdout);
     return 0;
   }
