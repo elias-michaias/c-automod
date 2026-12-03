@@ -24571,51 +24571,66 @@ static char *mono_norm(const char *t) {
   return b.p;
 }
 
-/* the candidate of callee's operation whose dispatch types the argument types select, or NULL with why */
-static char *mono_pick(const Mod *ms, size_t n, const char *callee, char **argty, size_t nargs, const char **why) {
-  size_t t, j, k, p;
-  char opn[256];
-  size_t cl = strlen(callee);
-  const Op *op = NULL;
-  const char *tmpl = NULL;
-  if (cl < 2 || cl >= sizeof opn)
-    return NULL;
-  memcpy(opn, callee, cl - 1);
-  opn[cl - 1] = 0;
-  for (t = 0; t < n && !op; t++)
+/* One dispatch operation's candidates: each candidate instance's function and its dispatch types, in module order. */
+typedef struct {
+  char *fn;
+  char **ty;
+  int *ptr;
+} MonoCand;
+typedef struct {
+  char *opn, *tmpl;
+  const Op *op;
+  MonoCand *c;
+  size_t nc, cc;
+} MonoOp;
+static MonoOp *mono_ops;
+static size_t mono_nops, mono_cops;
+
+/* the operation's table, built on its first call: each candidate's types are read once, not once per call */
+static MonoOp *mono_op_table(const Mod *ms, size_t n, const char *opn, const char **why) {
+  size_t t, j, k, p, i;
+  MonoOp *mo = NULL;
+  for (i = 0; i < mono_nops && !mo; i++)
+    if (!strcmp(mono_ops[i].opn, opn))
+      mo = &mono_ops[i];
+  if (mo)
+    return mo;
+  {
+    MonoOp fresh;
+    memset(&fresh, 0, sizeof fresh);
+    fresh.opn = xstrdup(opn);
+    PUSH(mono_ops, mono_nops, mono_cops, fresh);
+    mo = &mono_ops[mono_nops - 1];
+  }
+  for (t = 0; t < n && !mo->op; t++)
     if (ms[t].is_inst && ms[t].tmpl)
-      for (j = 0; j < ms[t].nops && !op; j++)
+      for (j = 0; j < ms[t].nops && !mo->op; j++)
         if (!strcmp(ms[t].ops[j].name, opn)) {
-          op = &ms[t].ops[j];
-          tmpl = ms[t].tmpl;
+          mo->op = &ms[t].ops[j];
+          mo->tmpl = xstrdup(ms[t].tmpl);
         }
-  if (!op) {
+  if (!mo->op) {
     *why = "not a dispatch operation";
-    return NULL;
+    return mo;
   }
-  if (op->nundis || op->arity == 0 || op->ndpos == 0) {
+  if (mo->op->nundis || mo->op->arity == 0 || mo->op->ndpos == 0) {
     *why = "the monomorphized build can't select it: it has explicit arguments or no dispatched one";
-    return NULL;
+    return mo;
   }
-  for (p = 0; p < op->ndpos; p++)
-    if ((size_t)op->dpos[p] >= nargs) {
-      *why = "the call has fewer arguments than the operation dispatches on";
-      return NULL;
-    }
   for (k = 0; k < n; k++) {
     Buf fnb = {0};
     char **tyv;
     int *ptrv;
     size_t set = 0;
-    int ok = 1, match = 1;
-    if (!ms[k].is_inst || !ms[k].tmpl || strcmp(ms[k].tmpl, tmpl))
+    int ok = 1;
+    if (!ms[k].is_inst || !ms[k].tmpl || strcmp(ms[k].tmpl, mo->tmpl))
       continue;
-    bfmt(&fnb, "%s_%s", ms[k].modname, opn + strlen(tmpl) + 1);
-    tyv = xrealloc(NULL, op->ndpos * sizeof *tyv);
-    ptrv = xrealloc(NULL, op->ndpos * sizeof *ptrv);
-    for (p = 0; p < op->ndpos && ok; p++) {
+    bfmt(&fnb, "%s_%s", ms[k].modname, opn + strlen(mo->tmpl) + 1);
+    tyv = xrealloc(NULL, mo->op->ndpos * sizeof *tyv);
+    ptrv = xrealloc(NULL, mo->op->ndpos * sizeof *ptrv);
+    for (p = 0; p < mo->op->ndpos && ok; p++) {
       int isptr = 0;
-      char *base = dispatch_type(&ms[k], fnb.p, (size_t)op->dpos[p], &isptr);
+      char *base = dispatch_type(&ms[k], fnb.p, (size_t)mo->op->dpos[p], &isptr);
       if (!base)
         ok = 0;
       else {
@@ -24624,18 +24639,55 @@ static char *mono_pick(const Mod *ms, size_t n, const char *callee, char **argty
         set++;
       }
     }
-    for (p = 0; p < op->ndpos && ok && match; p++) {
-      char *a = mono_norm(argty[op->dpos[p]]);
-      match = !strcmp(a, tyv[p]) || (ptrv[p] && !strncmp(a, "const ", 6) && !strcmp(a + 6, tyv[p]));
+    if (ok) {
+      MonoCand mc;
+      mc.fn = fnb.p;
+      mc.ty = tyv;
+      mc.ptr = ptrv;
+      PUSH(mo->c, mo->nc, mo->cc, mc);
+    } else {
+      for (p = 0; p < set; p++)
+        free(tyv[p]);
+      free(tyv);
+      free(ptrv);
+      free(fnb.p);
+    }
+  }
+  return mo;
+}
+
+/* the candidate of callee's operation whose dispatch types the argument types select, or NULL with why */
+static char *mono_pick(const Mod *ms, size_t n, const char *callee, char **argty, size_t nargs, const char **why) {
+  size_t k, p;
+  char opn[256];
+  size_t cl = strlen(callee);
+  MonoOp *mo;
+  if (cl < 2 || cl >= sizeof opn)
+    return NULL;
+  memcpy(opn, callee, cl - 1);
+  opn[cl - 1] = 0;
+  mo = mono_op_table(ms, n, opn, why);
+  if (!mo->op)
+    return NULL;
+  if (mo->op->nundis || mo->op->arity == 0 || mo->op->ndpos == 0) {
+    *why = "the monomorphized build can't select it: it has explicit arguments or no dispatched one";
+    return NULL;
+  }
+  for (p = 0; p < mo->op->ndpos; p++)
+    if ((size_t)mo->op->dpos[p] >= nargs) {
+      *why = "the call has fewer arguments than the operation dispatches on";
+      return NULL;
+    }
+  for (k = 0; k < mo->nc; k++) {
+    int match = 1;
+    for (p = 0; p < mo->op->ndpos && match; p++) {
+      char *a = mono_norm(argty[mo->op->dpos[p]]);
+      const char *want = mo->c[k].ty[p];
+      match = !strcmp(a, want) || (mo->c[k].ptr[p] && !strncmp(a, "const ", 6) && !strcmp(a + 6, want));
       free(a);
     }
-    for (p = 0; p < set; p++)
-      free(tyv[p]);
-    free(tyv);
-    free(ptrv);
-    if (ok && match)
-      return fnb.p;
-    free(fnb.p);
+    if (match)
+      return xstrdup(mo->c[k].fn);
   }
   *why = "no instance takes these argument types";
   return NULL;
