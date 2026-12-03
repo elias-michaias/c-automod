@@ -448,7 +448,15 @@ Macros are expanded by a built-in preprocessor (`--cpp=local`), which reads your
 
 ### Statement expressions
 
-A statement expression that stands alone as a statement, `({ BODY });`, is written in the unit as the block `{ BODY }`, and a `__extension__` before it goes too. Nested ones in the body are handled the same way. The line count stays the same. A file with one gets a unit, as a file with `auto` does. Other positions, such as an initializer, a return, or an argument, are not lowered yet and stay as written.
+A statement expression in a module's file is lowered in the unit, where its value's use is plain C:
+
+- `({ BODY });` stands alone as a statement: the block `{ BODY }`.
+- `T x = ({ BODY });` is a declaration `T x;` and a block that assigns `x` from the block's last statement. The declared type is the one written, so the lowering doesn't need the analyzer. Wrapping parentheses, as in `(({ ... }))`, are allowed.
+- `return ({ BODY });` is a block whose last statement is returned.
+
+A statement after an `if`, `while`, `for`, or `switch` head counts as a statement, and nested statement expressions in a body are lowered the same way. A `__extension__` before one goes too. The line count stays the same, and a file with one gets a unit, as a file with `auto` does.
+
+Not lowered yet, so they stay as written: an assignment or argument position, a `static` or `const` declaration, a declaration whose value is a block that ends in a declaration or a block, and any use in a macro's definition. Units with those still contain GNU syntax.
 
 ## Appendix: c11 and strict C99
 

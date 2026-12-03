@@ -5776,19 +5776,279 @@ static int text_has_stmt_expr(const char *s, size_t n) {
   return 0;
 }
 
-/* A statement expression that stands alone as a statement, ({ BODY });, is the block { BODY }: its value is unused, so
- * the '(', the ')' and the ';' go, and a __extension__ before it goes too. The body is lowered the same way, so a
- * statement expression in it is handled as well. Nothing else changes: the newlines a removed piece spans are kept, so
- * every line keeps its number. A statement expression anywhere else, and one in a macro's definition, stays as written. */
-static void lower_stmt_exprs(const char *s, size_t n, Buf *o) {
-  char *drop = calloc(n ? n : 1, 1);
-  size_t i = 0, ext_s = 0, ext_e = 0;
-  int stmt = 1, ext_ok = 0;
+/* A token of s[a..b): a word (an identifier or a number) as 'w', and any other character as itself */
+typedef struct {
+  size_t a, b;
+  char k;
+} LwTok;
+
+static LwTok *lw_toks(const char *s, size_t a, size_t b, size_t *nout) {
+  LwTok *t = NULL;
+  size_t n = 0, c = 0, i = a;
+  while (i < b) {
+    LwTok x;
+    if (isspace((unsigned char)s[i])) {
+      i++;
+      continue;
+    }
+    x.a = i;
+    if (isalnum((unsigned char)s[i]) || s[i] == '_') {
+      while (i < b && (isalnum((unsigned char)s[i]) || s[i] == '_'))
+        i++;
+      x.k = 'w';
+    } else {
+      x.k = s[i];
+      i++;
+    }
+    x.b = i;
+    PUSH(t, n, c, x);
+  }
+  *nout = n;
+  return t;
+}
+
+static int lw_is(const char *s, const LwTok *t, const char *w) {
+  size_t n = strlen(w);
+  return t->k == 'w' && t->b - t->a == n && !memcmp(s + t->a, w, n);
+}
+
+static int lw_in(const char *s, const LwTok *t, const char *const *set) {
+  size_t i;
+  for (i = 0; set[i]; i++)
+    if (lw_is(s, t, set[i]))
+      return 1;
+  return 0;
+}
+
+/* words that can't be in a declarator's head: qualifiers and storage classes, and the statement keywords */
+static const char *const lw_reserved[] = {
+    "const",  "volatile", "static", "extern", "register", "auto",  "typedef", "inline", "restrict", "_Thread_local",
+    "__thread", "_Atomic", "__auto_type", "return", "goto", "if", "else", "for", "while", "do", "switch", "case",
+    "default", "break", "continue", "sizeof", NULL};
+
+/* the words that start a declaration of a type (a statement that starts with one is a declaration, not an expression) */
+static const char *const lw_types[] = {
+    "void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "_Bool", "_Complex", "struct",
+    "union", "enum", "const", "volatile", "static", "extern", "register", "auto", "typedef", "inline", NULL};
+
+/* a declarator's head, [type words] [*] name, from the tokens of s[a..b): 1, and the name's start in *name */
+static int lw_decl_head(const char *s, size_t a, size_t b, size_t *name) {
+  size_t n = 0, i;
+  LwTok *t = lw_toks(s, a, b, &n);
+  int ok = n >= 2 && t[0].k == 'w' && t[n - 1].k == 'w' && (t[n - 2].k == 'w' || t[n - 2].k == '*');
+  for (i = 0; ok && i < n; i++) {
+    if (t[i].k != 'w' && t[i].k != '*')
+      ok = 0;
+    else if (t[i].k == 'w' && lw_in(s, &t[i], lw_reserved))
+      ok = 0;
+  }
+  if (ok)
+    *name = t[n - 1].a;
+  free(t);
+  return ok;
+}
+
+/* whether the statement s[a..b) is an expression statement that the lowering can make an assignment: it isn't a
+ * declaration, nor a statement keyword or a parenthesized or braced one */
+static int lw_expr_stmt(const char *s, size_t a, size_t b) {
+  size_t n = 0, m = 0, i;
+  LwTok *t = lw_toks(s, a, b, &n);
+  int ok = n > 0;
+  if (ok) {
+    if (t[0].k == '(' || t[0].k == '{' || t[0].k == '"' || t[0].k == '\'')
+      ok = 0;
+    else if (t[0].k == 'w' && (lw_in(s, &t[0], lw_reserved) || lw_is(s, &t[0], "else")))
+      ok = 0;
+    else if (t[0].k == 'w' && lw_in(s, &t[0], lw_types))
+      ok = 0;
+  }
+  if (ok) {
+    while (m < n && t[m].k != '=')
+      m++;
+    if (m >= 2) {
+      for (i = 0; i < m; i++)
+        if (t[i].k != 'w' && t[i].k != '*')
+          break;
+      if (i == m && t[m - 1].k == 'w' && t[m - 2].k == 'w')
+        ok = 0;
+    }
+  }
+  free(t);
+  return ok;
+}
+
+/* the last statement of the block from its '{' at q to its '}' at c: 1 when the block's last thing is a ';' ending a
+ * statement at its top level, with the statement's start in *ls and its ';' in *le */
+static int lw_last_stmt(const char *s, size_t n, size_t q, size_t c, size_t *ls, size_t *le) {
+  size_t k = q + 1, b, cs = 0, cl = 0;
+  int have = 0, db = 0, dp = 0;
+  b = lw_ws(s, n, k);
+  while (k < c) {
+    k = lw_ws(s, n, k);
+    if (k >= c)
+      break;
+    if (s[k] == '"' || s[k] == '\'') {
+      k = lw_lit(s, n, k);
+      continue;
+    }
+    if (s[k] == '(')
+      dp++;
+    else if (s[k] == ')')
+      dp--;
+    else if (s[k] == '{')
+      db++;
+    else if (s[k] == '}') {
+      if (--db == 0 && dp == 0)
+        b = lw_ws(s, n, k + 1);
+    } else if (s[k] == ';' && db == 0 && dp == 0) {
+      cs = b;
+      cl = k;
+      have = 1;
+      b = lw_ws(s, n, k + 1);
+    }
+    k++;
+  }
+  if (!have || lw_ws(s, n, cl + 1) != c)
+    return 0;
+  *ls = cs;
+  *le = cl;
+  return 1;
+}
+
+typedef struct {
+  size_t a, b;
+  char *r;
+} LwEdit;
+
+/* the lowering's state: its edits, and a stack of the open parentheses, each flagged when it's the head of an if, while,
+ * for or switch (its ')' ends the head, and the statement after it starts there) */
+typedef struct {
+  LwEdit *ed;
+  size_t ne, ce;
+  char *ps;
+  size_t np, cp;
+} LwState;
+
+static void lw_edit(LwState *w, size_t a, size_t b, const char *r) {
+  LwEdit x;
+  x.a = a;
+  x.b = b;
+  x.r = xstrdup(r);
+  PUSH(w->ed, w->ne, w->ce, x);
+}
+
+static void lw_push(LwState *w, char flag, size_t times) {
   size_t k;
-  if (!drop)
-    die("out of memory", NULL);
+  for (k = 0; k < times; k++)
+    PUSH(w->ps, w->np, w->cp, flag);
+}
+
+/* the parentheses around a statement expression at i: the count, its '{' in *q, its '}' in *c, and the ';' after its
+ * wrapping in *sc. The count is 0 when there's no statement expression there. */
+static size_t lw_wrap(const char *s, size_t n, size_t i, size_t *q, size_t *c, size_t *sc) {
+  size_t cnt = 0, k = i, r, j;
+  while (k < n && s[k] == '(') {
+    cnt++;
+    k = lw_ws(s, n, k + 1);
+  }
+  if (!cnt || k >= n || s[k] != '{')
+    return 0;
+  *q = k;
+  *c = lw_close(s, n, k);
+  if (*c >= n)
+    return 0;
+  r = *c + 1;
+  for (j = 0; j < cnt; j++) {
+    r = lw_ws(s, n, r);
+    if (r >= n || s[r] != ')')
+      return 0;
+    r++;
+  }
+  *sc = lw_ws(s, n, r);
+  if (*sc >= n || s[*sc] != ';')
+    return 0;
+  return cnt;
+}
+
+/* ({ BODY }); that stands alone: the wrapping goes, and the block stays */
+static size_t lw_try_stmt(const char *s, size_t n, size_t i, int ext_ok, size_t ext_s, size_t ext_e, LwState *w) {
+  size_t q = 0, c = 0, sc = 0, cnt = lw_wrap(s, n, i, &q, &c, &sc);
+  if (!cnt)
+    return 0;
+  if (ext_ok)
+    lw_edit(w, ext_s, ext_e, "");
+  lw_edit(w, i, q, "");
+  lw_edit(w, c + 1, sc + 1, "");
+  lw_push(w, 0, cnt);
+  return q;
+}
+
+/* return ({ BODY }); where the block's last statement is an expression: the block, whose last statement returns */
+static size_t lw_try_return(const char *s, size_t n, size_t i, size_t j, LwState *w) {
+  size_t q = 0, c = 0, sc = 0, ls = 0, le = 0, k = lw_ws(s, n, j), cnt;
+  if (k >= n || s[k] != '(')
+    return 0;
+  cnt = lw_wrap(s, n, k, &q, &c, &sc);
+  if (!cnt || !lw_last_stmt(s, n, q, c, &ls, &le) || !lw_expr_stmt(s, ls, le))
+    return 0;
+  lw_edit(w, i, j, "");
+  lw_edit(w, k, q, "");
+  lw_edit(w, ls, ls, "return ");
+  lw_edit(w, c + 1, sc + 1, "");
+  lw_push(w, 0, cnt);
+  return q;
+}
+
+/* T x = ({ BODY }); where T x is a declaration and the block's last statement is an expression: the declaration is
+ * T x; and the block assigns the last statement's value to x. Returns the '{', or 0. */
+static size_t lw_try_init(const char *s, size_t n, size_t a, size_t eq, LwState *w) {
+  size_t name = 0, k, q = 0, c = 0, sc = 0, ls = 0, le = 0, nend, cnt;
+  char *ins;
+  if (!lw_decl_head(s, a, eq, &name))
+    return 0;
+  k = lw_ws(s, n, eq + 1);
+  if (k + 13 <= n && !memcmp(s + k, "__extension__", 13))
+    k = lw_ws(s, n, k + 13);
+  if (k >= n || s[k] != '(')
+    return 0;
+  cnt = lw_wrap(s, n, k, &q, &c, &sc);
+  if (!cnt || !lw_last_stmt(s, n, q, c, &ls, &le) || !lw_expr_stmt(s, ls, le))
+    return 0;
+  nend = name;
+  while (nend < eq && (isalnum((unsigned char)s[nend]) || s[nend] == '_'))
+    nend++;
+  ins = xrealloc(NULL, nend - name + 4);
+  memcpy(ins, s + name, nend - name);
+  memcpy(ins + nend - name, " = ", 4);
+  lw_edit(w, eq, q, "; ");
+  lw_edit(w, ls, ls, ins);
+  lw_edit(w, c + 1, sc + 1, "");
+  lw_push(w, 0, cnt);
+  free(ins);
+  return q;
+}
+
+static int lw_edit_cmp(const void *x, const void *y) {
+  const LwEdit *p = x, *q = y;
+  if (p->a != q->a)
+    return p->a < q->a ? -1 : 1;
+  return p->b < q->b ? -1 : p->b > q->b;
+}
+
+/* The statement expressions of a module's text, lowered where the value's use is plain C:
+ *   ({ BODY });            the block { BODY }, the value unused
+ *   T x = ({ BODY });      T x; and a block that assigns x from the block's last statement
+ *   return ({ BODY });     a block whose last statement is returned
+ * BODY's own statement expressions are lowered the same way, and a statement after an if, while, for or switch head
+ * counts as a statement. A statement expression anywhere else, and one in a macro's definition, stays as written. The
+ * removed pieces keep their newlines, so every line keeps its number. */
+static void lower_stmt_exprs(const char *s, size_t n, Buf *o) {
+  LwState w;
+  size_t i = 0, st = 0, k, pos = 0, kw_end = 0;
+  int stmt = 1, depth = 0, ext_ok = 0;
+  size_t ext_s = 0, ext_e = 0;
+  memset(&w, 0, sizeof w);
   while (i < n) {
-    size_t j;
     i = lw_ws(s, n, i);
     if (i >= n)
       break;
@@ -5799,33 +6059,63 @@ static void lower_stmt_exprs(const char *s, size_t n, Buf *o) {
       continue;
     }
     if (isalnum((unsigned char)s[i]) || s[i] == '_') {
-      j = i;
+      size_t j = i, q;
       while (j < n && (isalnum((unsigned char)s[j]) || s[j] == '_'))
         j++;
       if (j - i == 13 && !memcmp(s + i, "__extension__", 13) && stmt) {
         ext_ok = 1;
         ext_s = i;
         ext_e = j;
-      } else {
-        ext_ok = 0;
-        stmt = (j - i == 4 && !memcmp(s + i, "else", 4)) || (j - i == 2 && !memcmp(s + i, "do", 2));
+        i = j;
+        continue;
       }
+      if (j - i == 6 && !memcmp(s + i, "return", 6) && stmt && (q = lw_try_return(s, n, i, j, &w)) != 0) {
+        i = q;
+        stmt = 1;
+        ext_ok = 0;
+        continue;
+      }
+      stmt = (j - i == 4 && !memcmp(s + i, "else", 4)) || (j - i == 2 && !memcmp(s + i, "do", 2));
+      if (stmt)
+        st = j;
+      if ((j - i == 2 && !memcmp(s + i, "if", 2)) || (j - i == 5 && !memcmp(s + i, "while", 5)) ||
+          (j - i == 3 && !memcmp(s + i, "for", 3)) || (j - i == 6 && !memcmp(s + i, "switch", 6)))
+        kw_end = j;
+      ext_ok = 0;
       i = j;
       continue;
     }
     if (s[i] == '(') {
-      size_t q = lw_ws(s, n, i + 1), c, r, sc;
-      if (stmt && q < n && s[q] == '{' && (c = lw_close(s, n, q)) < n && (r = lw_ws(s, n, c + 1)) < n &&
-          s[r] == ')' && (sc = lw_ws(s, n, r + 1)) < n && s[sc] == ';') {
-        if (ext_ok)
-          for (k = ext_s; k < ext_e; k++)
-            drop[k] = 1;
-        drop[i] = 1;
-        for (k = c + 1; k <= sc; k++)
-          drop[k] = 1;
+      size_t q;
+      if (stmt && (q = lw_try_stmt(s, n, i, ext_ok, ext_s, ext_e, &w)) != 0) {
+        i = q;
         stmt = 1;
         ext_ok = 0;
-        i++;
+        continue;
+      }
+      lw_push(&w, kw_end && lw_ws(s, n, kw_end) == i, 1);
+      stmt = 0;
+      ext_ok = 0;
+      i++;
+      continue;
+    }
+    if (s[i] == ')' && w.np) {
+      char head = w.ps[--w.np];
+      ext_ok = 0;
+      i++;
+      if (head) {
+        stmt = 1;
+        st = i;
+      } else
+        stmt = 0;
+      continue;
+    }
+    if (s[i] == '=' && (i + 1 >= n || s[i + 1] != '=') && (i == 0 || !strchr("=!<>+-*/%&|^", s[i - 1]))) {
+      size_t a = lw_ws(s, n, st), q;
+      if (depth > 0 && a < i && (q = lw_try_init(s, n, a, i, &w)) != 0) {
+        i = q;
+        stmt = 1;
+        ext_ok = 0;
         continue;
       }
       stmt = 0;
@@ -5833,19 +6123,42 @@ static void lower_stmt_exprs(const char *s, size_t n, Buf *o) {
       i++;
       continue;
     }
-    stmt = s[i] == '{' || s[i] == '}' || s[i] == ';';
     ext_ok = 0;
+    if (s[i] == '{') {
+      depth++;
+      stmt = 1;
+      st = i + 1;
+    } else if (s[i] == '}') {
+      depth--;
+      stmt = 1;
+      st = i + 1;
+    } else if (s[i] == ';') {
+      stmt = 1;
+      st = i + 1;
+    } else
+      stmt = 0;
     i++;
   }
-  for (k = 0; k < n; k++) {
-    if (!drop[k])
-      bputc(o, s[k]);
-    else if (s[k] == '\n')
-      bputc(o, '\n');
+  qsort(w.ed, w.ne, sizeof *w.ed, lw_edit_cmp);
+  for (k = 0; k < w.ne; k++) {
+    LwEdit *x = &w.ed[k];
+    size_t p;
+    if (x->a < pos)
+      continue;
+    bput(o, s + pos, x->a - pos);
+    bputs(o, x->r);
+    for (p = x->a; p < x->b; p++)
+      if (s[p] == '\n')
+        bputc(o, '\n');
+    pos = x->b;
   }
+  bput(o, s + pos, n - pos);
   bputc(o, 0);
   o->n--;
-  free(drop);
+  for (k = 0; k < w.ne; k++)
+    free(w.ed[k].r);
+  free(w.ed);
+  free(w.ps);
 }
 
 static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t srclen, const char *root,
