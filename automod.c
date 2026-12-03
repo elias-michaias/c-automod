@@ -24613,8 +24613,51 @@ static MonoOp *mono_op_table(const Mod *ms, size_t n, const char *opn, const cha
     *why = "not a dispatch operation";
     return mo;
   }
-  if (mo->op->nundis || mo->op->arity == 0 || mo->op->ndpos == 0) {
-    *why = "the monomorphized build can't select it: it has explicit arguments or no dispatched one";
+  if (mo->op->arity == 0 || mo->op->ndpos == 0) {
+    *why = "the monomorphized build can't select it: it has no dispatched argument";
+    return mo;
+  }
+  if (mo->op->manual) {
+    /* the copies of a manual operation are the explicit tuples: each one's function, and its parameters' types
+     * as the analyzer typed the tuple */
+    size_t g;
+    for (g = 0; g < g_nxtup; g++) {
+      MonoCand mc;
+      size_t p2;
+      int ok = 1;
+      char *fn = NULL;
+      if (strcmp(g_xtup[g].name, mo->op->name) || g_xtup[g].nargs < mo->op->nown || !g_xtup[g].ncanon)
+        continue;
+      if (tuple_instance(ms, n, mo->tmpl, mo->op, g, &fn) < 0) {
+        free(fn);
+        continue;
+      }
+      mc.fn = fn;
+      mc.ty = xrealloc(NULL, mo->op->ndpos * sizeof *mc.ty);
+      mc.ptr = xrealloc(NULL, mo->op->ndpos * sizeof *mc.ptr);
+      for (p2 = 0; p2 < mo->op->ndpos && ok; p2++) {
+        size_t at = (size_t)mo->op->dpos[p2];
+        const char *c;
+        if (at >= g_xtup[g].ncanon) {
+          ok = 0;
+          break;
+        }
+        c = g_xtup[g].canon[at];
+        if (c[strlen(c) - 1] == '*') {
+          mc.ptr[p2] = 1;
+          mc.ty[p2] = xstrdup(!strncmp(c, "const ", 6) ? c + 6 : c);
+        } else {
+          mc.ptr[p2] = 0;
+          mc.ty[p2] = xstrdup(c);
+        }
+      }
+      if (ok)
+        PUSH(mo->c, mo->nc, mo->cc, mc);
+    }
+    return mo;
+  }
+  if (mo->op->nundis) {
+    *why = "the monomorphized build can't select it: its type arguments come from elsewhere";
     return mo;
   }
   for (k = 0; k < n; k++) {
@@ -24669,8 +24712,8 @@ static char *mono_pick(const Mod *ms, size_t n, const char *callee, char **argty
   mo = mono_op_table(ms, n, opn, why);
   if (!mo->op)
     return NULL;
-  if (mo->op->nundis || mo->op->arity == 0 || mo->op->ndpos == 0) {
-    *why = "the monomorphized build can't select it: it has explicit arguments or no dispatched one";
+  if (mo->op->arity == 0 || mo->op->ndpos == 0) {
+    *why = "the monomorphized build can't select it: it has no dispatched argument";
     return NULL;
   }
   for (p = 0; p < mo->op->ndpos; p++)

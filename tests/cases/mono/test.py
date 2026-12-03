@@ -19,6 +19,7 @@ CONFIGS = [
     ('templates=source\nunity=on', 'mono templates=source+unity'),
 ]
 OPS = 5
+FILES = ('vec.c', 'use0.c', 'use1.c', 'use2.c', 'app.c')
 
 
 def fixtures(q):
@@ -42,18 +43,18 @@ def ninja_build(q, cwd, cflags):
     q.run(['ninja', '-f', f'{cwd}/automod.ninja' if cwd else 'automod.ninja'], cwd=None)
 
 
-def build_and_run(q, conf_extra, flags, build_dir):
+def build_and_run(q, conf_extra, flags, build_dir, files=FILES, prog='app'):
     """Hub, ninja, link; returns the program's output and the object files' call edges."""
     q.write('automod.conf', f'out=mod.h\nbuild=ninja\ncflags={flags}\n' + conf_extra)
-    q.hub('vec.c', 'use0.c', 'use1.c', 'use2.c', 'app.c')
+    q.hub(*files)
     ninja = q.path(build_dir, 'automod.ninja')
     q.check(ninja.is_file(), f'{build_dir}/automod.ninja should be written')
     q.run(['ninja', '-f', str(ninja)])
     text = ninja.read_text()
     objs = sorted(set(re.findall(r'^build (\S+\.o):', text, re.M)))
     q.check(objs, f'{build_dir} has no objects')
-    q.run(['cc', '-o', 'app', *objs], cwd=None)
-    out = q.output('app')
+    q.run(['cc', '-o', prog, *objs], cwd=None)
+    out = q.output(prog)
     edges = set()
     for o in objs:
         dis = subprocess.run(['objdump', '-dr', o], cwd=str(q.dir), capture_output=True, text=True).stdout
@@ -94,6 +95,12 @@ def run(p):
                 f'{label}: the call targets should match the builtin build\n'
                 f'only builtin: {sorted(ref_edges - edges)[:3]}\nonly mono: {sorted(edges - ref_edges)[:3]}')
         p.note(f'{label}: same output and call targets as the builtin build')
+    # an operation whose type arguments come from the call's function argument: the explicit tuples
+    q = harness.Project(harness.case('dispatch_infer'), 'mono-infer')
+    out, edges, objs = build_and_run(q, 'dispatch=mono\n', '-std=c99 -pedantic-errors -w -O0', '.automod/mono',
+                                     files=('option.c', 'app.c', 'run.c'), prog='demo')
+    q.check(out == '17', f'the monomorphized dispatch_infer should print 17, printed {out!r}')
+    p.note('the explicit-tuple operation (option_map_, own type argument from a function argument) prints 17')
     # a call no instance takes is refused, with its line
     q = harness.Project(None, 'mono-refused')
     fixtures(q)

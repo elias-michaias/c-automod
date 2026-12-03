@@ -172,7 +172,9 @@ The analyzer's rows give each call's argument types. A call is matched to its to
 
 The monomorphized run uses the same writers as the builtin build, in `.automod/mono/`: the unity files, the fragments, the instance sources of `templates=source`, the signatures and stamps, and the build files (`deps.mk`, `automod.ninja`, and the rest). Their sources are the copies, and the copies include what they need from the same directory. A template's unit (the file its members compile from) gets a copy with the monomorphized header.
 
-Not supported yet: a dispatch call inside a template body or in a directive, and an operation with explicit arguments or with type arguments that come from elsewhere. These are refused with an error.
+An operation whose copies are the explicit tuples (a manual function, such as `option_map_`, whose own type argument comes from a function argument) takes its candidates and their types from those tuples, as the builtin dispatch does.
+
+Not supported yet: a dispatch call inside a template body or in a directive, and an operation that dispatches on nothing or whose type arguments come from elsewhere without a tuple. These are refused with an error.
 
 Measured on the dispatch project (20 callers, 200 instances), compiling with one job at `-O0`: plain 2.9 s builtin against 1.6 s monomorphized, unity 2.8 s against 1.1 s, fragments 3.0 s against 1.6 s. With `templates=source` the instance files dominate (12.6 s against 10.7 s), because each instance file still parses the full header. The machine code calls the same functions in both builds. `tests/cases/mono` checks this for each configuration: the program's output, the call targets, the absence of builtins, and the strict C99 compile.
 
