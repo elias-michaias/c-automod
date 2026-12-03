@@ -24536,6 +24536,10 @@ static uint64_t rc_key(int argc, char **argv, const char *out, int *ok) {
   char buf[256];
   int i;
   *ok = 1;
+  /* the headers the flags add may be outside the project, where the tree below doesn't look: no run is kept then */
+  if (strstr(g_cppflags, "-I") || strstr(g_cppflags, "-isystem") || strstr(g_cppflags, "-iquote") ||
+      strstr(g_cppflags, "-include"))
+    *ok = 0;
   rc_sum = 0;
   rc_walk(".", "", out);
   h = fnv_add(h, &rc_sum, sizeof rc_sum);
