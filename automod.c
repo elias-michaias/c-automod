@@ -26380,6 +26380,25 @@ static int unp_has(char **v, size_t n, const char *s, size_t l) {
   return 0;
 }
 
+/* the prefix of a file's names: its module's name, or its signature's */
+static const char *unp_key(const Mod *m) {
+  return m->modname ? m->modname : m->signame;
+}
+
+/* A signature's names and a functor's own names have no meaning on their own: each is prefixed when the signature is
+ * asserted, or the functor applied. So their files need no marker, and their names are written without a prefix. */
+static int unp_default(const Mod *m) {
+  size_t k;
+  if (m->signame)
+    return 1;
+  if (!m->modname || !m->npar)
+    return 0;
+  for (k = 0; k < m->nparsig; k++)
+    if (m->parsig[k])
+      return 1;
+  return 0;
+}
+
 /* the copy of one file: the declared names it uses, renamed. The build compiles the copy (its unit), as it does a
  * split module's; the module's items are the copy's. */
 static void unp_rewrite(Mod *m, const char *root, const char *out, char **decl, size_t nd, const char *mod) {
@@ -26432,7 +26451,12 @@ static void unp_rewrite(Mod *m, const char *root, const char *out, char **decl, 
   unp_blank_marker(&b);
   free(want.p);
   {
-    Mod nm = module_unit(m, m->path, b.p, b.n, root, out);
+    /* a plain module's copy is what the build compiles; a signature or functor is compiled through its uses */
+    Mod nm;
+    if (m->modname && !m->npar)
+      nm = module_unit(m, m->path, b.p, b.n, root, out);
+    else
+      nm = load_text(m->path, b.p, b.n, root);
     detect_template(&nm);
     *m = nm;
   }
@@ -26447,20 +26471,21 @@ static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char
     char **decl = NULL;
     size_t nd = 0, cd = 0, k;
     int first = 1, any = 0;
-    if (!ms[i].modname)
+    const char *key = unp_key(&ms[i]);
+    if (!key)
       continue;
     for (j = 0; j < i; j++)
-      if (ms[j].modname && !strcmp(ms[j].modname, ms[i].modname))
+      if (unp_key(&ms[j]) && !strcmp(unp_key(&ms[j]), key))
         first = 0;
     if (!first)
       continue;
     for (j = i; j < *np; j++)
-      if (ms[j].modname && !strcmp(ms[j].modname, ms[i].modname))
-        any |= unprefixed_src(&ms[j]);
+      if (unp_key(&ms[j]) && !strcmp(unp_key(&ms[j]), key))
+        any |= unprefixed_src(&ms[j]) || unp_default(&ms[j]);
     if (!any)
       continue;
     for (j = i; j < *np; j++) {
-      if (!ms[j].modname || strcmp(ms[j].modname, ms[i].modname))
+      if (!unp_key(&ms[j]) || strcmp(unp_key(&ms[j]), key))
         continue;
       /* the names are the file's declarations, as the scan reads them: a throwaway copy is preprocessed and parsed */
       Mod tmp = load_text(ms[j].path, xstrndup(ms[j].src, ms[j].srclen), ms[j].srclen, root);
@@ -26477,22 +26502,22 @@ static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char
         for (q = 0; q < 3; q++) {
           if (!c[q])
             continue;
-          if (!strcmp(c[q], ms[i].modname)) {
-            /* the module's name is its prefix: the main type is t, which becomes <module>_t, as in OCaml */
+          if (!strcmp(c[q], key)) {
+            /* the file's name is its prefix: the main type is t, which becomes <name>_t, as in OCaml */
             char msg[256];
             snprintf(msg, sizeof msg,
-                     "'%s' is the module's own name, and it would become %s_%s: name the main type t, which is %s_t",
-                     c[q], ms[i].modname, c[q], ms[i].modname);
+                     "'%s' is the %s's own name, and it would become %s_%s: name the main type t, which is %s_t",
+                     c[q], ms[i].modname ? "module" : "signature", key, c[q], key);
             fail_at(&ms[j], it->oline, msg);
           }
-          if (!unp_kept(c[q], ms[i].modname))
+          if (!unp_kept(c[q], key))
             unp_add(&decl, &nd, &cd, c[q]);
         }
       }
     }
     for (j = i; j < *np; j++)
-      if (ms[j].modname && !strcmp(ms[j].modname, ms[i].modname))
-        unp_rewrite(&ms[j], root, out, decl, nd, ms[i].modname);
+      if (unp_key(&ms[j]) && !strcmp(unp_key(&ms[j]), key))
+        unp_rewrite(&ms[j], root, out, decl, nd, key);
     for (k = 0; k < nd; k++)
       free(decl[k]);
     free(decl);

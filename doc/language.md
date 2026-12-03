@@ -295,9 +295,11 @@ A signature states what a module must define. It's declared in a file of its own
 /* ordered.c */
 #define signature Ordered
 #include "mod.h"
-typedef struct Ordered_t Ordered_t;
-int Ordered_compare(const Ordered_t *a, const Ordered_t *b);
+typedef struct t t;
+int compare(const t *a, const t *b);
 ```
+
+The signature's names need no prefix: they have no meaning on their own, so `t` and `compare` are fine. A module that asserts it gets the prefix of the module's own name, so these are `IntOrd_t` and `IntOrd_compare`.
 
 A module asserts that it satisfies the signature on its definition line, with a colon:
 
@@ -324,18 +326,18 @@ A functor is a parametric module: `#define module Set, (O: Ordered)` takes modul
 #include "mod.h"
 #include <stdlib.h>
 
-struct Set_node { struct Set_node *next; O_t key; };
-typedef struct Set_node *Set_t;
-typedef O_t Set_elem;
+struct node { struct node *next; O_t key; };
+typedef struct node *t;
+typedef O_t elem;
 
-int Set_insert(Set_t *s, Set_elem x) {
-    Set_t *p = s;
+int insert(t *s, elem x) {
+    t *p = s;
     while (*p && O_compare(&(*p)->key, &x) < 0)
         p = &(*p)->next;
     if (*p && O_compare(&(*p)->key, &x) == 0)
         return 0;
     {
-        Set_t n = malloc(sizeof *n);
+        t n = malloc(sizeof *n);
         if (!n)
             return 0;
         n->key = x;
@@ -344,7 +346,16 @@ int Set_insert(Set_t *s, Set_elem x) {
     }
     return 1;
 }
+
+int size(const t *s) {
+    int n = 0;
+    for (t p = *s; p; p = p->next)
+        n++;
+    return n;
+}
 ```
+
+A functor's own names need no prefix either. The functor's `insert` and `size` are `IntSet_insert` and `IntSet_size` once `Set(IntOrd)` is applied.
 
 The body names its argument's types and functions as `O_t` and `O_compare`. A call supplies the module, and the functor's names take the module's name:
 
@@ -391,7 +402,8 @@ Every name in a program is a C name, so names have to be unique, and some are re
 | `static` function in a plain module | Private to its file | `static int helper` | — |
 | Template's functions, types, and `static`s | Start with the template's name, then `_` or nothing | `vec`, `vec_push` | Yes |
 | Helper macro in a private region | Exempt | `#define For vec(T)` | — |
-| Signature's names | The signature's name, then `_` | `Ordered_t`, `Ordered_compare` | Yes |
+| Signature's names | Written without a prefix (`t`, `compare`); a module asserting the signature gets its own prefix | `IntOrd_t`, `IntOrd_compare` | Yes |
+| Functor's own names | Written without a prefix (`insert`, `size`); each instance gets its prefix | `IntSet_insert` | Yes |
 | Module satisfying a signature | The module's name, then the same suffix | `IntOrd_t`, `IntOrd_compare` | Yes |
 
 A plain module's name isn't a prefix requirement, and two plain modules that both declare a non-`static` `dist2` aren't caught by automod. The linker reports `multiple definition`. 
@@ -419,7 +431,7 @@ The build compiles a copy of each file of the module, in which each name the mod
 
 The main type is `t`, which is `vec_t` to importers, as in OCaml. A declaration named like the module itself, such as `struct vec`, is refused, with the suggestion to name it `t`. Two things are refused: a declared name used as a member (`p->push` in the same file), since renaming it would break the access, and a file that already uses the prefixed form (`vec_push`) for something else. A template with `#define unprefixed` renames its members the same way, `push(t)` becomes `vec_push(t)`, and instances are `vec_int_push`.
 
-This is a prototype. Macros keep their names, and a macro body that uses a declared name isn't renamed, so write such a macro with the prefixed name. Enum constants keep their names. A local variable with a declared name is renamed with it, and the editor shows the source's names, not the prefixed ones. Signatures and functors aren't covered yet.
+This is a prototype. Macros keep their names, and a macro body that uses a declared name isn't renamed, so write such a macro with the prefixed name. Enum constants keep their names. A local variable with a declared name is renamed with it, and the editor shows the source's names, not the prefixed ones. Signatures and functors don't need the marker: their names need no prefix by default, as [Signatures and functors](#signatures-and-functors) describes.
 
 ## Macros and preprocessing
 
