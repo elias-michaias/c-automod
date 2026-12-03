@@ -10434,12 +10434,14 @@ static int ta_skip_attr(ta_P *p) {
   return 0;
 }
 
+static int ta_auto_sig(ta_P *p);
+
 static int ta_starts_type(ta_P *p) {
   ta_Tok *k = ta_pk(p);
   return k->kind == ta_TK_ID && (ta_builtin_word(k->text) || ta_qual_bit(k->text) || ta_typedef_find(k->text) ||
                               !strcmp(k->text, "struct") || !strcmp(k->text, "union") ||
                               !strcmp(k->text, "enum") || !strcmp(k->text, "const") ||
-                              !strcmp(k->text, "__auto_type"));
+                              !strcmp(k->text, "__auto_type") || (!strcmp(k->text, "auto") && ta_auto_sig(p)));
 }
 
 static void ta_skip_attrs(ta_P *p) {
@@ -11863,7 +11865,8 @@ static ta_Member *ta_find_member(ta_Type *t, const char *name, long *off) {
 
 typedef struct {
   int td;
-  int autotype; /* __auto_type: the type is the initializer's */
+  int autotype; /* auto or __auto_type: the type is the initializer's */
+  ta_Tok *autotok; /* that keyword: its row goes at it */
   unsigned quals;
   int nwords;
   char *words[32];
@@ -11874,6 +11877,34 @@ static ta_Type *ta_parse_tag(ta_P *p, ta_Spec *s);
 static int ta_starts_type(ta_P *p);
 static ta_Type *ta_declarator(ta_P *p, ta_Type *base, char **name, ta_Tok **at);
 static ta_Type *ta_suffixes(ta_P *p, ta_Type *t);
+
+/* the qualifiers and storage words that may stand between auto and the name it types */
+static int ta_auto_word(const char *s) {
+  static const char *const w[] = {"const", "volatile", "restrict", "__restrict", "static", "register",
+                                  "_Thread_local", "__thread", NULL};
+  int i;
+  for (i = 0; w[i]; i++)
+    if (!strcmp(s, w[i]))
+      return 1;
+  return 0;
+}
+
+/* C23's auto names a type, not the storage class, when the declaration names no other type and its name has an
+ * initializer: `auto x = e;`. `auto int x;` and `auto *p;` keep the storage class. */
+static int ta_auto_sig(ta_P *p) {
+  int j = 1;
+  ta_Tok *k;
+  for (;; j++) {
+    k = ta_pk_at(p, j);
+    if (k->kind != ta_TK_ID || !ta_auto_word(k->text))
+      break;
+  }
+  if (k->kind != ta_TK_ID || ta_builtin_word(k->text) || ta_qual_bit(k->text) || ta_storage_word(k->text) ||
+      ta_typedef_find(k->text) || !strcmp(k->text, "struct") || !strcmp(k->text, "union") ||
+      !strcmp(k->text, "enum") || !strcmp(k->text, "_Atomic") || !strcmp(k->text, "__auto_type"))
+    return 0;
+  return ta_is(ta_pk_at(p, j + 1), "=") || ta_is(ta_pk_at(p, j + 1), ";") || ta_is(ta_pk_at(p, j + 1), ",");
+}
 
 static void ta_spec(ta_P *p, ta_Spec *s) {
   memset(s, 0, sizeof *s);
@@ -11890,6 +11921,12 @@ static void ta_spec(ta_P *p, ta_Spec *s) {
     } else if (!strcmp(k->text, "__auto_type")) {
       /* GNU's __auto_type: a local whose type is its initializer's; the placeholder is int until then */
       s->autotype = 1;
+      s->autotok = k;
+      s->type = ta_builtin_type("int");
+      ta_adv(p);
+    } else if (!strcmp(k->text, "auto") && ta_auto_sig(p)) {
+      s->autotype = 1;
+      s->autotok = k;
       s->type = ta_builtin_type("int");
       ta_adv(p);
     } else if (ta_storage_word(k->text) || ta_nullability(k->text)) {
@@ -12698,6 +12735,18 @@ static ta_Type *ta_common_type(ta_Type *a, ta_Type *b) {
       }
     }
   }
+}
+
+static void ta_brow(ta_Tok *pos, const char *kind, const char *ta_canon);
+
+/* the row of an auto declaration: its type's C spelling at the keyword, or the reason there is none */
+static void ta_auto_row(ta_Tok *at, ta_Type *t) {
+  char *c = ta_cspell(t);
+  if (strchr(c, '(') || strchr(c, '[') || strstr(c, " @"))
+    ta_brow(at, "AutoRefuse", "its type has no C name (an anonymous tag, a function, or an array): name it with a typedef");
+  else
+    ta_brow(at, "AutoDecl", c);
+  free(c);
 }
 
 static void ta_brow(ta_Tok *pos, const char *kind, const char *ta_canon) {
@@ -14279,10 +14328,14 @@ static void ta_ex_local_decl(ta_P *p) {
       ta_local_td_add(name, t);
     } else if (s.autotype) {
       ta_Ex *e;
-      if (!ta_isp(p, "="))
-        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "__auto_type needs an initializer", name);
+      if (!ta_isp(p, "=")) {
+        ta_brow(s.autotok, "AutoRefuse", "the declaration needs an initializer to take its type from");
+        ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, s.autotok && !strcmp(s.autotok->text, "auto")
+               ? "auto needs an initializer" : "__auto_type needs an initializer", name);
+      }
       ta_adv(p);
       e = ta_rv(ta_ex_assign(p));
+      ta_auto_row(s.autotok, e->t);
       ta_local_add(name, e->t);
     } else {
       ta_local_add(name, t);
@@ -18633,6 +18686,429 @@ static int unit_decls(const char *dir, const char *stem, const Buf *text, const 
   free(cp.p);
   free(ip.p);
   return rc;
+}
+
+/* ---- auto and __auto_type: the type of each declaration, from its initializer, written into the unit. The unit is
+ * what the build compiles; the module's source keeps the keyword. A declaration whose type can't be named stops the
+ * build. ---- */
+typedef struct {
+  size_t off, len;
+  long line, col;
+  char *file; /* the basename of the file the keyword is in, as the analyzer names it */
+} AutoSite;
+
+static int auto_idc(int c) {
+  return isalnum((unsigned char)c) || c == '_';
+}
+
+static size_t auto_ws(const char *s, size_t n, size_t i) {
+  while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n'))
+    i++;
+  return i;
+}
+
+/* whether the auto whose keyword ends at i makes a type: the rule of the analyzer's ta_auto_sig */
+static int auto_is_sig(const char *s, size_t n, size_t i) {
+  static const char *const q[] = {"const", "volatile", "restrict", "__restrict", "static", "register",
+                                  "_Thread_local", "__thread", NULL};
+  static const char *const tw[] = {"int", "char", "short", "long", "float", "double", "signed", "unsigned", "void",
+                                   "_Bool", "_Complex", "struct", "union", "enum", "_Atomic", "__auto_type",
+                                   "auto", "extern", "inline", "typedef", NULL};
+  size_t e = i, l;
+  int k;
+  i = auto_ws(s, n, i);
+  for (;;) {
+    if (i >= n || !(isalpha((unsigned char)s[i]) || s[i] == '_'))
+      return 0;
+    e = i;
+    while (e < n && auto_idc(s[e]))
+      e++;
+    l = e - i;
+    for (k = 0; q[k] && !(strlen(q[k]) == l && !memcmp(q[k], s + i, l)); k++)
+      ;
+    if (!q[k])
+      break;
+    i = auto_ws(s, n, e);
+  }
+  for (k = 0; tw[k]; k++)
+    if (strlen(tw[k]) == e - i && !memcmp(tw[k], s + i, e - i))
+      return 0;
+  e = auto_ws(s, n, e);
+  return e < n && (s[e] == '=' || s[e] == ';' || s[e] == ',');
+}
+
+/* the auto and __auto_type keywords of a unit's text that make a type, in order, each with its position. The
+ * positions follow the unit's #line directives, which the analyzer reads too. Comments, strings and directives are
+ * skipped. */
+static AutoSite *auto_sites(const char *s, size_t n, const char *file0, size_t *nout) {
+  AutoSite *a = NULL;
+  size_t na = 0, ca = 0, i = 0, col0 = 0;
+  long line = 1;
+  int bol = 1;
+  char *file = xstrdup(strrchr(file0, '/') ? strrchr(file0, '/') + 1 : file0);
+  while (i < n) {
+    char c = s[i];
+    if (c == '\n') {
+      line++;
+      i++;
+      col0 = i;
+      bol = 1;
+      continue;
+    }
+    if (bol && (c == ' ' || c == '\t' || c == '\r')) {
+      i++;
+      continue;
+    }
+    if (bol && c == '#') {
+      size_t e = i, k;
+      while (e < n && s[e] != '\n')
+        e++;
+      k = i + 1;
+      while (k < e && (s[k] == ' ' || s[k] == '\t'))
+        k++;
+      if (e - k >= 5 && !memcmp(s + k, "line", 4) && (s[k + 4] == ' ' || s[k + 4] == '\t')) {
+        char *end = NULL;
+        long v;
+        k += 4;
+        while (k < e && (s[k] == ' ' || s[k] == '\t'))
+          k++;
+        v = strtol(s + k, &end, 10);
+        if (end && end > s + k && end <= s + e) {
+          size_t q = (size_t)(end - s);
+          line = v - 1;
+          while (q < e && s[q] != '"')
+            q++;
+          if (q < e) {
+            size_t z = ++q;
+            char *f;
+            while (z < e && s[z] != '"')
+              z++;
+            f = xstrndup(s + q, z - q);
+            free(file);
+            file = xstrdup(strrchr(f, '/') ? strrchr(f, '/') + 1 : f);
+            free(f);
+          }
+        }
+      }
+      i = e;
+      bol = 0;
+      continue;
+    }
+    bol = 0;
+    if (c == '/' && i + 1 < n && s[i + 1] == '/') {
+      while (i < n && s[i] != '\n')
+        i++;
+      continue;
+    }
+    if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) {
+        if (s[i] == '\n') {
+          line++;
+          col0 = i + 1;
+        }
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+    if (c == '"' || c == '\'') {
+      i++;
+      while (i < n && s[i] != c && s[i] != '\n') {
+        if (s[i] == '\\')
+          i++;
+        i++;
+      }
+      i++;
+      continue;
+    }
+    if (isdigit((unsigned char)c)) {
+      while (i < n && auto_idc(s[i]))
+        i++;
+      continue;
+    }
+    if (isalpha((unsigned char)c) || c == '_') {
+      size_t e = i, l;
+      while (e < n && auto_idc(s[e]))
+        e++;
+      l = e - i;
+      if ((l == 4 && !memcmp(s + i, "auto", 4) && auto_is_sig(s, n, e)) ||
+          (l == 11 && !memcmp(s + i, "__auto_type", 11))) {
+        AutoSite x;
+        x.off = i;
+        x.len = l;
+        x.line = line;
+        x.col = (long)(i - col0) + 1;
+        x.file = xstrdup(file);
+        PUSH(a, na, ca, x);
+      }
+      i = e;
+      continue;
+    }
+    i++;
+  }
+  free(file);
+  *nout = na;
+  return a;
+}
+
+static char *auto_dirof(const char *p) {
+  const char *sl = strrchr(p, '/');
+  return sl ? xstrndup(p, (size_t)(sl - p)) : xstrdup(".");
+}
+
+/* the header a unit includes: its #include "...mod.h" */
+static char *auto_header(const char *text, size_t len) {
+  const char *q = text, *e = text + len;
+  while (q < e) {
+    const char *at = strstr(q, "#include \"");
+    const char *z;
+    if (!at || at >= e)
+      break;
+    z = strchr(at + 10, '"');
+    if (z && z - (at + 10) >= 5 && !memcmp(z - 5, "mod.h", 5))
+      return xstrndup(at + 10, (size_t)(z - (at + 10)));
+    q = at + 10;
+  }
+  return NULL;
+}
+
+/* A template's instance is in the header, not in a unit, so an auto in its body isn't typed yet: the build stops
+ * with its place, rather than leaving the keyword for the compiler to reject. */
+static void auto_refuse_header(const char *path, const char *root) {
+  Buf full = {0};
+  size_t len = 0, nsite = 0;
+  char *text, where[512];
+  AutoSite *sites;
+  bfmt(&full, "%s%s%s", root && *root ? root : "", root && *root ? "/" : "", path);
+  text = slurp(full.p, &len);
+  if (text) {
+    sites = auto_sites(text, len, path, &nsite);
+    if (nsite) {
+      snprintf(where, sizeof where, "%s:%ld", path, sites[0].line);
+      die("an auto in a template's body can't be typed yet: write the type in the template", where);
+    }
+    free(sites);
+    free(text);
+  }
+  free(full.p);
+}
+
+/* A plain module with an auto declaration is compiled from its unit, as an unprefixed one is: the unit is where
+ * auto_units writes the types, and the source keeps the keyword. */
+static void auto_prepare(Mod **msp, size_t *np, const char *root, const char *out) {
+  size_t k;
+  if (g_mono_run)
+    return;
+  for (k = 0; k < *np; k++) {
+    Mod *m = &(*msp)[k];
+    AutoSite *sites;
+    size_t nsite = 0, i;
+    Mod nm;
+    if (!m->modname || m->npar || m->unit || m->has_mem)
+      continue;
+    sites = auto_sites(m->src, m->srclen, m->path, &nsite);
+    for (i = 0; i < nsite; i++)
+      free(sites[i].file);
+    free(sites);
+    if (!nsite)
+      continue;
+    nm = module_unit(m, m->path, xstrndup(m->src, m->srclen), m->srclen, root, out);
+    if (m->pkg)
+      nm.pkg = xstrdup(m->pkg);
+    *m = nm;
+  }
+}
+
+/* whether the initializer of the declaration at off calls a dispatch symbol: its type is the instance the dispatch picks,
+ * which this pass doesn't know, so the declaration is left as written */
+static int auto_dispatch_init(const char *text, size_t len, size_t off) {
+  size_t i = off;
+  for (; i < len && text[i] != ';'; i++) {
+    size_t e, g;
+    if (!(isalpha((unsigned char)text[i]) || text[i] == '_'))
+      continue;
+    e = i;
+    while (e < len && auto_idc(text[e]))
+      e++;
+    for (g = 0; g < g_ndn; g++)
+      if (strlen(g_dnames[g]) == e - i && !memcmp(g_dnames[g], text + i, e - i))
+        return 1;
+    i = e - 1;
+  }
+  return 0;
+}
+
+typedef struct {
+  char *file, *kind, *ty;
+  long line, col;
+} AutoRow;
+
+/* The unit's text is analyzed in a folder at the unit's depth, so its include resolves as it does in the build. Each
+ * candidate keyword needs a row at its position: the type it takes, or the reason it has none. */
+static void auto_units(const Mod *ms, size_t n, const char *root) {
+  size_t k;
+  for (k = 0; k < n; k++) {
+    Buf full = {0}, tb = {0}, out = {0}, sf = {0}, rf = {0}, cf = {0};
+    const char *unit = ms[k].unit;
+    char *text, *udir = NULL, *parent = NULL, *stem, *hdr, *rows_path, *sl, *mu = NULL;
+    size_t len = 0, nsite = 0, nl = 0, i, pos = 0, nar = 0, car = 0;
+    AutoSite *sites;
+    AutoRow *ar = NULL;
+    char **rows;
+    int unres = 0, ul = 0, rc, plain = 0;
+    char *un = NULL;
+    if (!unit) {
+      /* a plain module that the monomorphized build compiles from its copy in MONO_DIR */
+      const char *b;
+      if (!g_mono_run || !ms[k].modname || ms[k].npar || ms[k].is_inst || ms[k].has_mem || !ms[k].src)
+        continue;
+      b = strrchr(ms[k].path, '/');
+      b = b ? b + 1 : ms[k].path;
+      mu = xstrndup(b, strlen(b) - (strlen(b) > 2 && !strcmp(b + strlen(b) - 2, ".c") ? 2 : 0));
+      stem = NULL;
+      plain = 1;
+      unit = NULL;
+      {
+        char *t = xrealloc(NULL, strlen(MONO_DIR) + strlen(mu) + 4);
+        sprintf(t, "%s/%s.c", MONO_DIR, mu);
+        free(mu);
+        mu = t;
+        unit = mu;
+      }
+    } else if (g_mono_run && !strncmp(unit, AUTO_DIR "/units/", strlen(AUTO_DIR "/units/"))) {
+      /* the monomorphized build's units are copies of these, made before the headers, and they're what it compiles */
+      mu = xrealloc(NULL, strlen(MONO_DIR) + strlen(unit) + 1);
+      sprintf(mu, "%s/units/%s", MONO_DIR, unit + strlen(AUTO_DIR "/units/"));
+      unit = mu;
+    }
+    bfmt(&full, "%s%s%s", root && *root ? root : "", root && *root ? "/" : "", unit);
+    text = slurp(full.p, &len);
+    if (!text) {
+      free(full.p);
+      continue;
+    }
+    sites = auto_sites(text, len, ms[k].path, &nsite);
+    if (!nsite) {
+      free(text);
+      free(sites);
+      free(full.p);
+      continue;
+    }
+    hdr = auto_header(text, len);
+    if (!hdr)
+      die("a unit has no header to read the types from", full.p);
+    if (plain) {
+      /* the copy is analyzed beside itself, so its include resolves as it does in the build */
+      sl = strrchr(unit, '/');
+      stem = xstrdup(sl ? sl + 1 : unit);
+      stem[strlen(stem) - 2] = 0;
+      {
+        char *t = xrealloc(NULL, strlen(stem) + 6);
+        sprintf(t, "auto-%s", stem);
+        free(stem);
+        stem = t;
+      }
+      bfmt(&sf, "%s%s%s", root && *root ? root : "", root && *root ? "/" : "", MONO_DIR);
+      bfmt(&cf, "%s%s%s/views", root && *root ? root : "", root && *root ? "/" : "", MONO_DIR);
+    } else {
+      udir = auto_dirof(unit);
+      parent = auto_dirof(udir);
+      sl = strrchr(unit, '/');
+      stem = xstrdup(sl ? sl + 1 : unit);
+      stem[strlen(stem) - 2] = 0;
+      bfmt(&sf, "%s%s%s/auto-units", root && *root ? root : "", root && *root ? "/" : "", parent);
+      bfmt(&cf, "%s%s%s/views", root && *root ? root : "", root && *root ? "/" : "", parent);
+    }
+    mkdirs(sf.p);
+    bfmt(&rf, "%s/%s.rows", sf.p, stem);
+    rows_path = rf.p;
+    bput(&tb, text, len);
+    rc = unit_decls(sf.p, stem, &tb, cf.p, ms[k].path, rows_path, hdr, &unres, &un, &ul);
+    free(tb.p);
+    if (rc != 0)
+      die("the type analyzer failed on a unit with an auto declaration", full.p);
+    rows = lines_of(rows_path, &nl);
+    for (i = 0; i < nl; i++) {
+      char *c1 = strchr(rows[i], '\t'), *c2 = c1 ? strchr(c1 + 1, '\t') : NULL;
+      long col = c2 ? atol(c2 + 1) : 0;
+      char *file, *nm, *tyr, *kind;
+      int line;
+      AutoRow x;
+      if (!row_split(rows[i], &file, &nm, &tyr, &line, &kind))
+        continue;
+      if (strcmp(kind, "AutoDecl") && strcmp(kind, "AutoRefuse"))
+        continue;
+      x.file = file;
+      x.kind = kind;
+      x.ty = tyr;
+      x.line = line;
+      x.col = col;
+      PUSH(ar, nar, car, x);
+    }
+    for (i = 0; i < nsite; i++) {
+      AutoSite *x = &sites[i];
+      size_t r;
+      const char *ty = NULL, *refuse = NULL;
+      char where[512];
+      snprintf(where, sizeof where, "%s:%ld", x->file, x->line);
+      if (auto_dispatch_init(text, len, x->off)) {
+        if (x->len == 4)
+          die("an auto whose initializer calls a dispatch symbol can't be typed yet: write its type", where);
+        continue;
+      }
+      for (r = 0; r < nar; r++) {
+        if (strcmp(ar[r].file, x->file) || ar[r].line != x->line || ar[r].col != x->col)
+          continue;
+        if (!strcmp(ar[r].kind, "AutoRefuse"))
+          refuse = ar[r].ty;
+        else
+          ty = ar[r].ty;
+        break;
+      }
+      if (refuse)
+        die(refuse, where);
+      if (!ty && x->len == 11)
+        continue;
+      if (!ty) {
+        if (unres && ul == x->line && un)
+          die("the type of this auto depends on a name that isn't declared here", un);
+        die("the type of this auto can't be inferred: the analyzer couldn't type its body, so a name in it is unknown or unsupported", where);
+      }
+      bput(&out, text + pos, x->off - pos);
+      bput(&out, ty, strlen(ty));
+      pos = x->off + x->len;
+    }
+    bput(&out, text + pos, len - pos);
+    write_str(full.p, &out);
+    for (i = 0; i < nsite; i++)
+      free(sites[i].file);
+    free(ar);
+    free(sites);
+    free(rows);
+    free(out.p);
+    free(text);
+    free(full.p);
+    if (plain) {
+      Buf c1 = {0}, c2 = {0};
+      bfmt(&c1, "%s/%s.c", sf.p, stem);
+      bfmt(&c2, "%s/%s.i", sf.p, stem);
+      unlink(c1.p);
+      unlink(c2.p);
+      unlink(rows_path);
+      free(c1.p);
+      free(c2.p);
+    }
+    free(udir);
+    free(parent);
+    free(stem);
+    free(hdr);
+    free(sf.p);
+    free(cf.p);
+    free(rf.p);
+    free(un);
+    free(mu);
+  }
 }
 
 /* A unit of a caller or an instance: its rows for base, from unit_decls. failed is set when the analyzer failed. */
@@ -26992,6 +27468,9 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(cmd, "hub")) {
     char *gd = source_dir(AUTO_DIR);
+#if !defined(_WIN32)
+    auto_prepare(&ms, &n, nroot, out);
+#endif
     unprefix_modules(&ms, &n, nroot, out);
     split_members(&ms, &n, &c, nroot, out);
     for (k = 0; k < n; k++)
@@ -27069,6 +27548,13 @@ int main(int argc, char **argv) {
       run_hub(ms, n, MONO_DIR "/mod.h", MONO_DIR);
     else
       run_hub(ms, n, out, AUTO_DIR);
+#if !defined(_WIN32)
+    if (!g_infer) {
+      auto_units(ms, n, nroot);
+      auto_refuse_header(out, nroot);
+      auto_refuse_header(g_mono_run ? MONO_DIR "/views/full.h" : AUTO_DIR "/views/full.h", nroot);
+    }
+#endif
     if (g_mono_run)
       mono_stage_finish(ms, n);
     if (g_mono)

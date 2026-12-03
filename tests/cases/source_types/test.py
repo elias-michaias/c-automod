@@ -21,6 +21,8 @@ def build(p, mode):
         p.cc(*STD, '-c', rel, '-o', obj)
         objs.append(obj)
     for f in ['app.c', 'run.c']:
+        if p.path('.automod/units', f[:-2] + '.c').exists():
+            continue
         p.cc(*STD, '-c', f, '-o', f[:-2] + '.o')
         objs.append(f[:-2] + '.o')
     p.link('demo', objs)
