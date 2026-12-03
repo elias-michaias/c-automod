@@ -141,6 +141,8 @@ The header is one file, so every translation unit reads the same text, and the g
 
 The header also keeps each module's code once. Each module has a `CMOD_PUB_<name>` guard, so a module is defined once per translation unit even when several gates are true.
 
+With `views=on`, each module also gets a view in `.automod/views/`: the full header with the gates it can decide removed (its own name, its imports), kept verbatim when it can't decide them. `mod.h` becomes a small file that picks the view with `#define module`. A unit's preprocessing gets much cheaper: on an 803-module project, 75 ms became 17 ms. The views add up, though: they total 334 MB there, and a cold hub run takes 1.1 s instead of 0.18 s. So it's off by default.
+
 ## Building only what changed
 
 The header has two parts, in this order: every module's types (typedefs, struct, union and enum definitions, and their forward declarations), then every module's functions and variables. A function of one module can use a struct of another, whatever the order of the modules, and a struct that refers to another by its pointer doesn't wait for it. A template instance whose source includes a local header of its own, such as a trait's, is kept whole in the code part: that header's expansion defines functions that use the instance's own. Each module writes its public surface to a signature file, `.automod/mods/<name>.pub.sig`, or to a fragment with `fragments=on`. The object for a file depends on the signature files of the modules it sees, which the hub works out from the imports and exports. So:

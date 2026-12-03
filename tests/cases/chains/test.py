@@ -34,7 +34,7 @@ def run(p):
         q = harness.Project(harness.case('chains'), 'chains-' + mode)
         q.write('automod.conf', conf)
         q.hub(*order)
-        header = q.read('mod.h')
+        header = q.header()
         for name in INSTANCES:
             q.check(name in header, f'{mode}: the header should have {name}')
         std = '-std=gnu99' if mode == 'builtin' else '-std=gnu11'

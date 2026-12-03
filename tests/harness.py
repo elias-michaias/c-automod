@@ -60,6 +60,11 @@ class Project:
     def read(self, rel):
         return self.path(rel).read_text()
 
+    def header(self, folder=''):
+        """The generated header's declarations, in folder: mod.h, or with views its full copy, which the views are cut from."""
+        full = Path(folder, '.automod/views/full.h').as_posix()
+        return self.read(full) if self.path(full).exists() else self.read(Path(folder, 'mod.h').as_posix())
+
     def run(self, argv, ok=True, msg=None, cwd=None):
         """Runs argv in the project, or in cwd within it. ok=True expects success, ok=False a
         failure, and ok=None accepts either. msg must appear in the output. Returns the

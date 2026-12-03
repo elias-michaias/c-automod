@@ -30,7 +30,7 @@ def run(p):
         q = harness.Project(harness.case('showcase'), 'showcase-' + mode)
         q.write('automod.conf', f'out=mod.h\ndispatch={mode}\n')
         q.hub(*MODULES)
-        header = q.read('mod.h')
+        header = q.header()
         for name in INSTANCES:
             q.check(name in header, f'dispatch={mode}: the header should have {name}')
         for f in ['app.c', 'run.c']:

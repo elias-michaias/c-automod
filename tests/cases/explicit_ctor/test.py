@@ -8,7 +8,7 @@ FLAGS = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.']
 
 def run(p):
     p.hub('vec.c', 'app.c', 'run.c')
-    p.check(harness.has_line(p.read('mod.h'), '#define CMOD_I_vec_new(T) vec_##T##_new'),
+    p.check(harness.has_line(p.header(), '#define CMOD_I_vec_new(T) vec_##T##_new'),
             'the header defines the constructor macro')
     p.cc(*FLAGS, '-fsyntax-only', 'vec.c')
     for f in ['app.c', 'run.c']:

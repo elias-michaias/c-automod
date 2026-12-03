@@ -27,7 +27,7 @@ def run(p):
             'the program should print the two specializations and the store\'s own')
 
     # each instance uses its own arguments: Names shows names, Labels shows labels
-    text = p.read('mod.h')
+    text = p.header()
     p.check(text.count('len += Name_show(&p->val') == 1, 'Names should call Name_show once')
     p.check(text.count('len += Label_show(&p->val') == 1, 'Labels should call Label_show once')
     p.check(text.count('IntOrd_compare(&(*p)->key') >= 2, 'both should compare with IntOrd_compare')

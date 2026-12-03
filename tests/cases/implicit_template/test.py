@@ -16,7 +16,7 @@ def run(p):
         p.write(f, harness.case('implicit_template', f).read_text())
     p.write('automod.conf', 'out=mod.h\n')
     p.hub(*MODULES)
-    header = p.read('mod.h')
+    header = p.header()
     for name in INSTANCES:
         p.check(name in header, f'the header should have {name}')
     p.cc('-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.', '-c', 'app.c', '-o', 'app.o')

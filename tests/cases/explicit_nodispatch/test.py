@@ -10,8 +10,8 @@ FLAGS = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.']
 
 def run(p):
     p.hub('option.c', 'app.c', 'run.c')
-    p.check('option_int_map_float' in p.read('mod.h'), 'the copy should be in the header')
-    p.check('#define option_map(A1, B1) option##_##A1##_map##_##B1' in p.read('mod.h'), 'the macro should be in the header')
+    p.check('option_int_map_float' in p.header(), 'the copy should be in the header')
+    p.check('#define option_map(A1, B1) option##_##A1##_map##_##B1' in p.header(), 'the macro should be in the header')
     p.cc(*FLAGS, '-fsyntax-only', 'option.c')
     for f in ['app.c', 'run.c']:
         p.cc(*FLAGS, '-c', f, '-o', f[:-2] + '.o')

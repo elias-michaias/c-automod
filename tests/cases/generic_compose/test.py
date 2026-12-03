@@ -63,7 +63,7 @@ def run(p):
             p.write(f, harness.case('generic_compose', f).read_text())
         for order in orders:
             p.hub(*order)
-            header = p.read('mod.h')
+            header = p.header()
             for name in INSTANCES:
                 p.check(name in header, f'{mode}: the header should have {name}')
             for f in ['app.c', 'run.c']:
@@ -83,7 +83,7 @@ def run_only(p):
     p.write('only.c', ONLY)
     p.write('only_main.c', ONLY_RUN)
     p.hub('option.c', 'vec.c', 'stats.c', 'only.c', 'only_main.c')
-    p.check('stats_int_first_or' in p.read('mod.h'), 'the dispatch calls should make stats(int)')
+    p.check('stats_int_first_or' in p.header(), 'the dispatch calls should make stats(int)')
     for f in ['only.c', 'only_main.c']:
         p.cc('-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.', '-c', f, '-o', f[:-2] + '.o')
     p.link('only_demo', ['only.o', 'only_main.o'])

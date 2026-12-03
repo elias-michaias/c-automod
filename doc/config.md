@@ -19,6 +19,7 @@ A bad value for a key is an error, and the run stops. An unknown key is reported
 | `templates` | `inline`, `source` | `inline` | Where instance code goes. See [Layout](#layout). |
 | `gen` | a folder name | `gen` | The folder for instance sources when `templates=source`, inside `.automod/`. |
 | `fragments` | `off`, `on` | `off` | Where each module's code goes. See [Layout](#layout). |
+| `views` | `off`, `on` | `off` | Each module's header is a view of the full header, with the gates that are false for it removed; `mod.h` picks the view. Preprocessing is faster in large projects, but the views cost disk and a slower cold hub run. See [One header, many views](internals.md#one-header-many-views). |
 | `unity` | `off`, `on` | `off` | Compile module files in groups. See [Unity builds](build.md#unity-builds). |
 | `unity_group` | a number; `0` for one unit | `16` | Modules per unity group. |
 | `unity_exclude` | comma-separated module names | none | Modules that keep their own file in a unity build. |

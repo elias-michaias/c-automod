@@ -146,7 +146,7 @@ def run(p):
     p.hub('app.c', 'main.c', cwd=f'{multi}/b')
     p.check(p.path(multi, 'a/.automod/vendor/lib/util.c').exists(), 'a has its copies')
     p.check(p.path(multi, 'b/.automod/vendor/lib/util.c').exists(), 'b has its copies')
-    p.check('lib_b_only' in p.read(f'{multi}/b/mod.h'), 'b\'s header has its own function')
+    p.check('lib_b_only' in p.header(f'{multi}/b'), 'b\'s header has its own function')
     p.check('lib_b_only' not in p.read(f'{multi}/a/mod.h'), 'a\'s header has no function of b\'s')
     p.check('lib_' not in p.read(f'{multi}/a/inner/mod.h'), 'the nested project gets none of a\'s names')
     p.check(not p.path(multi, 'a/inner/.automod/vendor').exists(), 'the nested project vendors nothing')
