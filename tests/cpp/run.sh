@@ -1,7 +1,8 @@
 #!/bin/bash
 # Compares automod cpp's canonical output with gcc. Each case in cases/ is compiled to assembly directly, with
 # gcc -std=gnu11 -S -O0, and its canonical output is compiled the same way; the two assembly files must be identical.
-# NAME.flags, when present, holds the flags for both compiles: a shell line, so $(pkg-config ...) works. A glib case is
+# NAME.flags, when present, holds the flags for every compile (the canonical output keeps the library includes, so
+# its compile needs the -I directories too): a shell line, so $(pkg-config ...) works. A glib case is
 # skipped when glib-2.0 isn't installed. Needs gcc on PATH and the automod binary built in the repository.
 HERE=$(cd "$(dirname "$0")" && pwd)
 AUTOMOD="$HERE/../../automod"
@@ -33,7 +34,9 @@ for f in "$HERE"/cases/*.c; do
     fail=1
     continue
   fi
-  if ! (cd "$TMP" && gcc -std=gnu11 -w -S -O0 -o ours.s "$name"); then
+  # the -I directories are relative to the cases folder: the canonical output is compiled from the temporary folder
+  absflags=$(echo "$flags" | sed -E "s#(^| )-I([^/ ][^ ]*)#\\1-I$HERE/cases/\\2#g")
+  if ! (cd "$TMP" && gcc -std=gnu11 -w $absflags -S -O0 -o ours.s "$name"); then
     echo "FAIL $name :: gcc cannot compile the canonical output"
     fail=1
     continue

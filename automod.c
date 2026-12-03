@@ -2878,48 +2878,61 @@ static char *pp_angle_name(const Tok *dt, size_t dn) {
   return b.p ? b.p : xstrdup("");
 }
 
-/* A system header in canonical output: the first directory from index from on that has it is read, as the compiler
- * would read it, and its declarations and macros are part of the output. */
-static void pp_sysinclude(Pp *pp, const Tok *dt, size_t dn, size_t from, int depth) {
-  char *nm = pp_angle_name(dt, dn);
+/* A library header in canonical output (a system header, or one of the -I directories): the first directory from index
+ * from on that has it is read for its macro definitions and includes, and its declarations aren't output. Its #include
+ * stays in the output, as written, so the compiler reads the declarations itself. Returns 0 when no directory has it. */
+static int pp_library(Pp *pp, const char *nm, int angle, size_t from, int depth, int emit) {
   size_t i;
+  int dl = pp->dline;
+  if (depth > 16)
+    return 0;
   for (i = from; sysdir_at(i); i++) {
     Buf pb = {0};
     size_t len = 0, cnt = 0;
-    char *src;
-    Tok *toks;
-    char *sub;
+    char *src, *sub;
     const char *saved;
-    int savedidx, dl;
-    Buf mk = {0};
+    int savedidx;
+    Tok *toks;
     bfmt(&pb, "%s/%s", sysdir_at(i), nm);
     src = slurp(pb.p, &len);
     if (!src) {
       free(pb.p);
       continue;
     }
+    if (emit) {
+      Buf ib = {0};
+      bfmt(&ib, angle ? "#include <%s>\n" : "#include \"%s\"\n", nm);
+      push_marker(pp->aout, ib.p);
+      free(ib.p);
+    }
     toks = lex_file(pb.p, src, len, &cnt);
     sub = dirof(pb.p);
     saved = pp->cur;
     savedidx = pp->sysidx1;
-    dl = pp->dline;
-    bmarker(pp, &mk, 1, pb.p);
-    push_marker(pp->aout, mk.p);
-    free(mk.p);
     pp->cur = pb.p;
     pp->sysidx1 = (int)i + 1;
-    pp_stream(pp, toks, cnt, sub, depth + 1, 1, pp->aout);
+    pp_stream(pp, toks, cnt, sub, depth + 1, 0, pp->aout);
     pp->cur = saved;
     pp->sysidx1 = savedidx;
-    memset(&mk, 0, sizeof mk);
-    bmarker(pp, &mk, dl + 1, saved);
-    push_marker(pp->aout, mk.p);
-    free(mk.p);
+    if (emit) {
+      Buf mk = {0};
+      bmarker(pp, &mk, dl + 1, saved);
+      push_marker(pp->aout, mk.p);
+      free(mk.p);
+    }
     free(sub);
-    free(nm);
-    return;
+    free(pb.p);
+    return 1;
   }
-  die("cannot find a system header in the profile's directories", nm);
+  return 0;
+}
+
+/* an angle include in canonical output: a library header, which must be found */
+static void pp_sysinclude(Pp *pp, const Tok *dt, size_t dn, size_t from, int depth, int emit) {
+  char *nm = pp_angle_name(dt, dn);
+  if (!pp_library(pp, nm, 1, from, depth, emit))
+    die("cannot find a system header in the profile's directories", nm);
+  free(nm);
 }
 
 /* whether a header of a #if __has_include test exists: an angle name in the system directories, a quoted one beside
@@ -3032,7 +3045,7 @@ static void push_marker(TV *o, const char *text) {
 }
 
 static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
-                       int depth) {
+                       int depth, int emit) {
   char *name, *path, *slash;
   char *src;
   size_t len = 0, cnt = 0;
@@ -3052,12 +3065,11 @@ static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
     src = slurp(path, &len);
   }
   if (!src && pp->canon) {
-    size_t i;
-    for (i = 0; !src && sysdir_at(i); i++) {
-      free(path);
-      path = join(sysdir_at(i), name);
-      src = slurp(path, &len);
-    }
+    /* a quoted include that only a library directory has is a library header, as in pp_library */
+    pp_library(pp, name, 0, 0, depth, emit);
+    free(path);
+    free(name);
+    return;
   }
   if (!src)
     return;
@@ -3070,16 +3082,20 @@ static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
     const char *saved = pp->cur;
     int dl = pp->dline;
     Buf mk = {0};
-    bmarker(pp, &mk, 1, path);
-    push_marker(pp->aout, mk.p);
-    free(mk.p);
+    if (emit) {
+      bmarker(pp, &mk, 1, path);
+      push_marker(pp->aout, mk.p);
+      free(mk.p);
+      memset(&mk, 0, sizeof mk);
+    }
     pp->cur = path;
-    pp_stream(pp, toks, cnt, sub, depth + 1, 1, pp->aout);
+    pp_stream(pp, toks, cnt, sub, depth + 1, emit, pp->aout);
     pp->cur = saved;
-    memset(&mk, 0, sizeof mk);
-    bmarker(pp, &mk, dl + 1, saved);
-    push_marker(pp->aout, mk.p);
-    free(mk.p);
+    if (emit) {
+      bmarker(pp, &mk, dl + 1, saved);
+      push_marker(pp->aout, mk.p);
+      free(mk.p);
+    }
     free(sub);
   } else {
     char *sub = dirof(path);
@@ -3168,8 +3184,8 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
           mundef(pp, dt[0].s, dt[0].len);
       } else if (on && wis(w, wl, "include")) {
         pp->dline = t->line + (int)adj;
-        if (emit && pp->analysis && pp->canon && dn && isp(&dt[0], "<")) {
-          pp_sysinclude(pp, dt, dn, 0, depth);
+        if (pp->analysis && pp->canon && dn && isp(&dt[0], "<")) {
+          pp_sysinclude(pp, dt, dn, 0, depth, emit);
         } else if (emit && pp->analysis && dn && isp(&dt[0], "<")) {
           /* a system header is the compiler's to read: its #include stays in the output, as written */
           Buf ib = {0};
@@ -3191,13 +3207,13 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
             free(mk.p);
           }
         } else
-          pp_include(pp, dt, dn, dir, depth);
+          pp_include(pp, dt, dn, dir, depth, emit);
       } else if (on && wis(w, wl, "include_next")) {
         pp->dline = t->line + (int)adj;
-        if (emit && pp->analysis && pp->canon && dn && isp(&dt[0], "<"))
-          pp_sysinclude(pp, dt, dn, (size_t)pp->sysidx1, depth);
+        if (pp->analysis && pp->canon && dn && isp(&dt[0], "<"))
+          pp_sysinclude(pp, dt, dn, (size_t)pp->sysidx1, depth, emit);
         else
-          pp_include(pp, dt, dn, dir, depth);
+          pp_include(pp, dt, dn, dir, depth, emit);
       } else if (on && emit && pp->analysis && wis(w, wl, "line")) {
         Buf lb = {0};
         int nl = 0;
