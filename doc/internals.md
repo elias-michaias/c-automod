@@ -141,7 +141,7 @@ The header is one file, so every translation unit reads the same text, and the g
 
 The header also keeps each module's code once. Each module has a `CMOD_PUB_<name>` guard, so a module is defined once per translation unit even when several gates are true.
 
-With `views=on`, each module also gets a view in `.automod/views/`: the full header with the gates it can decide removed (its own name, its imports), kept verbatim when it can't decide them. `mod.h` becomes a small file that picks the view with `#define module`. A unit's preprocessing gets much cheaper: on an 803-module project, 75 ms became 17 ms. The views add up, though: they total 334 MB there, and a cold hub run takes 1.1 s instead of 0.18 s. So it's off by default.
+With `views=on`, `mod.h` becomes a small file that picks the module's view with `#define module`. Each view is in `.automod/views/`, and holds only what its module can see: the header's top-level items, kept as shared piece files, and the view lists the runs of items it takes. A run is a row of consecutive items with nothing left out between them, so the views of modules that see the same items share its file. A `#else` gate is split into its two branches, and each view takes the branch its module decides. A gate the view can't decide stays as it is in the view, and the preprocessor decides it, as in the full header. On an 803-module project the views, pieces, and runs total 2.6 MB beside the 1.1 MB full header, and a unit's preprocessing goes from 75 ms to 19 ms. A cold hub run takes about 0.54 s against 0.18 s, since it writes those files, and the views are off by default for that reason.
 
 ## Building only what changed
 

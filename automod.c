@@ -19472,116 +19472,417 @@ static int gate_value(const char *s, size_t n, const Mod *m) {
   return v;
 }
 
-/* One open conditional of the full header, as the view keeps it. V: an unknown conditional, kept with its
- * directives. G: a gate the view decides, whose directives are dropped. D: a conditional inside a dropped part. */
-typedef struct {
-  int kind, cond, inelse;
-} ViewFrame;
+/* A view is the full header with each top-level item decided for one module. The header's items sit VIEW_TOP frames
+ * deep, inside the AUTOMOD_SCAN guard and the module wrapper: a gated section, or a run of ungated lines. A view
+ * lists the items its module takes, in order. A row of items taken with nothing left out between them is a run: its
+ * text is one file, which every view taking the same row, with the same branches, shares. The lines around the
+ * items, and anything the view can't decide, stay as they are. */
+#define VIEW_TOP 2
+#define VIEW_SEED 2166136261UL
 
-static int view_emitting(const ViewFrame *f) {
-  if (f->kind == 0)
+enum { VI_PREFIX = 1, VI_UNGATED, VI_GATED, VI_DROP }; /* 0 is no run, in VRun */
+
+typedef struct {
+  int kind;
+  size_t s, e;   /* the item's text in the full header: [s, e) */
+  size_t bs, be; /* a gated item's body: [bs, be), from after its #if line to its #endif line */
+  size_t gs, ge; /* a gated item's gate expression */
+  size_t el, ebs; /* with #else: the #else line's start, and the text after it */
+  int els;       /* the gate has a top-level #else: the view takes one of the two bodies */
+  int elif;      /* the gate has a top-level #elif: the view keeps all of it */
+} VItem;
+
+typedef struct {
+  VItem *v;
+  size_t n, c;
+  int ok;
+} VItems;
+
+typedef struct {
+  size_t a, b;
+  unsigned long h; /* the branches of the run's #else items */
+} VKey;
+
+typedef struct {
+  VKey *k;
+  size_t n, c;
+  unsigned char *used; /* per item: a view names its piece file directly */
+  char **vn;           /* the views written in this run */
+  size_t nvn, cvn;
+  const char *dir;     /* the views folder */
+} VKeys;
+
+/* A directive's word: 1 for #if, 4 for #ifdef and #ifndef, 2 for #endif, 3 for #else, 5 for #elif, 0 for any other
+ * line. *rest is after the word. */
+static int view_directive(const char *l, const char *le, const char **rest) {
+  const char *w = l, *we;
+  size_t wl;
+  while (w < le && (*w == ' ' || *w == '\t'))
+    w++;
+  if (w >= le || *w != '#')
+    return 0;
+  w++;
+  while (w < le && (*w == ' ' || *w == '\t'))
+    w++;
+  we = w;
+  while (we < le && idchar((unsigned char)*we))
+    we++;
+  wl = (size_t)(we - w);
+  *rest = we;
+  if (wl == 2 && !memcmp(w, "if", 2))
     return 1;
-  if (f->kind == 1)
-    return f->cond == 1 ? !f->inelse : f->inelse;
+  if ((wl == 5 && !memcmp(w, "ifdef", 5)) || (wl == 6 && !memcmp(w, "ifndef", 6)))
+    return 4;
+  if (wl == 5 && !memcmp(w, "endif", 5))
+    return 2;
+  if (wl == 4 && !memcmp(w, "else", 4))
+    return 3;
+  if (wl == 4 && !memcmp(w, "elif", 4))
+    return 5;
   return 0;
 }
 
-/* The view of module m: the full header's text with each gate m can decide removed, and its true branch kept
- * without the gate. Returns 0 if the text has a shape the filter doesn't read, and the view is then the full text. */
-static int view_filter(const char *t, size_t n, const Mod *m, Buf *out) {
-  ViewFrame *st = NULL;
-  size_t ns = 0, cs = 0, pos = 0;
-  while (pos < n) {
-    const char *nl = memchr(t + pos, '\n', n - pos);
-    size_t ll = nl ? (size_t)(nl - (t + pos)) + 1 : n - pos;
-    const char *line = t + pos, *q = line, *le = line + ll;
-    int emit = 1;
-    size_t k;
-    pos += ll;
-    for (k = 0; k < ns; k++)
-      if (!view_emitting(&st[k]))
-        emit = 0;
-    while (q < le && (*q == ' ' || *q == '\t'))
-      q++;
-    if (q < le && *q == '#') {
-      const char *w = q + 1, *we;
-      size_t wl;
-      while (w < le && (*w == ' ' || *w == '\t'))
-        w++;
-      we = w;
-      while (we < le && idchar((unsigned char)*we))
-        we++;
-      wl = (size_t)(we - w);
-      if (wl == 2 && !memcmp(w, "if", 2) && (we >= le || !idchar((unsigned char)*we))) {
-        ViewFrame f;
-        int v;
-        if (!emit) {
-          f.kind = 2;
-          f.cond = f.inelse = 0;
-        } else {
-          const char *ex = we, *ee = le;
-          while (ee > ex && (ee[-1] == '\n' || ee[-1] == ' ' || ee[-1] == '\t' || ee[-1] == '\r'))
-            ee--;
-          v = gate_value(ex, (size_t)(ee - ex), m);
-          if (v < 0) {
-            f.kind = 0;
-            f.cond = f.inelse = 0;
-            bput(out, line, ll);
-          } else {
-            f.kind = 1;
-            f.cond = v;
-            f.inelse = 0;
-          }
-        }
-        PUSH(st, ns, cs, f);
-        continue;
-      }
-      if ((wl == 5 && !memcmp(w, "ifdef", 5)) || (wl == 6 && !memcmp(w, "ifndef", 6))) {
-        ViewFrame f;
-        f.kind = emit ? 0 : 2;
-        f.cond = f.inelse = 0;
-        if (emit)
-          bput(out, line, ll);
-        PUSH(st, ns, cs, f);
-        continue;
-      }
-      if (wl == 4 && !memcmp(w, "else", 4)) {
-        if (ns == 0)
-          goto bad;
-        if (st[ns - 1].kind == 1) {
-          if (st[ns - 1].inelse)
-            goto bad;
-          st[ns - 1].inelse = 1;
-        } else if (st[ns - 1].kind == 0) {
-          bput(out, line, ll);
-        }
-        continue;
-      }
-      if (wl == 4 && !memcmp(w, "elif", 4)) {
-        if (ns == 0 || st[ns - 1].kind == 1)
-          goto bad;
-        if (st[ns - 1].kind == 0)
-          bput(out, line, ll);
-        continue;
-      }
-      if (wl == 5 && !memcmp(w, "endif", 5)) {
-        if (ns == 0)
-          goto bad;
-        if (st[ns - 1].kind == 0 && emit)
-          bput(out, line, ll);
-        ns--;
-        continue;
-      }
-    }
-    if (emit)
-      bput(out, line, ll);
+/* A line that is blank, or one comment: a run of these is dropped from the views */
+static int view_blank(const char *l, const char *le) {
+  while (l < le && (*l == ' ' || *l == '\t' || *l == '\r' || *l == '\n'))
+    l++;
+  if (l == le)
+    return 1;
+  while (le > l && (le[-1] == ' ' || le[-1] == '\t' || le[-1] == '\r' || le[-1] == '\n'))
+    le--;
+  return le - l >= 4 && !memcmp(l, "/*", 2) && !memcmp(le - 2, "*/", 2);
+}
+
+static VItem *view_add(VItems *it, int kind, size_t s, size_t e) {
+  VItem *x;
+  if (it->n == it->c) {
+    it->c = it->c ? it->c * 2 : 256;
+    it->v = xrealloc(it->v, it->c * sizeof *it->v);
   }
-  free(st);
-  return ns == 0;
-bad:
-  free(st);
-  out->n = 0;
-  return 0;
+  x = &it->v[it->n++];
+  memset(x, 0, sizeof *x);
+  x->kind = kind;
+  x->s = s;
+  x->e = e;
+  return x;
+}
+
+/* the run of lines open at the top level: prefix lines, or ungated lines */
+typedef struct {
+  int kind; /* 0 when no run is open */
+  size_t s;
+  int blank;
+} VRun;
+
+static void view_run_close(VItems *it, VRun *r, size_t at) {
+  if (r->kind) {
+    int kind = r->kind;
+    if (kind == VI_UNGATED && r->blank)
+      kind = VI_DROP;
+    view_add(it, kind, r->s, at);
+  }
+  r->kind = 0;
+}
+
+static void view_run_open(VItems *it, VRun *r, int kind, size_t at) {
+  if (r->kind == kind)
+    return;
+  view_run_close(it, r, at);
+  r->kind = kind;
+  r->s = at;
+  r->blank = 1;
+}
+
+static void view_parse(const char *t, size_t n, VItems *it) {
+  size_t pos = 0, depth = 0;
+  long cur = -1; /* the gated item open at the top level, or -1 */
+  VRun r = {0, 0, 1};
+  it->ok = 1;
+  while (pos < n) {
+    const char *ls = t + pos;
+    const char *le = memchr(ls, '\n', n - pos);
+    size_t lp = pos, np;
+    const char *rest = NULL;
+    int dir, blank;
+    le = le ? le + 1 : t + n;
+    np = (size_t)(le - t);
+    pos = np;
+    dir = view_directive(ls, le, &rest);
+    blank = view_blank(ls, le);
+    if (dir == 1 || dir == 4) {
+      if (depth == VIEW_TOP) {
+        VItem *g;
+        view_run_close(it, &r, lp);
+        g = view_add(it, VI_GATED, lp, n);
+        g->bs = np;
+        if (dir == 1) {
+          const char *a = rest, *b = le;
+          while (a < b && (*a == ' ' || *a == '\t'))
+            a++;
+          while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r' || b[-1] == '\n'))
+            b--;
+          g->gs = (size_t)(a - t);
+          g->ge = (size_t)(b - t);
+        }
+        cur = (long)(it->n - 1);
+      } else if (depth < VIEW_TOP) {
+        view_run_open(it, &r, VI_PREFIX, lp);
+      }
+      depth++;
+    } else if (dir == 2) {
+      if (depth == 0) {
+        it->ok = 0;
+        break;
+      }
+      if (cur >= 0 && depth == VIEW_TOP + 1) {
+        it->v[cur].be = lp;
+        it->v[cur].e = np;
+        cur = -1;
+      } else if (depth <= VIEW_TOP) {
+        view_run_open(it, &r, VI_PREFIX, lp);
+      }
+      depth--;
+    } else if (dir == 3 || dir == 5) {
+      if (cur >= 0 && depth == VIEW_TOP + 1) {
+        if (dir == 3) {
+          it->v[cur].els = 1;
+          it->v[cur].el = lp;
+          it->v[cur].ebs = np;
+        } else {
+          it->v[cur].elif = 1;
+        }
+      } else if (depth <= VIEW_TOP) {
+        view_run_open(it, &r, VI_PREFIX, lp);
+      }
+    } else if (cur >= 0) {
+      /* a line of the open item's body */
+    } else if (depth == VIEW_TOP) {
+      view_run_open(it, &r, VI_UNGATED, lp);
+      if (!blank)
+        r.blank = 0;
+    } else if (depth < VIEW_TOP) {
+      view_run_open(it, &r, VI_PREFIX, lp);
+    } else {
+      it->ok = 0;
+      break;
+    }
+  }
+  view_run_close(it, &r, n);
+  if (depth != 0 || cur >= 0)
+    it->ok = 0;
+}
+
+static int view_key_cmp(const VKey *p, const VKey *q) {
+  return p->a == q->a && p->b == q->b && p->h == q->h;
+}
+
+/* records a run's key; 1 when it is new to this run */
+static int view_key_new(VKeys *ks, size_t a, size_t b, unsigned long h) {
+  size_t i;
+  VKey key;
+  key.a = a;
+  key.b = b;
+  key.h = h;
+  for (i = 0; i < ks->n; i++)
+    if (view_key_cmp(&ks->k[i], &key))
+      return 0;
+  if (ks->n == ks->c) {
+    ks->c = ks->c ? ks->c * 2 : 256;
+    ks->k = xrealloc(ks->k, ks->c * sizeof *ks->k);
+  }
+  ks->k[ks->n++] = key;
+  return 1;
+}
+
+static void view_run_name(Buf *b, const VKeys *ks, size_t a, size_t bb, unsigned long h) {
+  bfmt(b, "%s/run.%lu.%lu.%lu.h", ks->dir, (unsigned long)a, (unsigned long)bb, h);
+}
+
+/* a run's text: each item's text, a #else item's branch by the module's value of its gate */
+static void view_run_write(const char *t, const VItems *it, const Mod *m, const VKeys *ks, size_t a, size_t bb,
+                           unsigned long h) {
+  Buf c = {0}, pth = {0};
+  size_t j;
+  for (j = a; j <= bb; j++) {
+    const VItem *x = &it->v[j];
+    if (x->kind != VI_GATED)
+      bput(&c, t + x->s, x->e - x->s);
+    else if (!x->els)
+      bput(&c, t + x->bs, x->be - x->bs);
+    else if (gate_value(t + x->gs, x->ge - x->gs, m) == 1)
+      bput(&c, t + x->bs, x->el - x->bs);
+    else
+      bput(&c, t + x->ebs, x->be - x->ebs);
+  }
+  view_run_name(&pth, ks, a, bb, h);
+  write_if_changed(pth.p, c.p ? c.p : "", c.n);
+  free(c.p);
+  free(pth.p);
+}
+
+enum { VE_SKIP, VE_RUN, VE_PREFIX, VE_INDIV, VE_WRAP, VE_EXCL };
+
+/* What a view does with an item: it takes part of a run, keeps text as it is, names the whole piece, keeps an
+ * undecided section under its own #if, or leaves it out. *bit is the branch a run takes, for #else items. A gate the
+ * view can't decide (-1) is kept as written: the preprocessor decides it, as it does in the full header. */
+static int view_take(const char *t, const VItem *x, const Mod *m, int *bit) {
+  int v;
+  if (x->kind == VI_DROP)
+    return VE_SKIP;
+  if (x->kind == VI_PREFIX)
+    return VE_PREFIX;
+  if (x->kind == VI_UNGATED)
+    return VE_RUN;
+  if (x->elif)
+    return VE_INDIV;
+  v = x->ge <= x->gs ? -1 : gate_value(t + x->gs, x->ge - x->gs, m);
+  if (x->els) {
+    if (v < 0)
+      return VE_INDIV;
+    *bit = v == 1;
+    return VE_RUN;
+  }
+  if (v < 0)
+    return VE_WRAP;
+  return v == 1 ? VE_RUN : VE_EXCL;
+}
+
+static void view_include_piece(Buf *out, VKeys *ks, size_t i) {
+  ks->used[i] = 1;
+  bfmt(out, "#include \"piece.%lu.h\"\n", (unsigned long)i);
+}
+
+/* a run's line: a single item's piece, or the run's file, which is written the first time a view names it */
+static void view_run_out(const char *t, const VItems *it, const Mod *m, Buf *out, VKeys *ks, size_t a, size_t b,
+                         unsigned long h) {
+  const VItem *x = &it->v[a];
+  if (a == b && (x->kind != VI_GATED || !x->els)) {
+    view_include_piece(out, ks, a);
+    return;
+  }
+  if (view_key_new(ks, a, b, h))
+    view_run_write(t, it, m, ks, a, b, h);
+  bfmt(out, "#include \"run.%lu.%lu.%lu.h\"\n", (unsigned long)a, (unsigned long)b, h);
+}
+
+/* One module's view: the prefix, and the items it takes. */
+static void view_emit(const char *t, const VItems *it, const Mod *m, Buf *out, VKeys *ks) {
+  size_t i, ra = 0, rb = 0;
+  unsigned long rh = VIEW_SEED;
+  int open = 0;
+  for (i = 0; i < it->n; i++) {
+    const VItem *x = &it->v[i];
+    int bit = 0;
+    int how = view_take(t, x, m, &bit);
+    if (how == VE_SKIP)
+      continue;
+    if (how == VE_RUN) {
+      if (!open) {
+        open = 1;
+        ra = i;
+        rh = VIEW_SEED;
+      }
+      rb = i;
+      if (x->els)
+        rh = ((rh ^ (unsigned long)(bit + 1)) * 16777619UL) & 0xffffffffUL;
+      continue;
+    }
+    if (open) {
+      view_run_out(t, it, m, out, ks, ra, rb, rh);
+      open = 0;
+    }
+    if (how == VE_PREFIX) {
+      bput(out, t + x->s, x->e - x->s);
+    } else if (how == VE_INDIV) {
+      view_include_piece(out, ks, i);
+    } else if (how == VE_WRAP) {
+      bput(out, t + x->s, x->bs - x->s);
+      view_include_piece(out, ks, i);
+      bputs(out, "#endif\n");
+    }
+  }
+  if (open)
+    view_run_out(t, it, m, out, ks, ra, rb, rh);
+}
+
+/* The piece files a view names: an ungated run's text, a section's body, or a whole section with #elif or #else. */
+static void write_pieces(const char *t, const VItems *it, const char *vdir, const VKeys *ks) {
+  Buf b = {0}, pth = {0};
+  size_t i;
+  for (i = 0; it && i < it->n; i++) {
+    const VItem *x = &it->v[i];
+    if (!ks->used[i])
+      continue;
+    b.n = 0;
+    if (x->kind == VI_UNGATED || x->elif || x->els)
+      bput(&b, t + x->s, x->e - x->s);
+    else
+      bput(&b, t + x->bs, x->be - x->bs);
+    pth.n = 0;
+    bfmt(&pth, "%s/piece.%lu.h", vdir, (unsigned long)i);
+    write_if_changed(pth.p, b.p ? b.p : "", b.n);
+  }
+  free(b.p);
+  free(pth.p);
+}
+
+static int view_is_h(const char *n) {
+  size_t l = strlen(n);
+  return l > 2 && !strcmp(n + l - 2, ".h");
+}
+
+/* whether file is the view of module mod: mod.h */
+static int view_named(const char *file, const char *mod) {
+  size_t l = strlen(mod);
+  return strlen(file) == l + 2 && !strncmp(file, mod, l) && !strcmp(file + l, ".h");
+}
+
+/* the piece and run files that no view of this run names are removed; the views that aren't wanted too */
+static void write_clean(const VItems *it, const VKeys *ks) {
+  char **names;
+  size_t k, nn = 0, q;
+  Buf pth = {0};
+  names = dir_names(ks->dir, &nn);
+  for (k = 0; k < nn; k++) {
+    char *end = NULL, *end2 = NULL, *end3 = NULL;
+    unsigned long x1, x2, x3;
+    int keep = 0;
+    if (!strncmp(names[k], "piece.", 6)) {
+      x1 = strtoul(names[k] + 6, &end, 10);
+      if (end == names[k] + 6 || strcmp(end, ".h"))
+        continue;
+      keep = it && x1 < it->n && ks->used[x1];
+    } else if (!strncmp(names[k], "run.", 4)) {
+      x1 = strtoul(names[k] + 4, &end, 10);
+      if (end == names[k] + 4 || *end != '.')
+        continue;
+      x2 = strtoul(end + 1, &end2, 10);
+      if (end2 == end + 1 || *end2 != '.')
+        continue;
+      x3 = strtoul(end2 + 1, &end3, 10);
+      if (end3 == end2 + 1 || strcmp(end3, ".h"))
+        continue;
+      if (it) {
+        size_t i;
+        for (i = 0; i < ks->n; i++)
+          if (ks->k[i].a == x1 && ks->k[i].b == x2 && ks->k[i].h == x3)
+            keep = 1;
+      }
+    } else if (view_is_h(names[k]) && strcmp(names[k], "full.h")) {
+      for (q = 0; q < ks->nvn; q++)
+        if (view_named(names[k], ks->vn[q]))
+          keep = 1;
+    } else {
+      continue;
+    }
+    if (!keep) {
+      pth.n = 0;
+      bfmt(&pth, "%s/%s", ks->dir, names[k]);
+      remove(pth.p);
+    }
+  }
+  free_names(names, nn);
+  free(pth.p);
 }
 
 static int view_wanted(const Mod *m) {
@@ -19617,16 +19918,20 @@ static void write_central(const char *central, const char *vdir, const Mod *ms, 
   free(rel);
 }
 
-/* One module's view of the full header, in vdir. */
-static void write_one_view(const Buf *full, const Mod *m, const char *vdir) {
+/* One module's view, in vdir. Without the parse (it == NULL), the view is the full header. */
+static void write_one_view(const Buf *full, const VItems *it, const Mod *m, const char *vdir, VKeys *ks) {
   Buf v = {0}, vp = {0};
-  if (!view_filter(full->p, full->n, m, &v)) {
-    free(v.p);
-    v = (Buf){0};
-    bput(&v, full->p, full->n);
-  }
+  if (it)
+    view_emit(full->p, it, m, &v, ks);
+  else
+    bputs(&v, "#include \"full.h\"\n");
   bfmt(&vp, "%s/%s.h", vdir, m->modname);
   write_if_changed(vp.p, v.p ? v.p : "", v.n);
+  if (ks->nvn == ks->cvn) {
+    ks->cvn = ks->cvn ? ks->cvn * 2 : 256;
+    ks->vn = xrealloc(ks->vn, ks->cvn * sizeof *ks->vn);
+  }
+  ks->vn[ks->nvn++] = xstrdup(m->modname);
   free(vp.p);
   free(v.p);
 }
@@ -19659,10 +19964,21 @@ static void view_imports_from_text(const char *t, size_t n, Mod *m) {
   }
 }
 
-/* Each wanted module's view of the full header, in vdir, and the central header. */
+/* Each wanted module's view in vdir, and the central header. The views are made first, since they name the pieces
+ * they use; then the pieces are written, and the files no view of this run names are removed. */
 static void write_views(const Buf *full, const Mod *ms, size_t n, const char *vdir, const char *central,
                         const char *gd) {
+  VItems it = {0};
+  VKeys ks = {0};
+  const VItems *ip;
   size_t k;
+  view_parse(full->p, full->n, &it);
+  ip = it.ok ? &it : NULL;
+  ks.dir = vdir;
+  if (ip) {
+    ks.used = xrealloc(NULL, it.n ? it.n : 1);
+    memset(ks.used, 0, it.n ? it.n : 1);
+  }
   for (k = 0; k < n; k++) {
     if (!view_wanted(&ms[k]))
       continue;
@@ -19673,16 +19989,24 @@ static void write_views(const Buf *full, const Mod *ms, size_t n, const char *vd
       tmp.rimp = NULL;
       tmp.nrimp = tmp.crimp = 0;
       view_imports_from_text(text, len, &tmp);
-      write_one_view(full, &tmp, vdir);
+      write_one_view(full, ip, &tmp, vdir, &ks);
       free(text);
       continue;
     }
-    write_one_view(full, &ms[k], vdir);
+    write_one_view(full, ip, &ms[k], vdir, &ks);
   }
   for (k = 0; k < g_nvtmpls; k++)
     if (view_wanted(&g_vtmpls[k]))
-      write_one_view(full, &g_vtmpls[k], vdir);
+      write_one_view(full, ip, &g_vtmpls[k], vdir, &ks);
+  write_pieces(full->p, ip, vdir, &ks);
+  write_clean(ip, &ks);
   write_central(central, vdir, ms, n);
+  for (k = 0; k < ks.nvn; k++)
+    free(ks.vn[k]);
+  free(ks.vn);
+  free(ks.used);
+  free(ks.k);
+  free(it.v);
 }
 
 static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
