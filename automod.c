@@ -812,7 +812,7 @@ static int vtmpl_has(const char *name) {
       return 1;
   return 0;
 }
-static int g_views; /* views=on: each module's header is a view of the full one, selected by #define module */
+static int g_views = 1; /* views=on: each module's header is a view of the full one, selected by #define module */
 static int g_mono_run; /* the monomorphized build's run: its header has no dispatch macros, its modules are copies */
 /* unity=on (opt-in): the module files are compiled in unity/group<k>.c, several to a
  * translation unit. unity_group sets how many (0 puts them all in one, which compiles
@@ -19837,6 +19837,22 @@ static int view_named(const char *file, const char *mod) {
   return strlen(file) == l + 2 && !strncmp(file, mod, l) && !strcmp(file + l, ".h");
 }
 
+/* the views folder of a run without views: every file in it goes, and the folder too */
+static void views_remove(const char *vdir) {
+  char **names;
+  size_t k, nn = 0;
+  Buf pth = {0};
+  names = dir_names(vdir, &nn);
+  for (k = 0; k < nn; k++) {
+    pth.n = 0;
+    bfmt(&pth, "%s/%s", vdir, names[k]);
+    remove(pth.p);
+  }
+  free_names(names, nn);
+  free(pth.p);
+  rmdir(vdir);
+}
+
 /* the piece and run files that no view of this run names are removed; the views that aren't wanted too */
 static void write_clean(const VItems *it, const VKeys *ks) {
   char **names;
@@ -19847,21 +19863,12 @@ static void write_clean(const VItems *it, const VKeys *ks) {
     char *end = NULL, *end2 = NULL, *end3 = NULL;
     unsigned long x1, x2, x3;
     int keep = 0;
-    if (!strncmp(names[k], "piece.", 6)) {
-      x1 = strtoul(names[k] + 6, &end, 10);
-      if (end == names[k] + 6 || strcmp(end, ".h"))
-        continue;
+    if (!strncmp(names[k], "piece.", 6) && (x1 = strtoul(names[k] + 6, &end, 10), end != names[k] + 6) &&
+        !strcmp(end, ".h")) {
       keep = it && x1 < it->n && ks->used[x1];
-    } else if (!strncmp(names[k], "run.", 4)) {
-      x1 = strtoul(names[k] + 4, &end, 10);
-      if (end == names[k] + 4 || *end != '.')
-        continue;
-      x2 = strtoul(end + 1, &end2, 10);
-      if (end2 == end + 1 || *end2 != '.')
-        continue;
-      x3 = strtoul(end2 + 1, &end3, 10);
-      if (end3 == end2 + 1 || strcmp(end3, ".h"))
-        continue;
+    } else if (!strncmp(names[k], "run.", 4) && (x1 = strtoul(names[k] + 4, &end, 10), end != names[k] + 4) &&
+               *end == '.' && (x2 = strtoul(end + 1, &end2, 10), end2 != end + 1) && *end2 == '.' &&
+               (x3 = strtoul(end2 + 1, &end3, 10), end3 != end2 + 1) && !strcmp(end3, ".h")) {
       if (it) {
         size_t i;
         for (i = 0; i < ks->n; i++)
@@ -20032,6 +20039,11 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
     vfull = join(vdir, "full.h");
     mkdirs(vfull);
     out = vfull;
+  } else if (!g_lsp && g_infer == 0) {
+    /* views=off: the views of an earlier run are no longer named, so they go */
+    char *old = join(autodir, "views");
+    views_remove(old);
+    free(old);
   }
   Uses *uses;
   GateCtx *gcx;
