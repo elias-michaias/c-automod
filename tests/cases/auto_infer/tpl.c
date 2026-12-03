@@ -9,6 +9,6 @@ struct box(T) {
 };
 
 T box_get(T)(const struct box(T) *b) {
-  T x = b->v;
+  auto x = b->v;
   return x;
 }

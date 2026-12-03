@@ -1,5 +1,5 @@
-#define module tplauto_use
-#define import (tplauto)
+#define module tplanon_use
+#define import (tplanon)
 #include "mod.h"
 
 int use(void) {

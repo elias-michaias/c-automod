@@ -1,7 +1,7 @@
 """auto and __auto_type: a declaration whose type is its initializer's compiles as the concrete type. The build's unit has
 the type written in, and the source keeps the keyword. geo.c has auto, __auto_type and const auto, and auto int keeps its
-storage class. The program prints 18 (4 + 9 + 3 + 2) and 7. An auto in a template's body is refused for now
-(bad/tplauto.c), since the instance is in the header. A type with no C name (anon.c), a declaration with no initializer
+storage class. The program prints 18 (4 + 9 + 3 + 2) and 7: tpl.c's template body has an auto, so its instances are
+built from source, each in a file the pass types. A type with no C name (anon.c), a declaration with no initializer
 (noinit.c) and an initializer that names an undeclared function (undeclared.c) stop the build."""
 import harness
 
@@ -28,7 +28,7 @@ def run(p):
     p.check('struct pt a = ' in unit and 'const long c = 3L' in unit, 'a and c should take the initializers\' types')
     p.check('auto int k' in unit, 'auto int is a storage class, and stays as written')
     objs = []
-    for u in sorted(p.path('.automod/units').glob('*.c')):
+    for u in sorted(p.path('.automod/units').glob('*.c')) + sorted(p.path('.automod/gen').glob('*.c')):
         p.cc('-std=c99', '-Wall', '-Wextra', '-Werror', '-I.', '-c', u.relative_to(p.dir).as_posix(), '-o', u.stem + '.o')
         objs.append(u.stem + '.o')
     p.cc('-std=c99', '-Wall', '-Wextra', '-Werror', '-I.', '-c', 'app.c', '-o', 'app.o')
@@ -38,5 +38,5 @@ def run(p):
     refused('auto-anon', ['anon.c'], 'has no C name')
     refused('auto-noinit', ['noinit.c'], 'needs an initializer')
     refused('auto-undeclared', ['undeclared.c'], "can't be inferred")
-    refused('auto-tpl', ['tplauto.c', 'tplauto_use.c'], "an auto in a template's body can't be typed yet")
+    refused('auto-tpl', ['tplanon.c', 'tplanon_use.c'], 'has no C name')
     p.note('the types are written into the units in strict C99; anonymous types, missing initializers and undeclared names are refused')

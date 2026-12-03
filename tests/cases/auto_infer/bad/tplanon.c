@@ -1,4 +1,4 @@
-#define module tplauto
+#define module tplanon
 #include "mod.h"
 // -- private
 #define T int
@@ -9,6 +9,7 @@ struct cell(T) {
 };
 
 T cell_get(T)(const struct cell(T) *c) {
-  auto x = c->v;
-  return x;
+  struct { T a; } s = { c->v };
+  auto q = s;
+  return q.a;
 }

@@ -1,6 +1,7 @@
 """The types pass's cache. A rebuild with nothing changed writes no new results, so it reads them all back. After
 a body edit, the program's output changes and matches a build from scratch: a cached result is never stale. A body
-edit in a module nothing else depends on writes only the results it changed."""
+edit in a module nothing else depends on writes only the results it changed. The auto results are the analysis of a
+module's auto declarations, which only app has here (auto), so a comment in app re-runs them with its other results."""
 import harness
 
 PROJECT = None
@@ -43,5 +44,5 @@ def run(p):
     p.check(build(p, 'demo') == edited, 'a comment should not change the output')
     new = [f.name.split('-')[0] for f in entries(p) if f not in seen]
     units = sorted(set(new))
-    p.check(set(units) <= {'bodies', 'c0'}, f'a comment in app.c should re-analyze only app and the bodies, got {units}')
+    p.check(set(units) <= {'auto', 'bodies', 'c0'}, f'a comment in app.c should re-analyze only app and the bodies, got {units}')
     p.note(f'the cache holds {len(entries(p))} results; the output moved from {first.split()} to {edited.split()}')
