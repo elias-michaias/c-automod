@@ -112,6 +112,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include "profile.h"
 #define MKDIR(p) mkdir((p), 0777)
 #define AUTOMOD_POPEN popen
 #define AUTOMOD_PCLOSE pclose
@@ -2182,6 +2183,9 @@ typedef struct {
    * quoted include that isn't beside the file is looked up in incdir; cur is the file being emitted, dline the
    * line of the directive that includes it */
   int analysis, dline;
+  /* canon: the canonical output (automod cpp): the system headers are read from the profile's directories, and
+   * sysidx1 is the directory index + 1 of the system header being read, 0 outside one (for #include_next) */
+  int canon, sysidx1;
   TV *aout;
   const char *incdir, *cur;
 } Pp;
@@ -2397,6 +2401,7 @@ static void emit_one(TV *out, Tok t, int paste, const HSet *hs) {
 }
 
 static void expand_all(Pp *pp, const Tok *in, size_t n, TV *out);
+static Macro g_builtin_mark; /* the hide-set mark of a __LINE__ or __FILE__ that expanded: it isn't a source token */
 static int rn_stop_macro(const Tok *t);
 static const char *rn_call_name;
 static int rn_expanding_pkg;
@@ -2470,6 +2475,25 @@ static void expand_all(Pp *pp, const Tok *in, size_t n, TV *out) {
   s.n = n;
   while (src_next(&s, &t)) {
     Macro *m;
+    if (pp->canon && t.kind == T_ID && (tis(&t, "__LINE__") || tis(&t, "__FILE__")) &&
+        !mfind(pp, t.s, t.len)) {
+      /* the line is the invocation's (subst gives a body's tokens the invocation's line), the file the one being read */
+      Tok r = t;
+      Buf b = {0};
+      int isline = tis(&t, "__LINE__");
+      if (isline)
+        bfmt(&b, "%d", t.line);
+      else
+        bfmt(&b, "\"%s\"", pp->cur ? pp->cur : "");
+      r.kind = isline ? T_NUM : T_STR;
+      r.s = b.p;
+      r.len = b.n;
+      r.doc = NULL;
+      r.doclen = 0;
+      r.hs = hs_add(t.hs, &g_builtin_mark);
+      TVPUSH(out, r);
+      continue;
+    }
     if (t.kind == T_ID && (m = mfind(pp, t.s, t.len)) != NULL &&
         !hs_has(t.hs, m) && !(rn_expanding_pkg && rn_stop_macro(&t))) {
       TV rep = {0};
@@ -2702,11 +2726,30 @@ static size_t gate_call(Pp *pp, const Tok *dt, size_t dn, size_t at, int *val) {
   return ret;
 }
 
+static int pp_has_include(Pp *pp, const Tok *dt, size_t dn);
 static int eval_cond(Pp *pp, const Tok *dt, size_t dn) {
   TV in = {0}, ex = {0};
   Ev e;
   size_t i;
   for (i = 0; i < dn; i++) {
+    if (pp->canon && dt[i].kind == T_ID && !strncmp(dt[i].s, "__has_", 6) && i + 1 < dn && isp(&dt[i + 1], "(")) {
+      /* __has_include(<h>) and the feature tests: the header tests are answered by the directories, the others 0 */
+      size_t j = i + 2, d = 1, a = i + 2;
+      int val = 0;
+      while (j < dn && d > 0) {
+        if (isp(&dt[j], "("))
+          d++;
+        else if (isp(&dt[j], ")"))
+          d--;
+        if (d > 0)
+          j++;
+      }
+      if (!strncmp(dt[i].s, "__has_include", 13) && j > a)
+        val = pp_has_include(pp, dt + a, j - a);
+      TVPUSH(&in, numtok(val ? "1" : "0", &dt[i]));
+      i = j;
+      continue;
+    }
     if (pp->analysis && dt[i].kind == T_ID && (name_is(&dt[i], "CMOD_EQ") || name_is(&dt[i], "CMOD_HAS")) &&
         i + 1 < dn && isp(&dt[i + 1], "(")) {
       int val = 0;
@@ -2790,6 +2833,108 @@ static void define_text(Pp *pp, const char *name, const char *val) {
 static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
                       int depth, int emit, TV *out);
 
+static Tok *lex_file(const char *path, const char *src, size_t len, size_t *cnt);
+static void push_marker(TV *o, const char *text);
+
+/* the name of an angle include, <name>, from its tokens: the text between < and > */
+static char *pp_angle_name(const Tok *dt, size_t dn) {
+  Buf b = {0};
+  size_t q;
+  for (q = 1; q < dn && !isp(&dt[q], ">"); q++)
+    bput(&b, dt[q].s, dt[q].len);
+  return b.p ? b.p : xstrdup("");
+}
+
+/* A system header in canonical output: the first directory from index from on that has it is read, as the compiler
+ * would read it, and its declarations and macros are part of the output. */
+static void pp_sysinclude(Pp *pp, const Tok *dt, size_t dn, size_t from, int depth) {
+  char *nm = pp_angle_name(dt, dn);
+  size_t i;
+  for (i = from; automod_sysdirs[i]; i++) {
+    Buf pb = {0};
+    size_t len = 0, cnt = 0;
+    char *src;
+    Tok *toks;
+    char *sub;
+    const char *saved;
+    int savedidx, dl;
+    Buf mk = {0};
+    bfmt(&pb, "%s/%s", automod_sysdirs[i], nm);
+    src = slurp(pb.p, &len);
+    if (!src) {
+      free(pb.p);
+      continue;
+    }
+    toks = lex_file(pb.p, src, len, &cnt);
+    sub = dirof(pb.p);
+    saved = pp->cur;
+    savedidx = pp->sysidx1;
+    dl = pp->dline;
+    bfmt(&mk, "# 1 \"%s\"\n", pb.p);
+    push_marker(pp->aout, mk.p);
+    free(mk.p);
+    pp->cur = pb.p;
+    pp->sysidx1 = (int)i + 1;
+    pp_stream(pp, toks, cnt, sub, depth + 1, 1, pp->aout);
+    pp->cur = saved;
+    pp->sysidx1 = savedidx;
+    memset(&mk, 0, sizeof mk);
+    bfmt(&mk, "# %d \"%s\"\n", dl + 1, saved);
+    push_marker(pp->aout, mk.p);
+    free(mk.p);
+    free(sub);
+    free(nm);
+    return;
+  }
+  die("cannot find a system header in the profile's directories", nm);
+}
+
+/* whether a header of a #if __has_include test exists: an angle name in the system directories, a quoted one beside
+ * the file or in incdir */
+static int pp_has_include(Pp *pp, const Tok *dt, size_t dn) {
+  char *nm;
+  size_t i;
+  if (!dn)
+    return 0;
+  if (isp(&dt[0], "<")) {
+    nm = pp_angle_name(dt, dn);
+    for (i = 0; automod_sysdirs[i]; i++) {
+      Buf pb = {0};
+      int ok;
+      bfmt(&pb, "%s/%s", automod_sysdirs[i], nm);
+      ok = access(pb.p, F_OK) == 0;
+      free(pb.p);
+      if (ok) {
+        free(nm);
+        return 1;
+      }
+    }
+    free(nm);
+    return 0;
+  }
+  if (dt[0].kind == T_STR && dt[0].len >= 2) {
+    Buf pb = {0};
+    char *q = xstrndup(dt[0].s + 1, dt[0].len - 2);
+    int ok = 0;
+    if (pp->cur) {
+      char *d = dirof(pp->cur);
+      bfmt(&pb, "%s/%s", d, q);
+      ok = access(pb.p, F_OK) == 0;
+      free(d);
+      free(pb.p);
+      pb.p = NULL;
+    }
+    if (!ok && pp->incdir) {
+      bfmt(&pb, "%s/%s", pp->incdir, q);
+      ok = access(pb.p, F_OK) == 0;
+      free(pb.p);
+    }
+    free(q);
+    return ok;
+  }
+  return 0;
+}
+
 /* The tokens of a file read for the analyzer, kept while the file's text stays the same: the analyzer's units all
  * include the same headers, and a file is lexed once, not once for each unit. Keyed by path and a hash of the text. */
 static uint64_t fnv_add(uint64_t h, const void *p, size_t n);
@@ -2860,6 +3005,7 @@ static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
   if (pp->analysis) {
     char *sub = dirof(path);
     const char *saved = pp->cur;
+    int dl = pp->dline;
     Buf mk = {0};
     bfmt(&mk, "# 1 \"%s\"\n", path);
     push_marker(pp->aout, mk.p);
@@ -2868,7 +3014,7 @@ static void pp_include(Pp *pp, const Tok *dt, size_t dn, const char *dir,
     pp_stream(pp, toks, cnt, sub, depth + 1, 1, pp->aout);
     pp->cur = saved;
     memset(&mk, 0, sizeof mk);
-    bfmt(&mk, "# %d \"%s\"\n", pp->dline + 1, saved);
+    bfmt(&mk, "# %d \"%s\"\n", dl + 1, saved);
     push_marker(pp->aout, mk.p);
     free(mk.p);
     free(sub);
@@ -2959,7 +3105,9 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
           mundef(pp, dt[0].s, dt[0].len);
       } else if (on && wis(w, wl, "include")) {
         pp->dline = t->line + (int)adj;
-        if (emit && pp->analysis && dn && isp(&dt[0], "<")) {
+        if (emit && pp->analysis && pp->canon && dn && isp(&dt[0], "<")) {
+          pp_sysinclude(pp, dt, dn, 0, depth);
+        } else if (emit && pp->analysis && dn && isp(&dt[0], "<")) {
           /* a system header is the compiler's to read: its #include stays in the output, as written */
           Buf ib = {0};
           size_t q;
@@ -2980,6 +3128,12 @@ static void pp_stream(Pp *pp, const Tok *raw, size_t n, const char *dir,
             free(mk.p);
           }
         } else
+          pp_include(pp, dt, dn, dir, depth);
+      } else if (on && wis(w, wl, "include_next")) {
+        pp->dline = t->line + (int)adj;
+        if (emit && pp->analysis && pp->canon && dn && isp(&dt[0], "<"))
+          pp_sysinclude(pp, dt, dn, (size_t)pp->sysidx1, depth);
+        else
           pp_include(pp, dt, dn, dir, depth);
       } else if (on && emit && pp->analysis && wis(w, wl, "line")) {
         Buf lb = {0};
@@ -18677,6 +18831,19 @@ static void analysis_text(const TV *v, Buf *o) {
 
 /* A unit's analyzer input without the system preprocessor: its project headers are expanded with their declarations,
  * and a system include is left out. cpath is the unit's file, which the markers name, as cc names it. */
+/* the canonical mode of automod cpp: the profile's macros, and system headers read in full */
+static int g_canon_cpp;
+
+/* one #define line of the profile: its tokens after #define go to define_macro */
+static void pp_define_line(Pp *pp, const char *line) {
+  size_t cnt = 0;
+  const char *body = line + strlen("#define ");
+  Tok *t = lex(body, strlen(body), &cnt);
+  if (cnt)
+    define_macro(pp, t, cnt);
+  free(t);
+}
+
 static void analysis_input(const char *text, size_t len, const char *cpath, const char *dir, const char *cdir, Buf *o) {
   Pp *pp = calloc(1, sizeof *pp);
   TV out = {0};
@@ -18685,13 +18852,20 @@ static void analysis_input(const char *text, size_t len, const char *cpath, cons
   Buf mk = {0};
   if (!pp)
     die("out of memory", NULL);
-  define_text(pp, "__STDC__", "1");
-  define_text(pp, "__STDC_VERSION__", "199901L");
-  define_text(pp, "__GNUC__", "14");
-  define_text(pp, "__GNUC_MINOR__", "2");
-  define_text(pp, "__linux__", "1");
-  define_text(pp, "__x86_64__", "1");
-  define_text(pp, "__LP64__", "1");
+  if (g_canon_cpp) {
+    size_t k;
+    for (k = 0; automod_profile[k]; k++)
+      pp_define_line(pp, automod_profile[k]);
+    pp->canon = 1;
+  } else {
+    define_text(pp, "__STDC__", "1");
+    define_text(pp, "__STDC_VERSION__", "199901L");
+    define_text(pp, "__GNUC__", "14");
+    define_text(pp, "__GNUC_MINOR__", "2");
+    define_text(pp, "__linux__", "1");
+    define_text(pp, "__x86_64__", "1");
+    define_text(pp, "__LP64__", "1");
+  }
   pp->analysis = 1;
   pp->aout = &out;
   pp->incdir = cdir;
@@ -27788,8 +27962,9 @@ int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "types"))
     return ta_run(argv[2], stdout, 0);
   if (argc == 3 && !strcmp(argv[1], "cpp")) {
-    /* the local preprocessor's output for a file, as a unit's copy would be made */
+    /* the local preprocessor's canonical output for a file: the profile's macros, and the system headers read in full */
     size_t len = 0;
+    g_canon_cpp = 1;
     char *text = slurp(argv[2], &len);
     Buf o = {0};
     if (!text) {

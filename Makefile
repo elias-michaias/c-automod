@@ -8,7 +8,7 @@ all: automod
 BUILTINS ?= 1
 BUILTIN_DEFS = $(if $(filter 1,$(BUILTINS)),-DAUTOMOD_BUILTINS)
 
-automod: automod.c
+automod: automod.c profile.h
 	$(CC) $(CFLAGS) $(BUILTIN_DEFS) -o $@ automod.c
 
 # every test: the projects in tests/cases, and the language server's in tests/lsp (tests/run.py)
