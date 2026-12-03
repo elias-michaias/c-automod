@@ -10490,12 +10490,28 @@ static int ta_skip_attr(ta_P *p) {
 
 static int ta_auto_sig(ta_P *p);
 
+/* the typeof keywords: C23's and GNU's, and the unqualified forms, which drop the operand's qualifiers */
+static int ta_typeof_word(const char *s) {
+  static const char *const w[] = {"typeof", "__typeof__", "__typeof", "typeof_unqual", "__typeof_unqual__",
+                                  "__typeof_unqual", NULL};
+  int i;
+  for (i = 0; w[i]; i++)
+    if (!strcmp(s, w[i]))
+      return 1;
+  return 0;
+}
+
+static int ta_unqual_word(const char *s) {
+  return !strncmp(s, "typeof_unqual", 13) || !strncmp(s, "__typeof_unqual", 15);
+}
+
 static int ta_starts_type(ta_P *p) {
   ta_Tok *k = ta_pk(p);
   return k->kind == ta_TK_ID && (ta_builtin_word(k->text) || ta_qual_bit(k->text) || ta_typedef_find(k->text) ||
                               !strcmp(k->text, "struct") || !strcmp(k->text, "union") ||
                               !strcmp(k->text, "enum") || !strcmp(k->text, "const") ||
-                              !strcmp(k->text, "__auto_type") || (!strcmp(k->text, "auto") && ta_auto_sig(p)));
+                              !strcmp(k->text, "__auto_type") || (!strcmp(k->text, "auto") && ta_auto_sig(p)) ||
+                              (ta_typeof_word(k->text) && ta_is(ta_pk_at(p, 1), "(")));
 }
 
 static void ta_skip_attrs(ta_P *p) {
@@ -11960,6 +11976,9 @@ static int ta_auto_sig(ta_P *p) {
   return ta_is(ta_pk_at(p, j + 1), "=") || ta_is(ta_pk_at(p, j + 1), ";") || ta_is(ta_pk_at(p, j + 1), ",");
 }
 
+static ta_Type *ta_typeof_operand(ta_P *p);
+static void ta_typeof_row(ta_Tok *at, ta_Type *t);
+
 static void ta_spec(ta_P *p, ta_Spec *s) {
   memset(s, 0, sizeof *s);
   for (;;) {
@@ -11996,6 +12015,18 @@ static void ta_spec(ta_P *p, ta_Spec *s) {
       ta_expect(p, ")");
       s->type = inner;
       s->quals |= ta_Q_ATOMIC;
+    } else if (ta_typeof_word(k->text) && ta_is(ta_pk_at(p, 1), "(")) {
+      /* typeof(type) or typeof(expr): the operand's type, as it is (a variable keeps its qualifiers); typeof_unqual drops
+       * them. The row goes at the keyword: the types pass's rows give the declaration its type. */
+      ta_Type *t;
+      ta_adv(p);
+      ta_adv(p);
+      t = ta_typeof_operand(p);
+      ta_expect(p, ")");
+      if (ta_unqual_word(k->text))
+        t = ta_unq(t);
+      ta_typeof_row(k, t);
+      s->type = t;
     } else if (ta_qual_bit(k->text)) {
       s->quals |= ta_qual_bit(k->text);
       ta_adv(p);
@@ -12792,6 +12823,26 @@ static ta_Type *ta_common_type(ta_Type *a, ta_Type *b) {
 }
 
 static void ta_brow(ta_Tok *pos, const char *kind, const char *ta_canon);
+
+/* a row outside a body (a file-scope declaration's typeof) goes straight to the rows, as the body's do when they're flushed */
+static void ta_row_now(ta_Tok *pos, const char *kind, const char *canon) {
+  if (ta_body_active) {
+    ta_brow(pos, kind, canon);
+    return;
+  }
+  fprintf(ta_decls_out, "%s\t%d\t%d\t%s\t\t%s\n", ta_basename_of(ta_files[pos->file]), pos->line, pos->col, kind,
+          canon);
+}
+
+/* the row of a typeof: its type's C spelling at the keyword, or the reason there is none */
+static void ta_typeof_row(ta_Tok *at, ta_Type *t) {
+  char *c = ta_cspell(t);
+  if (strchr(c, '(') || strchr(c, '[') || strstr(c, " @"))
+    ta_row_now(at, "TypeofRefuse", "its type has no C name (an anonymous tag, a function, or an array): name it with a typedef");
+  else
+    ta_row_now(at, "TypeofDecl", c);
+  free(c);
+}
 
 /* the row of an auto declaration: its type's C spelling at the keyword, or the reason there is none */
 static void ta_auto_row(ta_Tok *at, ta_Type *t) {
@@ -14096,6 +14147,14 @@ static ta_Ex *ta_ex_assign(ta_P *p) {
     return ta_compound_assign(k->text, l, ta_rv(ta_ex_assign(p)));
   }
   return l;
+}
+
+/* the type of a typeof's operand: a type name, or an expression's type before any conversion */
+static ta_Type *ta_typeof_operand(ta_P *p) {
+  ta_Type *t = ta_type_name_at(p);
+  if (!t)
+    t = ta_ex_expr(p)->t;
+  return t;
 }
 
 static ta_Ex *ta_ex_expr(ta_P *p) {
@@ -18975,6 +19034,30 @@ static AutoSite *auto_sites(const char *s, size_t n, const char *file0, int logi
         x.col = (long)(i - col0) + 1;
         x.file = xstrdup(file);
         PUSH(a, na, ca, x);
+      } else if (l >= 6 && l < 32) {
+        /* typeof(...): the whole operator, from the keyword to its closing parenthesis, is the site */
+        char w[32];
+        size_t q = auto_ws(s, n, e), d = 0, c;
+        memcpy(w, s + i, l);
+        w[l] = 0;
+        if (ta_typeof_word(w) && q < n && s[q] == '(') {
+          for (c = q; c < n; c++) {
+            if (s[c] == '(')
+              d++;
+            else if (s[c] == ')' && --d == 0)
+              break;
+          }
+          if (c < n) {
+            AutoSite x;
+            x.off = i;
+            x.len = c + 1 - i;
+            x.line = line;
+            x.col = (long)(i - col0) + 1;
+            x.file = xstrdup(file);
+            PUSH(a, na, ca, x);
+            e = c + 1;
+          }
+        }
       }
       i = e;
       continue;
@@ -19313,7 +19396,8 @@ static int auto_rewrite(const Mod *m, const char *stem, const char *text, size_t
     long col = c2 ? atol(c2 + 1) : 0;
     if (!row_split(rows[i], &file, &nm, &tyr, &line, &kind))
       continue;
-    if (strcmp(kind, "AutoDecl") && strcmp(kind, "AutoRefuse"))
+    if (strcmp(kind, "AutoDecl") && strcmp(kind, "AutoRefuse") && strcmp(kind, "TypeofDecl") &&
+        strcmp(kind, "TypeofRefuse"))
       continue;
     x.file = file;
     x.kind = kind;
@@ -19336,7 +19420,7 @@ static int auto_rewrite(const Mod *m, const char *stem, const char *text, size_t
       if (ar[r].line != x->line || strcmp(ar[r].file, x->file))
         continue;
       if (seen++ == ord) {
-        if (!strcmp(ar[r].kind, "AutoRefuse"))
+        if (!strncmp(ar[r].kind, "AutoRefuse", 10) || !strncmp(ar[r].kind, "TypeofRefuse", 12))
           refuse = ar[r].ty;
         else
           ty = ar[r].ty;
@@ -19348,7 +19432,10 @@ static int auto_rewrite(const Mod *m, const char *stem, const char *text, size_t
     if (!ty) {
       if (unres && ul == x->line && un)
         die("the type of this auto depends on a name that isn't declared here", un);
-      die("the type of this auto can't be inferred: the analyzer couldn't type its body, so a name in it is unknown or unsupported", where);
+      die(!strncmp(atext + x->off, "typeof", 6) || !strncmp(atext + x->off, "__typeof", 8)
+              ? "the type of this typeof can't be inferred: the analyzer couldn't type its operand, so a name in it is unknown or unsupported"
+              : "the type of this auto can't be inferred: the analyzer couldn't type its body, so a name in it is unknown or unsupported",
+          where);
     }
     bput(out, text + pos, st[i].off - pos);
     bput(out, ty, strlen(ty));
@@ -26931,7 +27018,6 @@ static void mono_stage_finish(Mod *ms, size_t n) {
     free(text);
     free(dst.p);
   }
-  mono_check_tree(MONO_DIR);
 }
 
 /* The monomorphized build is a second run of the same command, with AUTOMOD_MONO_STAGE set: it does the expansion
@@ -27913,6 +27999,9 @@ int main(int argc, char **argv) {
       auto_units(ms, n, nroot);
     }
 #endif
+    /* the monomorphized output is checked once the pass has written its types */
+    if (!g_infer && g_mono_run)
+      mono_check_tree(MONO_DIR);
     if (g_mono)
       mono_spawn(argc, argv);
   } else if (!strcmp(cmd, "gen")) {
