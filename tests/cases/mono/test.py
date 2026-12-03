@@ -24,7 +24,7 @@ FILES = ('vec.c', 'use0.c', 'use1.c', 'use2.c', 'app.c')
 
 def fixtures(q):
     # vec_op1 calls vec_op0 in the template's body: a call inside an instance, resolved per instance
-    q.write('types.h', 'typedef int ty0;\ntypedef double ty1;\ntypedef char ty2;\n')
+    q.write('types.h', '#ifndef TYPES_H\n#define TYPES_H\ntypedef int ty0;\ntypedef double ty1;\ntypedef char ty2;\n#endif\n')
     q.write('vec.c', '#define module vec\n#include "mod.h"\n#include "types.h"\n'
             'struct vec(t) { t items[8]; int len; };\n' +
             ''.join(f'int vec_op{i}(t)(struct vec(t) *v, t x) {{ {body} }}\n'
