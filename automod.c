@@ -26499,11 +26499,10 @@ static int unp_default(const Mod *m) {
   return 0;
 }
 
-/* the copy of one file: the declared names it uses, renamed. The build compiles the copy (its unit), as it does a
- * split module's; the module's items are the copy's. */
-static void unp_rewrite(Mod *m, const char *root, const char *out, char **decl, size_t nd, const char *mod) {
+/* The renamed text of one file: the declared names it uses, renamed. The checks run here, on the text and the names, so a
+ * text that was renamed before, with the same names, passes them too. */
+static void unp_renamed(const Mod *m, char **decl, size_t nd, const char *mod, Buf *b) {
   size_t x, pos = 0;
-  Buf b = {0};
   Buf want = {0};
   for (x = 0; x < m->ntok; x++) {
     const Tok *t = &m->tok[x];
@@ -26529,25 +26528,253 @@ static void unp_rewrite(Mod *m, const char *root, const char *out, char **decl, 
     i = unp_index(decl, nd, t->s, t->len);
     if (i >= 0) {
       size_t off = t->off;
-      bput(&b, m->src + pos, off - pos);
+      bput(b, m->src + pos, off - pos);
       want.n = 0;
       bfmt(&want, "%s_%s", mod, decl[i]);
-      bput(&b, want.p, want.n);
+      bput(b, want.p, want.n);
       pos = off + t->len;
     }
   }
-  bput(&b, m->src + pos, m->srclen - pos);
-  unp_blank_marker(&b);
+  bput(b, m->src + pos, m->srclen - pos);
+  unp_blank_marker(b);
   free(want.p);
-  {
-    /* a plain module's copy is what the build compiles; a signature or functor is compiled through its uses */
-    Mod nm;
-    if (m->modname && !m->npar)
-      nm = module_unit(m, m->path, b.p, b.n, root, out);
-    else
-      nm = load_text(m->path, b.p, b.n, root);
-    detect_template(&nm);
-    *m = nm;
+}
+
+/* The module's copy of its renamed text: a plain module's is the unit the build compiles, and a signature or functor
+ * is compiled through its uses. Takes the text. */
+static void unp_reload(Mod *m, const char *root, const char *out, Buf *b) {
+  Mod nm;
+  if (m->modname && !m->npar)
+    nm = module_unit(m, m->path, b->p, b->n, root, out);
+  else
+    nm = load_text(m->path, b->p, b->n, root);
+  detect_template(&nm);
+  *m = nm;
+  b->p = NULL;
+  b->n = 0;
+}
+
+/* The names a file declares, as its scan reads them, with the lines they're on. Reading them preprocesses and parses
+ * the file, so they're cached, in .automod/unprefixed.names: for each file, a line "@ <path> <hash>", where the hash is
+ * of the file's text and the cpp flags, and then one "name line" per name. A file whose text and flags are unchanged
+ * keeps its names. The checks that depend on the module's name still run on every hub. The file is rewritten only when
+ * an entry changes, and it keeps only the entries of files this run read. */
+#define UNP_CACHE AUTO_DIR "/unprefixed.names"
+
+typedef struct {
+  char *name;
+  long line;
+} UName;
+
+typedef struct {
+  UName *v;
+  size_t n, c;
+} UNames;
+
+typedef struct {
+  char *path;
+  uint64_t h;
+  UNames u;
+  uint64_t rk;   /* the key of the renamed text, which is of the file's text and the group's names */
+  Buf text;      /* the renamed text for rk, if hastext */
+  int hastext;
+  int used, dirty;
+} UEntry;
+
+static UEntry *g_uc;
+static size_t g_nuc, g_cuc;
+static int g_uc_loaded;
+
+static void unp_names_add(UNames *u, char *name, long line) {
+  if (u->n == u->c) {
+    u->c = u->c ? u->c * 2 : 16;
+    u->v = xrealloc(u->v, u->c * sizeof *u->v);
+  }
+  u->v[u->n].name = name;
+  u->v[u->n].line = line;
+  u->n++;
+}
+
+static void unp_names_free(UNames *u) {
+  size_t k;
+  for (k = 0; k < u->n; k++)
+    free(u->v[k].name);
+  free(u->v);
+  memset(u, 0, sizeof *u);
+}
+
+static uint64_t unp_file_hash(const Mod *m) {
+  uint64_t h = fnv_add(1469598103934665603ULL, "unp1", 4);
+  h = fnv_add(h, g_cppflags, strlen(g_cppflags));
+  return fnv_add(h, m->src, m->srclen);
+}
+
+/* the cache, read once: its entries, each marked as the run uses it */
+static void unp_cache_load(void) {
+  size_t len = 0, p = 0;
+  char *text;
+  if (g_uc_loaded)
+    return;
+  g_uc_loaded = 1;
+  text = slurp(UNP_CACHE, &len);
+  while (text && p < len) {
+    char *nl = memchr(text + p, '\n', len - p);
+    size_t e = nl ? (size_t)(nl - text) : len;
+    if (e - p > 2 && text[p] == '>' && text[p + 1] == ' ' && g_nuc) {
+      /* the renamed text of the last file: its key, its length, then the text */
+      char *sp = memchr(text + p + 2, ' ', e - p - 2);
+      size_t tl;
+      UEntry *x = &g_uc[g_nuc - 1];
+      if (!sp)
+        break;
+      tl = (size_t)strtoul(sp + 1, NULL, 10);
+      if (e + 1 + tl > len)
+        break;
+      x->rk = strtoull(text + p + 2, NULL, 16);
+      bput(&x->text, text + e + 1, tl);
+      x->hastext = 1;
+      p = e + 1 + tl + 1;
+      continue;
+    }
+    if (e - p > 2 && text[p] == '@' && text[p + 1] == ' ') {
+      char *sp = memchr(text + p + 2, ' ', e - p - 2);
+      UEntry *x;
+      if (!sp)
+        break;
+      if (g_nuc == g_cuc) {
+        g_cuc = g_cuc ? g_cuc * 2 : 16;
+        g_uc = xrealloc(g_uc, g_cuc * sizeof *g_uc);
+      }
+      x = &g_uc[g_nuc++];
+      memset(x, 0, sizeof *x);
+      x->path = xstrndup(text + p + 2, (size_t)(sp - (text + p + 2)));
+      x->h = strtoull(sp + 1, NULL, 16);
+    } else if (g_nuc && e > p) {
+      char *sp = memchr(text + p, ' ', e - p);
+      if (sp)
+        unp_names_add(&g_uc[g_nuc - 1].u, xstrndup(text + p, (size_t)(sp - (text + p))),
+                      strtol(sp + 1, NULL, 10));
+    }
+    p = e + 1;
+  }
+  free(text);
+}
+
+/* the cached names of path, if they're for the text with hash h: they're copied into u */
+static int unp_cache_get(const char *path, uint64_t h, UNames *u) {
+  size_t k;
+  unp_cache_load();
+  for (k = 0; k < g_nuc; k++) {
+    UEntry *x = &g_uc[k];
+    size_t q;
+    if (strcmp(x->path, path))
+      continue;
+    x->used = 1;
+    if (x->h != h)
+      return 0;
+    for (q = 0; q < x->u.n; q++)
+      unp_names_add(u, xstrdup(x->u.v[q].name), x->u.v[q].line);
+    return 1;
+  }
+  return 0;
+}
+
+/* the renamed text of path, if it was made for the key rk: copied into b */
+static int unp_text_get(const char *path, uint64_t rk, Buf *b) {
+  size_t k;
+  unp_cache_load();
+  for (k = 0; k < g_nuc; k++) {
+    UEntry *x = &g_uc[k];
+    if (strcmp(x->path, path))
+      continue;
+    if (!x->hastext || x->rk != rk)
+      return 0;
+    bput(b, x->text.p, x->text.n);
+    return 1;
+  }
+  return 0;
+}
+
+/* keeps the renamed text of path, for the key rk. The file's names were put or got this run. */
+static void unp_text_put(const char *path, uint64_t rk, const Buf *b) {
+  size_t k;
+  for (k = 0; k < g_nuc; k++) {
+    UEntry *x = &g_uc[k];
+    if (strcmp(x->path, path))
+      continue;
+    free(x->text.p);
+    x->text = (Buf){0};
+    bput(&x->text, b->p, b->n);
+    x->rk = rk;
+    x->hastext = 1;
+    x->dirty = 1;
+    return;
+  }
+}
+
+static void unp_cache_put(const char *path, uint64_t h, const UNames *u) {
+  size_t k, q;
+  UEntry *x = NULL;
+  for (k = 0; k < g_nuc && !x; k++)
+    if (!strcmp(g_uc[k].path, path))
+      x = &g_uc[k];
+  if (!x) {
+    if (g_nuc == g_cuc) {
+      g_cuc = g_cuc ? g_cuc * 2 : 16;
+      g_uc = xrealloc(g_uc, g_cuc * sizeof *g_uc);
+    }
+    x = &g_uc[g_nuc++];
+    memset(x, 0, sizeof *x);
+    x->path = xstrdup(path);
+  }
+  unp_names_free(&x->u);
+  x->h = h;
+  x->used = 1;
+  x->dirty = 1;
+  for (q = 0; q < u->n; q++)
+    unp_names_add(&x->u, xstrdup(u->v[q].name), u->v[q].line);
+}
+
+/* writes the cache when an entry changed; the entries no file of this run read are dropped */
+static void unp_cache_save(void) {
+  Buf b = {0};
+  size_t k, q;
+  int dirty = 0;
+  for (k = 0; k < g_nuc; k++)
+    dirty |= g_uc[k].dirty || !g_uc[k].used;
+  if (!dirty)
+    return;
+  for (k = 0; k < g_nuc; k++) {
+    if (!g_uc[k].used)
+      continue;
+    bfmt(&b, "@ %s %016llx\n", g_uc[k].path, (unsigned long long)g_uc[k].h);
+    for (q = 0; q < g_uc[k].u.n; q++)
+      bfmt(&b, "%s %ld\n", g_uc[k].u.v[q].name, g_uc[k].u.v[q].line);
+    if (g_uc[k].hastext) {
+      bfmt(&b, "> %016llx %lu\n", (unsigned long long)g_uc[k].rk, (unsigned long)g_uc[k].text.n);
+      bput(&b, g_uc[k].text.p, g_uc[k].text.n);
+      bputc(&b, '\n');
+    }
+  }
+  write_if_changed(UNP_CACHE, b.p ? b.p : "", b.n);
+  free(b.p);
+}
+
+/* the names a file declares, read from its scan: the throwaway copy is preprocessed and parsed */
+static void unp_collect(const Mod *m, const char *root, UNames *u) {
+  Mod tmp = load_text(m->path, xstrndup(m->src, m->srclen), m->srclen, root);
+  size_t k;
+  preprocess_local(&tmp);
+  parse(&tmp);
+  for (k = 0; k < tmp.nit; k++) {
+    const Item *it = &tmp.it[k];
+    const char *c[3] = {it->name, it->def1, it->def2};
+    size_t q;
+    if (it->kind != I_BODY || (it->text && unp_static(it->text)))
+      continue;
+    for (q = 0; q < 3; q++)
+      if (c[q])
+        unp_names_add(u, xstrdup(c[q]), it->oline);
   }
 }
 
@@ -26559,6 +26786,7 @@ static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char
   for (i = 0; i < *np; i++) {
     char **decl = NULL;
     size_t nd = 0, cd = 0, k;
+    uint64_t gh;
     int first = 1, any = 0;
     const char *key = unp_key(&ms[i]);
     if (!key)
@@ -26574,44 +26802,54 @@ static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char
     if (!any)
       continue;
     for (j = i; j < *np; j++) {
+      UNames u = {0};
+      uint64_t h;
+      size_t q;
       if (!unp_key(&ms[j]) || strcmp(unp_key(&ms[j]), key))
         continue;
-      /* the names are the file's declarations, as the scan reads them: a throwaway copy is preprocessed and parsed */
-      Mod tmp = load_text(ms[j].path, xstrndup(ms[j].src, ms[j].srclen), ms[j].srclen, root);
-      preprocess_local(&tmp);
-      parse(&tmp);
-      for (k = 0; k < tmp.nit; k++) {
-        const Item *it = &tmp.it[k];
-        const char *c[3] = {it->name, it->def1, it->def2};
-        if (it->kind != I_BODY)
-          continue;
-        size_t q;
-        if (it->text && unp_static(it->text))
-          continue;
-        for (q = 0; q < 3; q++) {
-          if (!c[q])
-            continue;
-          if (!strcmp(c[q], key)) {
-            /* the file's name is its prefix: the main type is t, which becomes <name>_t, as in OCaml */
-            char msg[256];
-            snprintf(msg, sizeof msg,
-                     "'%s' is the %s's own name, and it would become %s_%s: name the main type t, which is %s_t",
-                     c[q], ms[i].modname ? "module" : "signature", key, c[q], key);
-            fail_at(&ms[j], it->oline, msg);
-          }
-          if (!unp_kept(c[q], key))
-            unp_add(&decl, &nd, &cd, c[q]);
-        }
+      h = unp_file_hash(&ms[j]);
+      if (!unp_cache_get(ms[j].path, h, &u)) {
+        unp_collect(&ms[j], root, &u);
+        unp_cache_put(ms[j].path, h, &u);
       }
+      for (q = 0; q < u.n; q++) {
+        const char *name = u.v[q].name;
+        if (!strcmp(name, key)) {
+          /* the file's name is its prefix: the main type is t, which becomes <name>_t, as in OCaml */
+          char msg[256];
+          snprintf(msg, sizeof msg,
+                   "'%s' is the %s's own name, and it would become %s_%s: name the main type t, which is %s_t",
+                   name, ms[i].modname ? "module" : "signature", key, name, key);
+          fail_at(&ms[j], (int)u.v[q].line, msg);
+        }
+        if (!unp_kept(name, key))
+          unp_add(&decl, &nd, &cd, name);
+      }
+      unp_names_free(&u);
     }
     qsort(decl, nd, sizeof *decl, unp_cmp);
+    gh = fnv_add(1469598103934665603ULL, key, strlen(key));
+    gh = fnv_add(gh, out, strlen(out));
+    for (k = 0; k < nd; k++)
+      gh = fnv_add(gh, decl[k], strlen(decl[k]) + 1);
     for (j = i; j < *np; j++)
       if (unp_key(&ms[j]) && !strcmp(unp_key(&ms[j]), key))
-        unp_rewrite(&ms[j], root, out, decl, nd, key);
+        {
+          /* the renamed text depends on the file's text and on the group's names: unchanged, it's kept */
+          uint64_t rk = fnv_add(unp_file_hash(&ms[j]), &gh, sizeof gh);
+          Buf txt = {0};
+          if (!unp_text_get(ms[j].path, rk, &txt)) {
+            unp_renamed(&ms[j], decl, nd, key, &txt);
+            unp_text_put(ms[j].path, rk, &txt);
+          }
+          unp_reload(&ms[j], root, out, &txt);
+          free(txt.p);
+        }
     for (k = 0; k < nd; k++)
       free(decl[k]);
     free(decl);
   }
+  unp_cache_save();
 }
 
 int main(int argc, char **argv) {

@@ -108,15 +108,20 @@ Unity builds need a parallel build to pay off. Hub time doesn't change with `uni
 
 ## Unprefixed modules
 
-`bench/unprefixed.py` builds the same N modules twice: prefixed names (the control), and `#define unprefixed` with bare names. The two groups must have the same symbols and print the same, and they do. Times are the median of five runs, in milliseconds, control then unprefixed. `cc` is the summed `cc -O0 -c` of what each build compiles, in seconds.
+`bench/unprefixed.py` builds the same N modules twice: prefixed names (the control), and `#define unprefixed` with bare names. The two groups must have the same symbols and print the same, and they do. Times are the median of five runs, in milliseconds, control then unprefixed. The cold runs start with no `.automod` folder. The edit runs change one function body, so the run cache can't skip them. `cc` is the summed `cc -O0 -c` of what each build compiles, in seconds.
 
 | modules, functions each | cold hub | hub after one edit | cc | files written | header |
 |---|---|---|---|---|---|
-| 10, 10 | 8.4 / 9.9 | 7.7 / 9.2 | 0.22 / 0.21 | 58 / 68 | 1108 B both |
-| 50, 10 | 16.5 / 24.7 | 15.4 / 22.6 | 1.01 / 1.00 | 218 / 268 | 2948 B both |
-| 200, 10 | 53.5 / 85.7 | 48.7 / 77.3 | 3.98 / 3.94 | 818 / 1018 | 10048 B both |
-| 10, 40 | 11.5 / 17.1 | 10.8 / 16.7 | 0.39 / 0.39 | 58 / 68 | 1108 B both |
-| 50, 40 | 33.0 / 59.4 | 30.4 / 57.2 | 1.87 / 1.90 | 218 / 268 | 2948 B both |
-| 200, 40 | 117.4 / 222.2 | 109.4 / 212.1 | 7.44 / 7.54 | 818 / 1018 | 10048 B both |
+| 10, 10 | 8.2 / 10.4 | 8.0 / 8.5 | 0.22 / 0.22 | 58 / 69 | 1108 B both |
+| 50, 10 | 16.5 / 25.3 | 15.0 / 19.4 | 1.03 / 1.01 | 218 / 269 | 2948 B both |
+| 200, 10 | 55.2 / 90.5 | 48.6 / 64.3 | 4.06 / 4.02 | 818 / 1019 | 10048 B both |
+| 10, 40 | 11.9 / 17.8 | 11.4 / 13.9 | 0.40 / 0.40 | 58 / 69 | 1108 B both |
+| 50, 40 | 32.8 / 62.9 | 30.9 / 43.6 | 1.91 / 1.90 | 218 / 269 | 2948 B both |
+| 200, 40 | 119.9 / 237.1 | 112.5 / 159.2 | 7.59 / 7.59 | 818 / 1019 | 10048 B both |
 
-The compile step is the same, since the unprefixed group's copies compile to the same code. The hub is slower, by about 1.5 to 2 times, and the cost has two parts. The hub reads each unprefixed module once more to collect its names, which is most of the cost at 40 functions per module (about 13 ms of the 25 ms hook at 50 modules). Writing one unit copy per module is the rest. The cost grows with the names each module declares, so the rewrite looks names up by binary search over a sorted list, not a linear scan. The first version scanned linearly, and at 40 functions per module it took 90 ms cold at 50 modules, against 59 ms now.
+The compile step is the same, since the unprefixed group's copies compile to the same code. The hub is slower, and the cost has two parts:
+
+- **Collecting the names** reads each unprefixed file once to find its declared names, which preprocesses and parses it. The result is cached in `.automod/unprefixed.names`, keyed by the file's text and the cpp flags, so only a changed file is read again. A cold build has no cache, so it pays this for every file. That's about half the cold cost at 40 functions per module.
+- **Renaming** writes each file's renamed text, and the unit copy that the build compiles. The renamed text is cached too, keyed by the file's text and the group's names, so a body edit reuses the text of every other file. What's left on an edit is writing and reading the unit copies.
+
+The cost grows with the names each module declares, since the rename looks names up by binary search over a sorted list. A first version scanned linearly, and at 40 functions per module it took 90 ms cold at 50 modules, against 59 ms now.
