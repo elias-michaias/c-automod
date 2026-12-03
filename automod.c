@@ -21341,6 +21341,82 @@ static void auto_units(const Mod *ms, size_t n, const char *root) {
 
 /* the auto declarations of the template instances, rewritten in their sources before they're parsed, so the header and
  * the generated files have the types too */
+/* The operands and conditions of each template instance's source: analyzed as the instance's text is (its auto
+ * declarations are typed the same way), with the header's include replaced by the views, and rewritten in the source,
+ * which the views are made from. The views' copy of the instance comes before its own body, so the instance's rows are
+ * the last ones of its file, as many as it has statement expressions. Returns the instances changed. */
+static size_t stmt_instances(Mod *ms, size_t n, const char *root) {
+  size_t k, changed = 0;
+  for (k = 0; k < n; k++) {
+    int iter;
+    if (!ms[k].is_inst || !ms[k].modname || !ms[k].src)
+      continue;
+    for (iter = 0; iter < 8; iter++) {
+      char *gd, *at, *rp;
+      size_t al = 0, nat = 0, nsrc = 0, nl = 0, nr = 0, q;
+      SeSite *va, *vs;
+      char **rows;
+      const char **all, **rt;
+      const char *base = base_of(ms[k].path);
+      Buf out = {0};
+      int did;
+      gd = source_dir(AUTO_DIR);
+      at = instance_source(&ms[k], gd, "mod.h", &al);
+      free(gd);
+      if (!text_has_stmt_expr(at, al)) {
+        free(at);
+        break;
+      }
+      va = se_sites(at, al, &nat);
+      free(va);
+      vs = se_sites(ms[k].src, ms[k].srclen, &nsrc);
+      free(vs);
+      if (!nat || nat != nsrc) {
+        free(at);
+        break;
+      }
+      rp = stmt_rows(&ms[k], ms[k].modname, at, al, root);
+      free(at);
+      if (!rp)
+        break;
+      rows = lines_of(rp, &nl);
+      all = calloc(nl ? nl : 1, sizeof *all);
+      if (!all)
+        die("out of memory", NULL);
+      for (q = 0; q < nl; q++) {
+        char *file, *nm, *tyr, *kind;
+        int line;
+        if (!row_split(rows[q], &file, &nm, &tyr, &line, &kind) || strcmp(file, base))
+          continue;
+        if (!strcmp(kind, "StmtExprValue"))
+          all[nr++] = tyr;
+        else if (!strcmp(kind, "StmtExprRefuse"))
+          all[nr++] = NULL;
+      }
+      if (nr < nat) {
+        free(all);
+        free(rows);
+        free(rp);
+        break;
+      }
+      rt = all + (nr - nat);
+      did = stmt_operands(ms[k].src, ms[k].srclen, rt, nat, &out);
+      free(all);
+      free(rows);
+      free(rp);
+      if (!did) {
+        free(out.p);
+        break;
+      }
+      ms[k].src = out.p;
+      ms[k].srclen = out.n;
+      ms[k].tok = lex(ms[k].src, ms[k].srclen, &ms[k].ntok);
+      changed++;
+    }
+  }
+  return changed;
+}
+
 static size_t auto_instances(Mod *ms, size_t n, const char *root) {
   size_t k, changed = 0;
   for (k = 0; k < n; k++) {
@@ -29878,6 +29954,12 @@ int main(int argc, char **argv) {
     if (!g_infer) {
       /* without the types pass, an instance is analyzed in the header this build writes: when one changes, the
        * header is written again with it */
+      if (stmt_instances(ms, n, nroot)) {
+        if (g_mono_run && !g_infer)
+          run_hub(ms, n, MONO_DIR "/mod.h", MONO_DIR);
+        else
+          run_hub(ms, n, out, AUTO_DIR);
+      }
       if (!auto_rows_ready() && auto_instances(ms, n, nroot)) {
         if (g_mono_run && !g_infer)
           run_hub(ms, n, MONO_DIR "/mod.h", MONO_DIR);
