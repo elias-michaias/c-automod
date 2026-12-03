@@ -23023,6 +23023,14 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
         GL[g] = gl[ord[g]];
         build_module(ms, gl[ord[g]], gh[ord[g]], g_fragments == FRAG_ON ? mdir : hd, &PB[g], &CB[g], &AB[g]);
       }
+      /* the statement-level forms of a module's code are lowered in its text, instances included (their bodies are in
+       * this text), so the header and its signature see the lowered code */
+      for (g = 0; g < no; g++) {
+        Buf lo = {0};
+        lower_stmt_exprs(CB[g].p, CB[g].n, &lo);
+        free(CB[g].p);
+        CB[g] = lo;
+      }
       for (g = 0; g < no; g++) {
         const char *M = ms[GL[g]].modname;
         Buf fp = {0}, frag = {0}, sp = {0};
