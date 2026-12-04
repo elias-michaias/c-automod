@@ -13,7 +13,7 @@ def run(p):
     if shutil.which(harness.CLANG) is None:
         raise harness.Skip('clang is not installed')
     for mode in ['off', 'builtin']:
-        p.write('automod.conf', f'out=mod.h\ndispatch={mode}\n')
+        p.write('automod.conf', f'out=mod.h\ndispatch={'builtin' if mode == 'mono' else mode}\n')
         p.hub('ordered.c', 'setS.c', 'intord.c', 'vec.c', 'set.c', 'app.c')
         for f in FILES:
             p.run([harness.CLANG, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-fsyntax-only', '-I.', f])

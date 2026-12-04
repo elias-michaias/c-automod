@@ -13,7 +13,7 @@ def run(p):
     if not harness.TYPES_PASS:
         raise harness.Skip("needs the types pass, which runs on POSIX systems only")
     for mode in ['c11', 'builtin', 'mono']:
-        p.write('automod.conf', f'out=mod.h\ndispatch={mode}\n')
+        p.write('automod.conf', f'out=mod.h\ndispatch={'builtin' if mode == 'mono' else mode}\n')
         for f in MODULES:
             p.write(f, harness.case('auto_template', f).read_text())
         p.hub(*MODULES)

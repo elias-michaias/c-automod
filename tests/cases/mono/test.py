@@ -1,4 +1,4 @@
-"""The monomorphized build (dispatch=mono). A project with one template and three typed callers builds three
+"""The monomorphized build (dispatch=builtin). A project with one template and three typed callers builds three
 ways: the builtin build, and the monomorphized one under each configuration that touches it (unity, fragments,
 templates=source, and their combinations). Each build is compiled with ninja and linked, and its program must print
 what the builtin build prints. The monomorphized build's machine code must call the same functions as the builtin
@@ -87,7 +87,7 @@ def run(p):
     for conf, label in CONFIGS:
         q = harness.Project(None, 'mono-' + re.sub(r'\W+', '_', conf or 'plain'))
         fixtures(q)
-        extra = 'dispatch=mono\n' + conf + ('\n' if conf else '')
+        extra = 'dispatch=builtin\n' + conf + ('\n' if conf else '')
         out, edges, objs = build_and_run(q, extra, '-std=c99 -pedantic-errors -w -O0', '.automod/mono')
         q.check(out == ref_out, f'{label}: the program should print what the builtin build prints')
         q.check(not any(o.startswith('.automod/mono') is False for o in objs), f'{label}: objects should be in .automod/mono')
@@ -102,14 +102,14 @@ def run(p):
         p.note(f'{label}: same output and call targets as the builtin build')
     # an operation whose type arguments come from the call's function argument: the explicit tuples
     q = harness.Project(harness.case('dispatch_infer'), 'mono-infer')
-    out, edges, objs = build_and_run(q, 'dispatch=mono\n', '-std=c99 -pedantic-errors -w -O0', '.automod/mono',
+    out, edges, objs = build_and_run(q, 'dispatch=builtin\n', '-std=c99 -pedantic-errors -w -O0', '.automod/mono',
                                      files=('option.c', 'app.c', 'run.c'), prog='demo')
     q.check(out == '17', f'the monomorphized dispatch_infer should print 17, printed {out!r}')
     p.note('the explicit-tuple operation (option_map_, own type argument from a function argument) prints 17')
     # a call no instance takes is refused, with its line
     q = harness.Project(None, 'mono-refused')
     fixtures(q)
-    q.write('automod.conf', 'out=mod.h\ndispatch=mono\n')
+    q.write('automod.conf', 'out=mod.h\ndispatch=builtin\n')
     q.write('bad.c', '#define module bad\n#define import (vec)\n#include "mod.h"\n'
             'int bad_f(void) { vec(ty0) a = {{0}, 0}; double d = 1.0; return vec_op0_(&d, 1); }\n')
     q.hub('vec.c', 'use0.c', 'bad.c', ok=False, msg='no instance of vec_op0_ takes these argument types')

@@ -13,13 +13,13 @@ def run(p):
         raise harness.Skip("needs the types pass, which runs on POSIX systems only")
     for mode, std in MODES:
         q = harness.Project(harness.case('dispatch_infer'), 'infer-' + mode)
-        q.write('automod.conf', f'out=mod.h\ndispatch={mode}\n')
+        q.write('automod.conf', f'out=mod.h\ndispatch={'builtin' if mode == 'mono' else mode}\n')
         q.hub('option.c', 'app.c', 'run.c')
         for f in ['app.c', 'run.c']:
             q.cc(std, '-Wall', '-Wextra', '-Werror', '-I.', '-c', f, '-o', f[:-2] + '.o')
         q.link('demo', ['app.o', 'run.o'])
-        q.check(q.output('demo') == '17', f'dispatch={mode} should print 17')
-        p.note(f'dispatch={mode}: the own type argument is read from the call')
+        q.check(q.output('demo') == '17', f'dispatch={'builtin' if mode == 'mono' else mode} should print 17')
+        p.note(f'dispatch={'builtin' if mode == 'mono' else mode}: the own type argument is read from the call')
     q = harness.Project(harness.case('dispatch_infer'), 'infer-refused')
     q.write('automod.conf', 'out=mod.h\ndispatch=c11\n')
     q.write('bad.c', harness.case('dispatch_infer', 'bad', 'bad.c').read_text())

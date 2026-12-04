@@ -16,6 +16,7 @@ A bad value for a key is an error, and the run stops. An unknown key is reported
 | `out` | a path | `mod.h` | Where the header is written, relative to the config's folder. The editor server writes it too. |
 | `typedefs` | `expand`, `c11`, `forbid` | `expand` | How typedefs reach the header. See [typedef modes](language.md#typedef-modes). |
 | `dispatch` | `off`, `c11`, `builtin` | `off` | The dispatch symbols, `NAME_` for a template's functions: `c11` selects with `_Generic`, `builtin` with `__builtin_choose_expr`, and `off` writes none. With either mode, a function with its own type argument reads that argument from the calls, in a first pass of the type analyzer (see [The types pass](internals.md#the-types-pass)). See [Dispatch symbols](language.md#dispatch-symbols). |
+| `monomorphize` | `on`, `off` | `on` | The build compiles monomorphized copies in `.automod/mono/`: each generic call is written as the instance it selects, so the copies need no dispatch symbol. It runs whatever `dispatch` is, which only says what the header gives the editor and tools. `off` skips the second run. See [The monomorphized build](internals.md#the-monomorphized-build-monomorphizeon-the-default). |
 | `templates` | `inline`, `source` | `inline` | Where instance code goes. See [Layout](#layout). |
 | `gen` | a folder name | `gen` | The folder for instance sources when `templates=source`, inside `.automod/`. |
 | `fragments` | `off`, `on` | `off` | Where each module's code goes. See [Layout](#layout). |

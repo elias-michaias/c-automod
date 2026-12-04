@@ -839,7 +839,8 @@ static int g_dispatch = DISP_OFF; /* dispatch= in automod.conf */
  * compiled once like any module, and the header declares its functions. */
 enum { TPL_INLINE, TPL_SOURCE };
 static int g_templates = TPL_INLINE;
-static int g_mono;     /* dispatch=mono: the build compiles monomorphized copies of the modules */
+static int g_mono;     /* the build compiles monomorphized copies of the modules: monomorphize=on, the default */
+static int g_mono_cfg = 1; /* monomorphize= in automod.conf */
 static Mod *g_vtmpls; /* the templates expansion dropped: their views still need them */
 static size_t g_nvtmpls, g_cvtmpls;
 
@@ -5005,6 +5006,9 @@ static void prune_units(const char *dir, const Mod *ms, size_t n) {
   size_t i, k, nn;
   char **names;
   Buf pat = {0};
+  /* the monomorphized run writes no builtin units, so the builtin run's are not its to remove */
+  if (g_mono_run)
+    return;
   bfmt(&pat, "automod: unit for %s,", g_hub);
   names = dir_names(dir, &nn);
   for (i = 0; i < nn; i++) {
@@ -8558,10 +8562,13 @@ static void inst_emit(Buf *o, const Mod *m, Tok *t, size_t n, const unsigned cha
       continue;
     }
     if (cls[i] && cls[i] != keep) {
+      /* the other part's span goes, and its newlines stay: the lines after it keep their numbers, which the rows of
+       * the instance's analysis and the monomorphized build's rewrite both count */
       size_t j = i;
       bput(o, m->src + pos, t[i].off - pos);
       while (j + 1 < n && cls[j + 1] == cls[i])
         j++;
+      put_newlines(o, m->src + t[i].off, t[j].off + t[j].len - t[i].off);
       pos = t[j].off + t[j].len;
       i = j;
       continue;
@@ -9727,8 +9734,9 @@ static void emit_dispatch(Buf *h, const Mod *ms, const Uses *uses, size_t n, siz
   char **gtx = calloc(n ? n : 1, sizeof *gtx);
   if (!gtx)
     die("out of memory", NULL);
-  /* the types pass's header has the configuration's macros, but no dispatch symbols: the types are read from calls */
-  if (g_dispatch == DISP_OFF)
+  /* dispatch=off writes no dispatch symbols into a build's header. The types pass (g_infer) writes its own header, which
+   * declares them even then, since the analysis types the calls the monomorphized build rewrites */
+  if (g_dispatch == DISP_OFF && !g_infer)
     return;
   if (g_infer == 2)
     g_ndtab = 0;
@@ -11606,7 +11614,8 @@ static void types_pass(const char *ad) {
   Buf tp = {0};
   int round;
   /* the types pass is POSIX-only; AUTOMOD_NO_TYPES_PASS=1 runs without it, as Windows does, so the tests can check that */
-  if (g_dispatch == DISP_OFF || g_infer || getenv("AUTOMOD_NO_TYPES_PASS"))
+  /* the monomorphized build types its calls too, so the pass runs when it's on, whatever dispatch is */
+  if ((g_dispatch == DISP_OFF && (!g_mono_cfg || g_lsp)) || g_infer || getenv("AUTOMOD_NO_TYPES_PASS"))
     return;
   bfmt(&tp, "%s/types/tuples.txt", ad);
   for (round = 0;; round++) {
@@ -11631,7 +11640,9 @@ static void types_pass(const char *ad) {
     closed = count_prefix_lines(tp.p, "@closed");
     g_tuples_path = tp.p;
     g_types_ran = 1;
-    if (!pending && (closed || (round > 0 && asked == g_asked_before)))
+    /* the monomorphized build reads the bodies' rows of every instance from the header, so it needs a round in which
+     * each requested instance is in the header: the pass stops once a round asks for nothing new */
+    if (!pending && ((closed && !g_mono_cfg) || (round > 0 && asked == g_asked_before)))
       break;
     g_asked_before = asked;
   }
@@ -19455,7 +19466,7 @@ static PFn *run_probes(const char *dir, const char *name, const Buf *body, const
   bputs(&text, "#define module automod_types\n");
   if (imports->n)
     bfmt(&text, "#define import (%s)\n", imports->p);
-  bputs(&text, "#include \"decls.h\"\n#include \"synth.h\"\n");
+  bputs(&text, "#include \"decls.h\"\n");
   bput(&text, body->p ? body->p : "", body->n);
   /* a probe is a unit like the others: its rows come from the cache when its inputs are the same */
   {
@@ -20126,6 +20137,140 @@ static int tmpl_has_tag(const char *tmpl) {
 
 /* The instance tmpl(args): its struct, declared, and each of the template's dispatch functions, declared and made
  * a candidate. Each instance is declared once per run. Returns 1 if it wasn't declared before. */
+static char *instance_text(const char *tmpl, char **args, size_t nargs, size_t *len, const char **path);
+
+/* a prototype's text with each application of a template, NAME(A, B) where NAME is a template, spelled as its instance
+ * NAME_A_B, innermost first */
+static void synth_spell(Buf *o, const char *t, size_t n) {
+  char *s = xstrndup(t, n);
+  int changed = 1;
+  while (changed) {
+    size_t i, L = strlen(s);
+    changed = 0;
+    for (i = 0; i < L && !changed; i++) {
+      size_t a = i, j, q, tl;
+      int plain = 1, istm = 0;
+      if (!(isalpha((unsigned char)s[i]) || s[i] == '_') || (i && (isalnum((unsigned char)s[i - 1]) || s[i - 1] == '_')))
+        continue;
+      while (a < L && (isalnum((unsigned char)s[a]) || s[a] == '_'))
+        a++;
+      tl = a - i;
+      for (q = 0; q < g_ntmods && !istm; q++)
+        istm = g_tmods[q].modname && strlen(g_tmods[q].modname) == tl && !memcmp(g_tmods[q].modname, s + i, tl);
+      j = a;
+      while (j < L && (s[j] == ' ' || s[j] == '\t'))
+        j++;
+      if (!istm || j >= L || s[j] != '(')
+        continue;
+      for (q = j + 1; q < L && s[q] != ')' && s[q] != '('; q++)
+        if (!(isalnum((unsigned char)s[q]) || s[q] == '_' || s[q] == ',' || s[q] == ' ' || s[q] == '\t' || s[q] == '*'))
+          plain = 0;
+      if (q >= L || s[q] != ')' || !plain)
+        continue;
+      {
+        Buf nb = {0};
+        size_t z;
+        bput(&nb, s, a);
+        for (z = j + 1; z < q; z++) {
+          if (s[z] == ' ' || s[z] == '\t')
+            continue;
+          if (s[z] == ',' || z == j + 1)
+            bputc(&nb, '_');
+          if (s[z] != ',')
+            bputc(&nb, s[z]);
+        }
+        bputs(&nb, s + q + 1);
+        free(s);
+        s = nb.p;
+        changed = 1;
+      }
+    }
+  }
+  bputs(o, s);
+  free(s);
+}
+
+/* the prototypes of an instance's functions that aren't declared yet: each top-level function definition of its text,
+ * up to its parameter list's ')', with its template applications spelled as instances. done holds the names declared
+ * already, and gets the new ones. */
+static void synth_protos(const char *tmpl, char **args, size_t nargs, Strs *done) {
+  size_t len = 0, i = 0, st = (size_t)-1, d = 0, lastp = (size_t)-1;
+  const char *path = NULL;
+  char *t = instance_text(tmpl, args, nargs, &len, &path);
+  if (!t)
+    return;
+  while (i < len) {
+    i = lw_ws(t, len, i);
+    if (i >= len)
+      break;
+    if (t[i] == '"' || t[i] == '\'') {
+      i = lw_lit(t, len, i);
+      continue;
+    }
+    if (d == 0 && st == (size_t)-1)
+      st = i;
+    if (t[i] == ')' && d == 0)
+      lastp = i;
+    else if (t[i] == '{') {
+      if (d == 0 && lastp != (size_t)-1 && lw_ws(t, len, lastp + 1) == i && st != (size_t)-1) {
+        /* a function's definition: its prototype is st..lastp */
+        Buf pr = {0}, nm = {0};
+        size_t q = st, open = (size_t)-1, e, ns;
+        int dd = 0;
+        for (q = st; q <= lastp; q++) {
+          if (t[q] == '(') {
+            if (dd == 0 && open == (size_t)-1) {
+              e = q;
+              while (e > st && (t[e - 1] == ' ' || t[e - 1] == '\t'))
+                e--;
+              ns = e;
+              while (ns > st && (isalnum((unsigned char)t[ns - 1]) || t[ns - 1] == '_'))
+                ns--;
+              /* the declarator's name is before the first '(' that follows an identifier */
+              if (ns < e) {
+                open = q;
+                bput(&nm, t + ns, e - ns);
+              }
+            }
+            dd++;
+          } else if (t[q] == ')')
+            dd--;
+        }
+        if (nm.p) {
+          size_t x;
+          int seen = 0;
+          for (x = 0; x < done->n && !seen; x++)
+            seen = !strcmp(done->v[x], nm.p);
+          if (!seen) {
+            Buf raw = {0};
+            for (q = st; q <= lastp; q++)
+              bputc(&raw, t[q] == '\n' ? ' ' : t[q]);
+            synth_spell(&pr, raw.p, raw.n);
+            bfmt(&g_synth, "%s;\n", pr.p);
+            PUSH(done->v, done->n, done->c, xstrdup(nm.p));
+            free(raw.p);
+          }
+        }
+        free(pr.p);
+        free(nm.p);
+      }
+      d++;
+    } else if (t[i] == '}') {
+      if (d)
+        d--;
+      if (d == 0) {
+        st = (size_t)-1;
+        lastp = (size_t)-1;
+      }
+    } else if (t[i] == ';' && d == 0) {
+      st = (size_t)-1;
+      lastp = (size_t)-1;
+    }
+    i++;
+  }
+  free(t);
+}
+
 static int synth_instance(const char *tmpl, char **args, size_t nargs) {
   Buf inst = {0};
   size_t x, r;
@@ -20158,6 +20303,7 @@ static int synth_instance(const char *tmpl, char **args, size_t nargs) {
     bfmt(&g_synth, "typedef struct %s %s;\n", inst.p, inst.p);
   else
     bfmt(&g_synth, "struct %s;\n", inst.p);
+  Strs done = {0};
   for (r = 0; r < g_ndfn; r++) {
     const DFn *d = &g_dfn[r];
     Buf fb = {0}, decl = {0};
@@ -20166,19 +20312,30 @@ static int synth_instance(const char *tmpl, char **args, size_t nargs) {
     size_t ntys = 0;
     if (strcmp(d->tmpl, tmpl) || d->npar != nargs)
       continue;
-    bputs(&fb, inst.p);
-    bputs(&fb, d->name + strlen(tmpl));
+    /* the instance's function is named as the instance's code names it: the function's own name, then the
+     * instance's arguments (vec_push(int) is vec_push_int) */
+    bputs(&fb, d->name);
+    for (x = 0; x < nargs; x++) {
+      bputc(&fb, '_');
+      bputs(&fb, args[x]);
+    }
     bputc(&fb, 0);
     inst_decl(d, args, fb.p, &decl, &tys, &ptrs, &ntys);
     /* a candidate is one whose function is declared: a call to an undeclared one is unresolved, not selected */
     if (decl.p) {
       bputs(&g_synth, decl.p);
       free(decl.p);
+      PUSH(done.v, done.n, done.c, xstrdup(fb.p));
       if (ntys == d->ndpos)
         dtab_add_synth(d->name, fb.p, d, tys, ptrs);
     }
     free(fb.p);
   }
+  /* the instance's other functions (one with no argument to dispatch on, as option_none(T)), from its text */
+  synth_protos(tmpl, args, nargs, &done);
+  for (r = 0; r < done.n; r++)
+    free(done.v[r]);
+  free(done.v);
   free(inst.p);
   return 1;
 }
@@ -20204,9 +20361,10 @@ static void synth_source(Buf *sb, const char *src, size_t len, int with_synth) {
     bput(sb, src, len);
     return;
   }
-  /* the unit reads the header's declarations, not its bodies: decls.h stands for mod.h, and synth.h follows it */
+  /* the unit reads the header's declarations, not its bodies: decls.h stands for mod.h on the same one line (it reads
+   * tdefs.h first and synth.h last), so the unit's lines keep their numbers */
   bput(sb, src, at);
-  bputs(sb, "#include \"decls.h\"\n#include \"synth.h\"\n");
+  bputs(sb, "#include \"decls.h\"\n");
   bput(sb, src + cut, len - cut);
 }
 
@@ -20236,6 +20394,47 @@ static void synth_requests(const Mod *ms, size_t n, const char *dir) {
   for (r = 0; r < g_nireq; r++)
     if (!instance_exists(ms, n, g_ireq[r].tmpl, g_ireq[r].args, g_ireq[r].nargs))
       synth_instance(g_ireq[r].tmpl, g_ireq[r].args, g_ireq[r].nargs);
+  {
+    /* the typedefs of every instance a probe can name, before the declarations that use them */
+    Buf td = {0};
+    size_t ti;
+    Buf tp2 = {0};
+    for (ti = 0; ti < n; ti++)
+      if (ms[ti].is_inst && ms[ti].modname && tmpl_has_tag(ms[ti].tmpl))
+        bfmt(&td, "typedef struct %s %s;\n", ms[ti].modname, ms[ti].modname);
+    for (ti = 0; ti < g_nsinst; ti++)
+      if (g_sinst[ti].inst && tmpl_has_tag(g_sinst[ti].tmpl))
+        bfmt(&td, "typedef struct %s %s;\n", g_sinst[ti].inst, g_sinst[ti].inst);
+    /* the typedefs the hub generates for the modules' structs and unions (struct P1 is P1): an instance's argument
+     * can be one (box(P1)), and its unit doesn't import the module that defines it. A name a module typedefs itself
+     * is left to it. */
+    for (ti = 0; ti < n; ti++) {
+      size_t it2;
+      if (ms[ti].is_inst || ms[ti].npar)
+        continue;
+      for (it2 = 0; it2 < ms[ti].nit; it2++) {
+        const Item *it = &ms[ti].it[it2];
+        const char *nm;
+        size_t o2;
+        int own = 0;
+        if (it->kind != I_BODY || it->priv || !it->tag || !strncmp(it->tag, "enum ", 5) || !strchr(it->tag, ' '))
+          continue;
+        nm = strchr(it->tag, ' ') + 1;
+        for (o2 = 0; o2 < n && !own; o2++)
+          own = ms[o2].src && !ms[o2].is_inst && src_defines_typedef(ms[o2].src, ms[o2].srclen, nm);
+        if (!own) {
+          char *tds = auto_typedef(it->tag);
+          if (!strstr(td.p ? td.p : "", tds))
+            bputs(&td, tds);
+          free(tds);
+        }
+      }
+    }
+    bfmt(&tp2, "%s/tdefs.h", dir);
+    write_str(tp2.p, &td);
+    free(td.p);
+    free(tp2.p);
+  }
   bfmt(&path, "%s/synth.h", dir);
   write_str(path.p, &g_synth);
   keys_changed();
@@ -21607,6 +21806,88 @@ static void unit_requests(const Mod *ms, size_t n, CRow *cr, size_t nr, const ch
 }
 
 /* A caller, typed with the declarations of the instances it calls */
+/* The dispatch flags a module's #if can name: AUTOMOD_CONFIG_DISPATCH_OFF, _C11 and _BUILTIN, optionally negated. The value
+ * is known for those; any other condition is not, and counts as active. */
+static int cfg_flag_value(const char *c, size_t cl, int *known) {
+  static const char *const names[] = {"AUTOMOD_CONFIG_DISPATCH_OFF", "AUTOMOD_CONFIG_DISPATCH_C11",
+                                      "AUTOMOD_CONFIG_DISPATCH_BUILTIN"};
+  size_t i = 0, k;
+  int neg = 0;
+  *known = 0;
+  while (i < cl && (c[i] == ' ' || c[i] == '\t'))
+    i++;
+  if (i < cl && c[i] == '!') {
+    neg = 1;
+    i++;
+  }
+  while (i < cl && (c[i] == ' ' || c[i] == '\t'))
+    i++;
+  for (k = 0; k < 3; k++) {
+    size_t L = strlen(names[k]);
+    if (cl - i >= L && !memcmp(c + i, names[k], L)) {
+      int v = k == 0 ? g_dispatch == DISP_OFF : k == 1 ? g_dispatch == DISP_C11 : g_dispatch == DISP_BUILTIN;
+      *known = 1;
+      return neg ? !v : v;
+    }
+  }
+  return 1;
+}
+
+/* The lines of a module's source that its configuration excludes, 1-based: the #if, #ifdef and #ifndef blocks whose
+ * condition is known to be false, with their #else and #endif, nested. */
+static unsigned char *cfg_inactive_lines(const char *s, size_t n, size_t *nlines) {
+  struct {
+    int parent, on, cond;
+  } st[64];
+  size_t lines = 1, i = 0, ln = 1, sp = 0, k;
+  unsigned char *in;
+  for (k = 0; k < n; k++)
+    if (s[k] == '\n')
+      lines++;
+  in = calloc(lines + 2, 1);
+  if (!in)
+    die("out of memory", NULL);
+  while (i < n) {
+    size_t e = i, b, w, we;
+    int cur = sp ? st[sp - 1].on : 1;
+    while (e < n && s[e] != '\n')
+      e++;
+    b = i;
+    while (b < e && (s[b] == ' ' || s[b] == '\t'))
+      b++;
+    if (b < e && s[b] == '#') {
+      w = b + 1;
+      while (w < e && (s[w] == ' ' || s[w] == '\t'))
+        w++;
+      we = w;
+      while (we < e && isalpha((unsigned char)s[we]))
+        we++;
+      if (we - w == 2 && !memcmp(s + w, "if", 2) && sp < 64) {
+        int known, v = cfg_flag_value(s + we, e - we, &known);
+        st[sp].parent = cur;
+        st[sp].cond = known ? v : 1;
+        st[sp].on = cur && st[sp].cond;
+        sp++;
+      } else if (((we - w == 5 && !memcmp(s + w, "ifdef", 5)) || (we - w == 6 && !memcmp(s + w, "ifndef", 6))) &&
+                 sp < 64) {
+        st[sp].parent = cur;
+        st[sp].cond = 1;
+        st[sp].on = cur;
+        sp++;
+      } else if (we - w == 4 && !memcmp(s + w, "else", 4) && sp) {
+        st[sp - 1].on = st[sp - 1].parent && !st[sp - 1].cond;
+      } else if (we - w == 5 && !memcmp(s + w, "endif", 5) && sp) {
+        sp--;
+      }
+    } else if (!cur)
+      in[ln] = 1;
+    ln++;
+    i = e + 1;
+  }
+  *nlines = lines;
+  return in;
+}
+
 static void caller_unit(const Mod *ms, size_t n, size_t k, const char *dir, PFn *pf, size_t npm) {
   Buf sb = {0}, base = {0}, stem = {0};
   char *un = NULL;
@@ -21616,11 +21897,16 @@ static void caller_unit(const Mod *ms, size_t n, size_t k, const char *dir, PFn 
   int ul = 0, unres = 0, failed = 0;
   if (!ms[k].modname || ms[k].npar || ms[k].is_inst || !ms[k].tok)
     return;
-  for (j = 0; j + 1 < ms[k].ntok; j++)
-    if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '('))
-      for (g = 0; g < g_ndn; g++)
-        if (strlen(g_dnames[g]) == ms[k].tok[j].len && !strncmp(g_dnames[g], ms[k].tok[j].s, ms[k].tok[j].len))
-          occ++;
+  {
+    size_t nl = 0;
+    unsigned char *off = cfg_inactive_lines(ms[k].src, ms[k].srclen, &nl);
+    for (j = 0; j + 1 < ms[k].ntok; j++)
+      if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '(') && !((size_t)ms[k].tok[j].line <= nl && off[ms[k].tok[j].line]))
+        for (g = 0; g < g_ndn; g++)
+          if (strlen(g_dnames[g]) == ms[k].tok[j].len && !strncmp(g_dnames[g], ms[k].tok[j].s, ms[k].tok[j].len))
+            occ++;
+    free(off);
+  }
   if (!occ)
     return;
   synth_source(&sb, ms[k].src, ms[k].srclen, 1);
@@ -21804,11 +22090,16 @@ static void prewarm_caller(const Mod *ms, size_t k, const char *dir) {
   CRow *cr;
   if (!ms[k].modname || ms[k].npar || ms[k].is_inst || !ms[k].tok)
     return;
-  for (j = 0; j + 1 < ms[k].ntok; j++)
-    if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '('))
-      for (g = 0; g < g_ndn; g++)
-        if (strlen(g_dnames[g]) == ms[k].tok[j].len && !strncmp(g_dnames[g], ms[k].tok[j].s, ms[k].tok[j].len))
-          occ++;
+  {
+    size_t nl = 0;
+    unsigned char *off = cfg_inactive_lines(ms[k].src, ms[k].srclen, &nl);
+    for (j = 0; j + 1 < ms[k].ntok; j++)
+      if (ms[k].tok[j].kind == T_ID && tp(&ms[k].tok[j + 1], '(') && !((size_t)ms[k].tok[j].line <= nl && off[ms[k].tok[j].line]))
+        for (g = 0; g < g_ndn; g++)
+          if (strlen(g_dnames[g]) == ms[k].tok[j].len && !strncmp(g_dnames[g], ms[k].tok[j].s, ms[k].tok[j].len))
+            occ++;
+    free(off);
+  }
   if (!occ)
     return;
   synth_source(&sb, ms[k].src, ms[k].srclen, 1);
@@ -21939,7 +22230,7 @@ static void infer_bodies(const Mod *ms, size_t n, const char *dir) {
       bfmt(&sb, "%s%s", nimp ? ", " : "", ms[k2].modname);
       nimp++;
     }
-  bputs(&sb, ")\n#include \"mod.h\"\n#include \"synth.h\"\n");
+  bputs(&sb, ")\n#include \"tdefs.h\"\n#include \"mod.h\"\n#include \"synth.h\"\n");
   {
     int unres = 0, ul = 0;
     char *un = NULL;
@@ -22030,12 +22321,39 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
     free(dp.p);
     keys_changed();
   }
-  /* the templates the probes use, imported as the callers import theirs */
+  /* the templates the probes use, imported as the callers import theirs, and every other module that isn't an
+   * instance, as the bodies' unit imports them: an instance's code names its arguments' types (Sum_t, in its
+   * module's region), so the probe sees them as the caller that asked for the instance does */
+  {
+    size_t nimp = 0, k3;
+    for (k3 = 0; k3 < n; k3++)
+      if (!ms[k3].is_inst && ms[k3].modname)
+        nimp++;
+    if (nimp <= CMOD_IMPORT_MAX) {
+      for (k3 = 0; k3 < n; k3++)
+        if (!ms[k3].is_inst && ms[k3].modname && !ms[k3].npar)
+          bfmt(&imports, "%s%s", imports.n ? ", " : "", ms[k3].modname);
+    }
+  }
   for (i = 0; i < g_nmi; i++) {
     size_t d;
     int seen = 0;
     for (d = 0; d < i && !seen; d++)
       seen = !strcmp(g_mi[d].tmpl, g_mi[i].tmpl);
+    if (!seen && imports.p) {
+      /* already in the list as a whole name */
+      const char *q = imports.p;
+      size_t tl = strlen(g_mi[i].tmpl);
+      while (*q && !seen) {
+        const char *e = strchr(q, ',');
+        size_t L;
+        while (*q == ' ')
+          q++;
+        L = e ? (size_t)(e - q) : strlen(q);
+        seen = L == tl && !memcmp(q, g_mi[i].tmpl, tl);
+        q = e ? e + 1 : q + L;
+      }
+    }
     if (!seen)
       bfmt(&imports, "%s%s", imports.n ? ", " : "", g_mi[i].tmpl);
   }
@@ -23266,8 +23584,64 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
     /* the types pass's units read the declarations: the header without the function bodies */
     Buf d = {0};
     Buf dp = {0};
+    char cwdb[4096];
+    /* the project headers the modules include (their aliases and types, which the bodies name) come first: the types
+     * header reads them as the modules do, by absolute path */
+    if (getcwd(cwdb, sizeof cwdb)) {
+      size_t mi;
+      for (mi = 0; mi < n; mi++) {
+        const char *src = ms[mi].src, *q = src, *end = src ? src + ms[mi].srclen : NULL;
+        if (!src)
+          continue;
+        while (q && q < end) {
+          const char *ln = q, *z;
+          const char *le = memchr(q, '\n', (size_t)(end - q));
+          size_t ll = le ? (size_t)(le - ln) : (size_t)(end - ln);
+          q = le ? le + 1 : end;
+          if (ll < 11 || memcmp(ln, "#include \"", 10))
+            continue;
+          z = memchr(ln + 10, '"', ll - 10);
+          if (!z || (size_t)(z - (ln + 10)) >= 200)
+            continue;
+          if ((size_t)(z - (ln + 10)) >= 5 && !memcmp(z - 5, "mod.h", 5))
+            continue;
+          {
+            char name[256], *full, *abs;
+            size_t nl = (size_t)(z - (ln + 10));
+            memcpy(name, ln + 10, nl);
+            name[nl] = 0;
+            full = join(dirof(ms[mi].path), name);
+            abs = full[0] == '/' ? xstrdup(full) : join(cwdb, full);
+            if (!strstr(d.p ? d.p : "", abs)) {
+              bfmt(&d, "#include \"%s\"\n", abs);
+            }
+            free(full);
+            free(abs);
+          }
+        }
+      }
+    }
     header_decls(&d, h.p, h.n);
     strip_lines(&d);
+    {
+      /* tdefs.h (the instances' typedefs) first and synth.h (the requested instances) last: a unit includes decls.h
+       * alone, on its header's line. Both exist before any unit reads them. */
+      Buf all = {0}, ep = {0};
+      bputs(&all, "#include \"tdefs.h\"\n");
+      bput(&all, d.p, d.n);
+      bputs(&all, "\n#include \"synth.h\"\n");
+      free(d.p);
+      d = all;
+      bfmt(&ep, "%s/tdefs.h", autodir);
+      if (access(ep.p, F_OK) != 0)
+        write_str(ep.p, &(Buf){0});
+      free(ep.p);
+      memset(&ep, 0, sizeof ep);
+      bfmt(&ep, "%s/synth.h", autodir);
+      if (access(ep.p, F_OK) != 0)
+        write_str(ep.p, &(Buf){0});
+      free(ep.p);
+    }
     bfmt(&dp, "%s/decls.h", autodir);
     write_str(dp.p, &d);
     free(d.p);
@@ -24984,6 +25358,15 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
           fprintf(stderr, "automod: automod.conf: bad fragments value: %s (off or on)\n", val);
           automod_bail();
         }
+      } else if (!strcmp(key, "monomorphize")) {
+        if (!strcmp(val, "on"))
+          g_mono_cfg = 1;
+        else if (!strcmp(val, "off"))
+          g_mono_cfg = 0;
+        else {
+          fprintf(stderr, "automod: automod.conf: monomorphize takes on or off: %s\n", val);
+          automod_bail();
+        }
       } else if (!strcmp(key, "canonicalize")) {
         if (!canon_set(val)) {
           fprintf(stderr, "automod: automod.conf: canonicalize takes a list of auto, typeof, gnu-expr (or all, none): %s\n",
@@ -24997,11 +25380,8 @@ static char *load_conf(const char *dir, int out_given, int td_given) {
           g_dispatch = DISP_C11;
         else if (!strcmp(val, "builtin"))
           g_dispatch = DISP_BUILTIN;
-        else if (!strcmp(val, "mono")) {
-          g_dispatch = DISP_BUILTIN;
-          g_mono = 1;
-        } else {
-          fprintf(stderr, "automod: automod.conf: bad dispatch value: %s (off, c11, builtin, or mono)\n",
+        else {
+          fprintf(stderr, "automod: automod.conf: bad dispatch value: %s (off, c11, or builtin)\n",
                   val);
           automod_bail();
         }
@@ -28315,6 +28695,7 @@ typedef struct {
   char *fn;
   char **ty;
   int *ptr;
+  const Mod *inst; /* the instance (NULL for a manual operation's copy): its type arguments, for a prefix call */
 } MonoCand;
 typedef struct {
   char *opn, *tmpl;
@@ -28352,7 +28733,7 @@ static MonoOp *mono_op_table(const Mod *ms, size_t n, const char *opn, const cha
     *why = "not a dispatch operation";
     return mo;
   }
-  if (mo->op->arity == 0 || mo->op->ndpos == 0) {
+  if ((mo->op->arity == 0 || mo->op->ndpos == 0) && !mo->op->nundis) {
     *why = "the monomorphized build can't select it: it has no dispatched argument";
     return mo;
   }
@@ -28372,6 +28753,7 @@ static MonoOp *mono_op_table(const Mod *ms, size_t n, const char *opn, const cha
         continue;
       }
       mc.fn = fn;
+      mc.inst = NULL;
       mc.ty = xrealloc(NULL, mo->op->ndpos * sizeof *mc.ty);
       mc.ptr = xrealloc(NULL, mo->op->ndpos * sizeof *mc.ptr);
       for (p2 = 0; p2 < mo->op->ndpos && ok; p2++) {
@@ -28393,10 +28775,6 @@ static MonoOp *mono_op_table(const Mod *ms, size_t n, const char *opn, const cha
       if (ok)
         PUSH(mo->c, mo->nc, mo->cc, mc);
     }
-    return mo;
-  }
-  if (mo->op->nundis) {
-    *why = "the monomorphized build can't select it: its type arguments come from elsewhere";
     return mo;
   }
   for (k = 0; k < n; k++) {
@@ -28426,6 +28804,7 @@ static MonoOp *mono_op_table(const Mod *ms, size_t n, const char *opn, const cha
       mc.fn = fnb.p;
       mc.ty = tyv;
       mc.ptr = ptrv;
+      mc.inst = &ms[k];
       PUSH(mo->c, mo->nc, mo->cc, mc);
     } else {
       for (p = 0; p < set; p++)
@@ -28439,7 +28818,209 @@ static MonoOp *mono_op_table(const Mod *ms, size_t n, const char *opn, const cha
 }
 
 /* the candidate of callee's operation whose dispatch types the argument types select, or NULL with why */
-static char *mono_pick(const Mod *ms, size_t n, const char *callee, char **argty, size_t nargs, const char **why) {
+/* whether two argument types name the same instance: equal once a leading const and a leading struct are dropped from
+ * each, since an instance's typedef is its struct's tag (typedef struct X X), and a pointer to it converts to a pointer
+ * to const. It picks the instance; the compiler checks the call. */
+/* a type's text with each template application NAME(A, B) spelled as its instance, NAME_A_B, innermost first, and no
+ * spaces: struct vec ( int ) * is struct vec_int *. A group that isn't identifiers and commas (a function pointer's (*)
+ * or its parameter list) stays. */
+static char *mono_inst_spell(const char *t) {
+  Buf b = {0};
+  char *s;
+  int changed = 1;
+  for (; *t; t++)
+    if (*t != ' ' && *t != '\t')
+      bputc(&b, *t);
+    else if (b.n && t[1] && (isalnum((unsigned char)b.p[b.n - 1]) || b.p[b.n - 1] == '_') &&
+             (isalnum((unsigned char)t[1]) || t[1] == '_'))
+      bputc(&b, ' ');
+  bputc(&b, 0);
+  s = b.p;
+  while (changed) {
+    size_t i, L = strlen(s);
+    changed = 0;
+    for (i = 0; i < L && !changed; i++) {
+      size_t j;
+      int plain = 1;
+      if (s[i] != '(' || i == 0 || !(isalnum((unsigned char)s[i - 1]) || s[i - 1] == '_'))
+        continue;
+      for (j = i + 1; j < L && s[j] != ')' && s[j] != '('; j++)
+        if (!(isalnum((unsigned char)s[j]) || s[j] == '_' || s[j] == ',' || s[j] == ' '))
+          plain = 0;
+      if (j >= L || s[j] != ')' || !plain || j == i + 1)
+        continue;
+      s[i] = '_';
+      for (j = i + 1; s[j] != ')'; j++)
+        if (s[j] == ',' || s[j] == ' ')
+          s[j] = '_';
+      memmove(s + j, s + j + 1, L - j);
+      changed = 1;
+    }
+  }
+  return s;
+}
+
+/* the typedefs the analyzer saw, from its rows (TypedefDecl rows: a name and its type, in C spelling): a call's
+ * argument has the resolved type, and an instance is spelled with the name it was written with */
+static Strs g_mono_tdn, g_mono_tdv;
+
+static void mono_load_typedefs(void) {
+  Buf td = {0};
+  char **un;
+  size_t nun = 0, q;
+  static int done;
+  if (done)
+    return;
+  done = 1;
+  bfmt(&td, "%s/types", AUTO_DIR);
+  un = dir_names(td.p, &nun);
+  for (q = 0; q < nun; q++) {
+    size_t L = strlen(un[q]), nl = 0, r;
+    char **rows;
+    Buf rp = {0};
+    if (L < 6 || strcmp(un[q] + L - 5, ".rows"))
+      continue;
+    bfmt(&rp, "%s/%s", td.p, un[q]);
+    rows = lines_of(rp.p, &nl);
+    for (r = 0; r < nl; r++) {
+      char *c[6];
+      size_t f = 0, x;
+      int seen = 0;
+      char *z = rows[r];
+      c[0] = z;
+      while (*z && f < 5)
+        if (*z++ == '\t') {
+          z[-1] = 0;
+          c[++f] = z;
+        }
+      if (f < 5 || strcmp(c[3], "TypedefDecl") || !*c[4] || strchr(c[5], '(') || !strcmp(c[4], c[5]))
+        continue;
+      for (x = 0; x < g_mono_tdn.n && !seen; x++)
+        seen = !strcmp(g_mono_tdn.v[x], c[4]);
+      if (!seen) {
+        PUSH(g_mono_tdn.v, g_mono_tdn.n, g_mono_tdn.c, xstrdup(c[4]));
+        PUSH(g_mono_tdv.v, g_mono_tdv.n, g_mono_tdv.c, xstrdup(c[5]));
+      }
+    }
+    free(rows);
+    free(rp.p);
+  }
+  free_names(un, nun);
+  free(td.p);
+}
+
+/* the text with each identifier that names a typedef replaced by its type, a few levels deep (top_t, mid_t, base_t) */
+static char *mono_untypedef(const char *t) {
+  char *s = xstrdup(t);
+  int round;
+  mono_load_typedefs();
+  for (round = 0; round < 8; round++) {
+    Buf b = {0};
+    const char *p = s;
+    int changed = 0;
+    while (*p) {
+      if (isalpha((unsigned char)*p) || *p == '_') {
+        const char *e = p;
+        size_t x, L;
+        int hit = 0;
+        while (isalnum((unsigned char)*e) || *e == '_')
+          e++;
+        L = (size_t)(e - p);
+        /* a word after struct, union or enum is a tag, not a typedef name */
+        if (b.n >= 7 && (!memcmp(b.p + b.n - 7, "struct ", 7) || !memcmp(b.p + b.n - 6, "union ", 6) ||
+                         !memcmp(b.p + b.n - 5, "enum ", 5)))
+          hit = 1, bput(&b, p, L);
+        else if (b.n >= 5 && !memcmp(b.p + b.n - 5, "enum ", 5))
+          hit = 1, bput(&b, p, L);
+        else if (b.n >= 6 && !memcmp(b.p + b.n - 6, "union ", 6))
+          hit = 1, bput(&b, p, L);
+        for (x = 0; x < g_mono_tdn.n && !hit; x++)
+          if (strlen(g_mono_tdn.v[x]) == L && !memcmp(g_mono_tdn.v[x], p, L)) {
+            bputs(&b, g_mono_tdv.v[x]);
+            hit = changed = 1;
+          }
+        if (!hit)
+          bput(&b, p, L);
+        p = e;
+      } else
+        bputc(&b, *p++);
+    }
+    bputc(&b, 0);
+    free(s);
+    s = b.p;
+    if (!changed)
+      break;
+  }
+  return s;
+}
+
+static int mono_same_type(const char *a0, const char *b0) {
+  int i, r;
+  char *ua = mono_untypedef(a0), *ub = mono_untypedef(b0);
+  char *ca = mono_inst_spell(ua), *cb = mono_inst_spell(ub);
+  free(ua);
+  free(ub);
+  const char *a = ca, *b = cb;
+  for (i = 0; i < 2; i++) {
+    if (!strncmp(a, "const ", 6))
+      a += 6;
+    if (!strncmp(a, "struct ", 7))
+      a += 7;
+    if (!strncmp(b, "const ", 6))
+      b += 6;
+    if (!strncmp(b, "struct ", 7))
+      b += 7;
+  }
+  r = !strcmp(a, b);
+  free(ca);
+  free(cb);
+  return r;
+}
+
+static char *mono_pick_x(const Mod *ms, size_t n, const char *callee, char **argty, size_t nargs, char **xt,
+                         size_t nxt, const char **why);
+
+/* the operation of a dispatch call's name (NAME_), or NULL */
+static const Op *mono_op_of(const Mod *ms, size_t n, const char *callee) {
+  char opn[256];
+  size_t cl = strlen(callee);
+  const char *why = "";
+  if (cl < 2 || cl >= sizeof opn)
+    return NULL;
+  memcpy(opn, callee, cl - 1);
+  opn[cl - 1] = 0;
+  return mono_op_table(ms, n, opn, &why)->op;
+}
+
+/* A prefix call, NAME_(T, ...)(args), at token i: its explicit types (the text of each, split at the top-level commas)
+ * and the end of the type list's ')'. 0 when the tokens after NAME_ aren't a type list followed by '('. */
+static size_t mono_prefix(const char *src, const Tok *t, size_t cnt, size_t i, Strs *xt) {
+  size_t j = i + 1, d = 0, from;
+  if (j >= cnt || !tp(&t[j], '('))
+    return 0;
+  from = j + 1;
+  for (; j < cnt; j++) {
+    if (tp(&t[j], '('))
+      d++;
+    else if (tp(&t[j], ')') && --d == 0)
+      break;
+    else if (d == 1 && tp(&t[j], ',')) {
+      if (j > from)
+        PUSH(xt->v, xt->n, xt->c, xstrndup(src + t[from].off, t[j - 1].off + t[j - 1].len - t[from].off));
+      from = j + 1;
+    }
+  }
+  if (j >= cnt || j + 1 >= cnt || !tp(&t[j + 1], '('))
+    return 0;
+  if (j > from)
+    PUSH(xt->v, xt->n, xt->c, xstrndup(src + t[from].off, t[j - 1].off + t[j - 1].len - t[from].off));
+  return j;
+}
+
+static int mono_same_type(const char *a0, const char *b0);
+
+static char *mono_pick_x(const Mod *ms, size_t n, const char *callee, char **argty, size_t nargs, char **xt,
+                         size_t nxt, const char **why) {
   size_t k, p;
   char opn[256];
   size_t cl = strlen(callee);
@@ -28451,8 +29032,12 @@ static char *mono_pick(const Mod *ms, size_t n, const char *callee, char **argty
   mo = mono_op_table(ms, n, opn, why);
   if (!mo->op)
     return NULL;
-  if (mo->op->arity == 0 || mo->op->ndpos == 0) {
+  if ((mo->op->arity == 0 || mo->op->ndpos == 0) && !mo->op->nundis) {
     *why = "the monomorphized build can't select it: it has no dispatched argument";
+    return NULL;
+  }
+  if (mo->op->nundis && nxt != mo->op->nundis) {
+    *why = "the call doesn't give the types the operation takes first";
     return NULL;
   }
   for (p = 0; p < mo->op->ndpos; p++)
@@ -28462,10 +29047,17 @@ static char *mono_pick(const Mod *ms, size_t n, const char *callee, char **argty
     }
   for (k = 0; k < mo->nc; k++) {
     int match = 1;
+    /* a prefix call's explicit types are the instance's type arguments at the operation's undispatched positions */
+    for (p = 0; p < mo->op->nundis && match; p++) {
+      const Mod *in = mo->c[k].inst;
+      size_t at = (size_t)mo->op->undis[p];
+      match = in && at < in->ntargs && mono_same_type(xt[p], in->targs[at]);
+    }
     for (p = 0; p < mo->op->ndpos && match; p++) {
       char *a = mono_norm(argty[mo->op->dpos[p]]);
       const char *want = mo->c[k].ty[p];
-      match = !strcmp(a, want) || (mo->c[k].ptr[p] && !strncmp(a, "const ", 6) && !strcmp(a + 6, want));
+      match = !strcmp(a, want) || (mo->c[k].ptr[p] && !strncmp(a, "const ", 6) && !strcmp(a + 6, want)) ||
+              mono_same_type(a, want);
       free(a);
     }
     if (match)
@@ -28577,6 +29169,8 @@ typedef struct {
   char *callee, *enc, *fn;
   long line;
   size_t index;
+  Strs xt;      /* a prefix call's explicit types, NAME_(T)(args): the edit spans NAME_(T) */
+  int norows;   /* an operation with no dispatched argument: no analyzer rows, the types pick it */
 } MonoEdit;
 
 static const char *mono_enclosing(const Mod *m, size_t off) {
@@ -28604,6 +29198,8 @@ static void mono_module(const Mod *ms, size_t n, size_t k, Buf *out) {
   const Mod *m = &ms[k];
   size_t cnt = 0, i, ne = 0, ce = 0, ng = 0, a, pos = 0;
   Tok *t = lex(m->src, m->srclen, &cnt);
+  size_t onl = 0;
+  unsigned char *moff = cfg_inactive_lines(m->src, m->srclen, &onl);
   MonoEdit *ed = NULL;
   MonoGroup *gr = NULL;
   int have = 0;
@@ -28617,19 +29213,33 @@ static void mono_module(const Mod *ms, size_t n, size_t k, Buf *out) {
     }
     if (x->kind != T_ID || i + 1 >= cnt || !tp(&t[i + 1], '(') || !mono_is_name(x->s, x->len))
       continue;
+    if ((size_t)x->line <= onl && moff[x->line])
+      continue;
     if (i > 0 && (tp(&t[i - 1], '.') || (t[i - 1].kind == T_P && t[i - 1].len == 2 && !memcmp(t[i - 1].s, "->", 2))))
       continue;
     {
       MonoEdit e;
+      const Op *op;
       e.off = x->off;
       e.len = x->len;
       e.callee = xstrndup(x->s, x->len);
       e.enc = xstrdup(mono_enclosing(m, x->off));
       e.fn = NULL;
+      memset(&e.xt, 0, sizeof e.xt);
+      e.norows = 0;
+      op = mono_op_of(ms, n, e.callee);
+      if (op && op->nundis) {
+        size_t c = mono_prefix(m->src, t, cnt, i, &e.xt);
+        if (c) {
+          e.len = t[c].off + t[c].len - e.off;
+          e.norows = op->ndpos == 0;
+        }
+      }
       PUSH(ed, ne, ce, e);
     }
   }
   free(t);
+  free(moff);
   bfmt(out, "#line 1 ");
   put_c_string(out, m->path);
   bputc(out, '\n');
@@ -28643,8 +29253,18 @@ static void mono_module(const Mod *ms, size_t n, size_t k, Buf *out) {
   for (a = 0; a < ne; a++) {
     size_t g, seen = 0, b, which = (size_t)-1;
     char *fn;
+    if (ed[a].norows) {
+      fn = mono_pick_x(ms, n, ed[a].callee, NULL, 0, ed[a].xt.v, ed[a].xt.n, &why);
+      if (!fn) {
+        Buf msg = {0};
+        bfmt(&msg, "%s: %s", ed[a].callee, why);
+        die(msg.p, m->path);
+      }
+      ed[a].fn = fn;
+      continue;
+    }
     for (b = 0; b < a; b++)
-      if (!strcmp(ed[b].callee, ed[a].callee))
+      if (!strcmp(ed[b].callee, ed[a].callee) && !ed[b].norows)
         seen++;
     for (g = 0; g < ng && which == (size_t)-1; g++)
       if (!strcmp(gr[g].callee, ed[a].callee) && seen-- == 0)
@@ -28653,7 +29273,7 @@ static void mono_module(const Mod *ms, size_t n, size_t k, Buf *out) {
       die("the monomorphized build can't match a dispatch call to the analyzer's rows", m->path);
     if (strcmp(gr[which].enc, ed[a].enc))
       die("the monomorphized build's rows put a dispatch call in another function", m->path);
-    fn = mono_pick(ms, n, ed[a].callee, gr[which].ty, gr[which].nty, &why);
+    fn = mono_pick_x(ms, n, ed[a].callee, gr[which].ty, gr[which].nty, ed[a].xt.v, ed[a].xt.n, &why);
     if (!fn) {
       Buf msg = {0};
       bfmt(&msg, "%s: %s", ed[a].callee, why);
@@ -28677,6 +29297,10 @@ static void mono_module(const Mod *ms, size_t n, size_t k, Buf *out) {
 }
 
 /* Copies each file a monomorphized file includes by name into MONO_DIR, flat, by base name, from srcdir. */
+/* the files mono_copy_includes copied as they are: a project's or a library's own header, which the check of the
+ * monomorphized output leaves alone (its GNU forms are its own, not automod's) */
+static Strs g_mono_copies;
+
 static void mono_copy_includes(const char *text, size_t n, const char *srcdir, const char *dstdir, int depth) {
   size_t i;
   if (depth > 4)
@@ -28707,6 +29331,7 @@ static void mono_copy_includes(const char *text, size_t n, const char *srcdir, c
           fwrite(body, 1, l, f);
           fclose(f);
         }
+        PUSH(g_mono_copies.v, g_mono_copies.n, g_mono_copies.c, xstrdup(dst.p));
         mono_copy_includes(body, l, srcdir, dstdir, depth + 1);
         free(body);
       }
@@ -28728,12 +29353,26 @@ static void mono_write(const char *path, const Buf *b) {
 /* Whether a file the monomorphized build reads, or one it includes by a relative path, has a GNU builtin, _Generic,
  * or __typeof__: the monomorphized output has none. depth bounds the includes followed. */
 static void mono_check_file(const char *path, int depth) {
-  size_t l = 0, i;
-  char *t = slurp(path, &l);
+  size_t l = 0, i, c;
+  char *t;
   const char *bad[] = {"__builtin", "_Generic", "__typeof__"};
   size_t b;
   Buf dir = {0};
   const char *slash;
+  /* a header copied as it is, the project's or a library's own, keeps its own forms: it isn't checked, nor what it
+   * includes */
+  for (c = 0; c < g_mono_copies.n; c++)
+    if (!strcmp(g_mono_copies.v[c], path))
+      return;
+  {
+    /* only what the build writes is checked: an include that leads outside MONO_DIR is the project's own file */
+    char *np = normpath(path);
+    int inside = !strncmp(np, MONO_DIR "/", strlen(MONO_DIR) + 1);
+    free(np);
+    if (!inside)
+      return;
+  }
+  t = slurp(path, &l);
   if (!t)
     return;
   for (b = 0; b < 3; b++)
@@ -28825,6 +29464,34 @@ static void mono_rewrite_instances(Mod *ms, size_t n) {
   bfmt(&bp, "%s/types/bodies.rows", AUTO_DIR);
   g_body_rows = mono_read_rows(bp.p, &g_nbody_rows, &have);
   free(bp.p);
+  {
+    /* a requested instance the header didn't have yet is analyzed as its own unit (u<N>.c): its bodies' rows are
+     * there, with the template's lines */
+    Buf td = {0};
+    char **un;
+    size_t nun = 0, q;
+    bfmt(&td, "%s/types", AUTO_DIR);
+    un = dir_names(td.p, &nun);
+    for (q = 0; q < nun; q++) {
+      size_t L = strlen(un[q]), ng2 = 0, z;
+      int h2 = 0;
+      MonoGroup *g2;
+      Buf up = {0};
+      if (L < 7 || un[q][0] != 'u' || !isdigit((unsigned char)un[q][1]) || strcmp(un[q] + L - 5, ".rows"))
+        continue;
+      bfmt(&up, "%s/%s", td.p, un[q]);
+      g2 = mono_read_rows(up.p, &ng2, &h2);
+      free(up.p);
+      if (!g2)
+        continue;
+      g_body_rows = xrealloc(g_body_rows, (g_nbody_rows + ng2 + 1) * sizeof *g_body_rows);
+      for (z = 0; z < ng2; z++)
+        g_body_rows[g_nbody_rows++] = g2[z];
+      free(g2);
+    }
+    free_names(un, nun);
+    free(td.p);
+  }
   for (k = 0; k < n; k++) {
     Mod *m = &ms[k];
     size_t cnt = 0, i, nedit = 0, ce = 0, pos = 0, a;
@@ -28873,9 +29540,21 @@ static void mono_rewrite_instances(Mod *ms, size_t n) {
         e.callee = xstrndup(x->s, x->len);
         e.enc = xstrdup(m->modname);
         e.fn = NULL;
+        memset(&e.xt, 0, sizeof e.xt);
+        e.norows = 0;
+        {
+          const Op *op = mono_op_of(tmps, n, e.callee);
+          if (op && op->nundis) {
+            size_t c = mono_prefix(m->src, t, cnt, i, &e.xt);
+            if (c) {
+              e.len = t[c].off + t[c].len - e.off;
+              e.norows = op->ndpos == 0;
+            }
+          }
+        }
         /* the occurrence's index among the calls of its callee on its line, in this instance */
         for (j = 0; j < nedit; j++)
-          if (!strcmp(ed[j].callee, e.callee) && ed[j].line == (long)x->line)
+          if (!strcmp(ed[j].callee, e.callee) && ed[j].line == (long)x->line && !ed[j].norows)
             seen++;
         e.line = logical[i];
         e.index = seen;
@@ -28888,6 +29567,15 @@ static void mono_rewrite_instances(Mod *ms, size_t n) {
       continue;
     for (a = 0; a < nedit; a++) {
       size_t g, match = 0, which = (size_t)-1;
+      if (ed[a].norows) {
+        ed[a].fn = mono_pick_x(tmps, n, ed[a].callee, NULL, 0, ed[a].xt.v, ed[a].xt.n, &why);
+        if (!ed[a].fn) {
+          Buf msg = {0};
+          bfmt(&msg, "%s: %s", ed[a].callee, why);
+          die(msg.p, m->path);
+        }
+        continue;
+      }
       for (g = 0; g < g_nbody_rows && which == (size_t)-1; g++) {
         const MonoGroup *r = &g_body_rows[g];
         if (strcmp(r->callee, ed[a].callee) || r->line != ed[a].line || strcmp(r->file, tb))
@@ -28902,7 +29590,8 @@ static void mono_rewrite_instances(Mod *ms, size_t n) {
         bfmt(&msg, "the monomorphized build has no analyzer rows for %s in instance %s", ed[a].callee, m->modname);
         die(msg.p, m->path);
       }
-      ed[a].fn = mono_pick(tmps, n, ed[a].callee, g_body_rows[which].ty, g_body_rows[which].nty, &why);
+      ed[a].fn = mono_pick_x(tmps, n, ed[a].callee, g_body_rows[which].ty, g_body_rows[which].nty, ed[a].xt.v,
+                             ed[a].xt.n, &why);
       if (!ed[a].fn) {
         Buf msg = {0};
         bfmt(&msg, "%s: %s", ed[a].callee, why);
@@ -29867,6 +30556,8 @@ int main(int argc, char **argv) {
     g_mono_run = 1;
     g_mono = 0;
   }
+  g_mono = g_mono_cfg && !g_mono_run;
+
   if (!strcmp(cmd, "hub") && !*nroot && g_cpp != CPP_CC && !getenv("AUTOMOD_NO_RUN_CACHE") &&
       !getenv("AUTOMOD_MONO_STAGE")) {
     int ok = 0;
@@ -29976,14 +30667,29 @@ int main(int argc, char **argv) {
     const char *hubdir = !strcmp(cmd, "hub") ? dirof(out) : "";
     /* An old header next to the sources would be read by the scan, so an empty
      * placeholder replaces it first; the real header is written after the scan. */
+    /* the monomorphized run writes its header in MONO_DIR: the build's header at out is the first run's, which is put
+     * back after the scan */
+    char *keep = NULL;
+    size_t keepn = 0;
     if (!strcmp(cmd, "hub")) {
-      FILE *hf = fopen(out, "w");
+      FILE *hf;
+      if (g_mono_run)
+        keep = slurp(out, &keepn);
+      hf = fopen(out, "w");
       if (hf) {
         fputs("/* placeholder until automod hub writes this file */\n", hf);
         fclose(hf);
       }
     }
     preprocess_cc(ms, n, *hubdir ? hubdir : ".");
+    if (keep) {
+      FILE *hf = fopen(out, "wb");
+      if (hf) {
+        fwrite(keep, 1, keepn, hf);
+        fclose(hf);
+      }
+      free(keep);
+    }
   } else {
     for (k = 0; k < n; k++)
       if (!ms[k].prepped)

@@ -20,7 +20,7 @@ def run(p):
         name = f'cascade-{mode}' + ('-source' if sources else '')
         std = '-std=gnu99' if mode == 'builtin' else '-std=c11'
         q = harness.Project(harness.case('dispatch_cascade'), name)
-        q.write('automod.conf', f'out=mod.h\ndispatch={mode}\n{extra}')
+        q.write('automod.conf', f'out=mod.h\ndispatch={'builtin' if mode == 'mono' else mode}\n{extra}')
         q.hub('vec.c', 'app.c', 'run.c')
         objs = []
         for src in (sources or []):
@@ -34,7 +34,7 @@ def run(p):
         # a mixed pair, and a wrong shape, match no instance: the hub refuses each at its call
         for bad in ('bad.c', 'shape.c'):
             b = harness.Project(harness.case('dispatch_cascade'), f'cascade-{mode}-{bad}')
-            b.write('automod.conf', f'out=mod.h\ndispatch={mode}\n{extra}')
+            b.write('automod.conf', f'out=mod.h\ndispatch={'builtin' if mode == 'mono' else mode}\n{extra}')
             b.write(bad, harness.case('dispatch_cascade', 'bad', bad).read_text())
             b.hub('vec.c', bad, ok=False, msg='no instance of vec_join_ takes these argument types')
         p.note(f'{name}: a mixed pair and a wrong shape are refused by the hub')

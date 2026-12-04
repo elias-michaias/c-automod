@@ -166,9 +166,9 @@ Go-to-definition doesn't read the header. The hub also writes a symbol table, `.
 
 `--cpp=cc` runs the system preprocessor once, as `cc -E -DAUTOMOD_SCAN`, over the module files. `AUTOMOD_SCAN` is defined for that run, and the header puts its body under `#ifndef AUTOMOD_SCAN`, so the scan sees your code and none of automod's own macros.
 
-## The monomorphized build (dispatch=mono)
+## The monomorphized build (monomorphize=on, the default)
 
-With `dispatch=mono`, the build is a second hub run into `.automod/mono/`. Its header has no dispatch macro, and each module's copy names, for each dispatch call, the candidate its argument types select. The copies compile as strict C99, and the header and copies have no GNU builtin, `_Generic`, or `__typeof__`; the hub checks this and fails otherwise. The sources, `mod.h`, and the builtin build are unchanged, so editors and the builtin form still see the dispatch calls.
+The build is a second hub run (`monomorphize=on`, the default; `monomorphize=off` skips it) into `.automod/mono/`. Its header has no dispatch macro, and each module's copy names, for each dispatch call, the candidate its argument types select. The copies compile as strict C99, and the header and copies have no GNU builtin, `_Generic`, or `__typeof__`; the hub checks this and fails otherwise. The sources, `mod.h`, and the builtin build are unchanged, so editors and the builtin form still see the dispatch calls.
 
 The analyzer's rows give each call's argument types. A call is matched to its token by its callee, its enclosing function, and its order among that callee's calls in the module. A call no instance takes is an error, with no fallback.
 

@@ -28,18 +28,18 @@ def run(p):
         raise harness.Skip("needs the types pass, which runs on POSIX systems only")
     for mode, std in MODES:
         q = harness.Project(harness.case('showcase'), 'showcase-' + mode)
-        q.write('automod.conf', f'out=mod.h\ndispatch={mode}\n')
+        q.write('automod.conf', f'out=mod.h\ndispatch={'builtin' if mode == 'mono' else mode}\n')
         q.hub(*MODULES)
         header = q.header()
         for name in INSTANCES:
-            q.check(name in header, f'dispatch={mode}: the header should have {name}')
+            q.check(name in header, f'dispatch={'builtin' if mode == 'mono' else mode}: the header should have {name}')
         for f in ['app.c', 'run.c']:
             q.cc(std, '-Wall', '-Wextra', '-Werror', '-I.', '-c', f, '-o', f[:-2] + '.o')
         q.link('demo', ['app.o', 'run.o'])
         lines = [l for l in q.output('demo').split('\n') if l]
         expect = [f'{i} {v}' for i, v in enumerate(EXPECT)]
-        q.check(lines[:len(EXPECT)] == expect, f'dispatch={mode}: the results should be {EXPECT}, got {lines}')
+        q.check(lines[:len(EXPECT)] == expect, f'dispatch={'builtin' if mode == 'mono' else mode}: the results should be {EXPECT}, got {lines}')
         if mode != 'off':
             q.check(lines[len(EXPECT):] == ['dispatch agrees with explicit: yes'],
-                    f'dispatch={mode}: the dispatch calls should agree with the explicit ones, got {lines}')
-        p.note(f'dispatch={mode}: 15 results, every instance named')
+                    f'dispatch={'builtin' if mode == 'mono' else mode}: the dispatch calls should agree with the explicit ones, got {lines}')
+        p.note(f'dispatch={'builtin' if mode == 'mono' else mode}: 15 results, every instance named')
