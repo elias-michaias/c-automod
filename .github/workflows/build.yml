@@ -19,14 +19,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # c-trait's trait.h, for the trait tests (C_TRAIT_H): pinned, so an upstream change doesn't change this build
-      - name: Check out c-trait
-        uses: actions/checkout@v4
-        with:
-          repository: elias-michaias/c-trait
-          ref: 9daa690c95d75c6b5502e99d058d9f37dca291a5
-          path: c-trait
-
       - name: Set up MSYS2 (Windows)
         if: matrix.os == 'windows-latest'
         uses: msys2/setup-msys2@v2
@@ -75,10 +67,4 @@ jobs:
         run: ./automod help
 
       - name: Test
-        run: |
-          # the trait tests read c-trait's header; on Windows the path is given as D:/..., which the tests' Python reads
-          C_TRAIT_H="$(pwd)/c-trait/trait.h"
-          if command -v cygpath >/dev/null; then C_TRAIT_H="$(cygpath -m "$C_TRAIT_H")"; fi
-          export C_TRAIT_H
-          test -f "$C_TRAIT_H"
-          make check CC=gcc
+        run: make check CC=gcc

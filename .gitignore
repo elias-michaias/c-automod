@@ -10,3 +10,6 @@ mod.h.symbols
 .automod/
 
 internal/
+
+# c-trait, which the suite clones for the trait tests (tests/harness.py)
+tests/.c-trait/

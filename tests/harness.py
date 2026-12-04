@@ -106,13 +106,49 @@ class Project:
         print(f'  {text}')
 
 
-def c_trait(p):
-    """Copies c-trait's trait.h into the project. The trait cases need it, from the path in
-    C_TRAIT_H; without that they're skipped."""
+# c-trait, which the trait cases build with: its repository and the commit they're checked against, so a change
+# upstream doesn't change what the tests compile
+C_TRAIT_REPO = 'https://github.com/elias-michaias/c-trait'
+C_TRAIT_REF = '9daa690c95d75c6b5502e99d058d9f37dca291a5'
+C_TRAIT_DIR = TESTS / '.c-trait'
+
+
+def c_trait_header():
+    """c-trait's trait.h: the path in C_TRAIT_H, or the pinned commit, cloned once into tests/.c-trait. None when
+    neither is there (no git, or no network)."""
     path = os.environ.get('C_TRAIT_H')
+    if path:
+        return path
+    head = C_TRAIT_DIR / 'trait.h'
+    stamp = C_TRAIT_DIR / '.ref'
+    if head.is_file() and stamp.is_file() and stamp.read_text().strip() == C_TRAIT_REF:
+        return str(head)
+    if not shutil.which('git'):
+        return None
+    tmp = Path(tempfile.mkdtemp(prefix='c-trait-', dir=str(TESTS)))
+    try:
+        steps = [['git', 'init', '-q'], ['git', 'fetch', '-q', '--depth', '1', C_TRAIT_REPO, C_TRAIT_REF],
+                 ['git', 'checkout', '-q', 'FETCH_HEAD']]
+        for argv in steps:
+            if subprocess.run(argv, cwd=str(tmp), capture_output=True, text=True).returncode:
+                return None
+        (tmp / '.ref').write_text(C_TRAIT_REF + '\n')
+        shutil.rmtree(C_TRAIT_DIR, ignore_errors=True)
+        tmp.rename(C_TRAIT_DIR)
+        tmp = None
+        return str(head)
+    finally:
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def c_trait(p):
+    """Copies c-trait's trait.h into the project. The trait cases need it: from C_TRAIT_H, or from c-trait's
+    repository at the pinned commit, which the suite clones; without either they're skipped."""
+    path = c_trait_header()
     if not path:
-        raise Skip("set C_TRAIT_H to c-trait's trait.h to run this")
-    shutil.copy(path, p.path(os.path.basename(path)))
+        raise Skip("needs c-trait's trait.h: set C_TRAIT_H, or let the suite clone c-trait (git and the network)")
+    shutil.copy(path, p.path('trait.h'))
 
 
 def has_line(text, prefix):
