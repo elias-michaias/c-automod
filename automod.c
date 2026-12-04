@@ -11867,6 +11867,18 @@ static void types_pass(const char *ad) {
   if ((g_dispatch == DISP_OFF && (!g_mono_cfg || g_lsp)) || g_infer || getenv("AUTOMOD_NO_TYPES_PASS"))
     return;
   bfmt(&tp, "%s/types/tuples.txt", ad);
+  {
+    /* round 0 starts from nothing, as a first build does: the last build's requested instances (synth.h, tdefs.h) and
+     * tuples would otherwise be read before the round writes its own, and change its units' keys */
+    static const char *const stale[] = {"synth.h", "tdefs.h", "tuples.txt"};
+    size_t q;
+    for (q = 0; q < 3; q++) {
+      Buf sp = {0};
+      bfmt(&sp, "%s/types/%s", ad, stale[q]);
+      remove(sp.p);
+      free(sp.p);
+    }
+  }
   for (round = 0;; round++) {
     size_t asked, pending, closed;
     if (round == 8)
@@ -20820,7 +20832,15 @@ static int g_exe_keyed;
 static uint64_t exe_key(void) {
   if (!g_exe_keyed) {
     size_t n = 0;
-    char *t = slurp("/proc/self/exe", &n);
+    char *t;
+#if defined(_WIN32)
+    /* this program's file: Windows has no /proc/self/exe */
+    char *exe = NULL;
+    _get_pgmptr(&exe);
+    t = exe && *exe ? slurp(exe, &n) : NULL;
+#else
+    t = slurp("/proc/self/exe", &n);
+#endif
     g_exe_key = fnv_add(1469598103934665603ULL, t ? t : "", t ? n : 0);
     free(t);
     g_exe_keyed = 1;
@@ -20855,7 +20875,7 @@ static uint64_t dir_headers_key(const char *cdir) {
  * They are hashed once for each state of the files, which keys_changed reports, and not once for each unit. */
 typedef struct {
   char *dir, *hdr, *cdir;
-  uint64_t hh, sh, dh;
+  uint64_t hh, sh, th, dh;
 } KeyMemo;
 static KeyMemo *g_kmemo;
 static size_t g_nkmemo, g_ckmemo;
@@ -20894,7 +20914,10 @@ static const KeyMemo *key_memo(const char *dir, const char *hdr, const char *cdi
   m.cdir = xstrdup(cdir);
   m.hh = key_file(dir, hdr);
   m.sh = key_file(dir, "synth.h");
-  m.dh = dir_headers_key(cdir);
+  m.th = key_file(dir, "tdefs.h");
+  /* the project's headers beside the unit; a unit in the types folder (bodies) reads only the generated headers there,
+   * which hh, sh and th cover, and the others there (auto-env.h) come and go with the passes */
+  m.dh = strcmp(cdir, dir) ? dir_headers_key(cdir) : 0;
   PUSH(g_kmemo, g_nkmemo, g_ckmemo, m);
   return &g_kmemo[g_nkmemo - 1];
 }
@@ -20909,6 +20932,7 @@ static uint64_t unit_key(const char *dir, const char *stem, const Buf *text, con
   h = fnv_add(h, text->p ? text->p : "", text->n);
   h = fnv_add(h, &km->hh, sizeof km->hh);
   h = fnv_add(h, &km->sh, sizeof km->sh);
+  h = fnv_add(h, &km->th, sizeof km->th);
   h = fnv_add(h, &km->dh, sizeof km->dh);
   /* the dispatch table and the dispatch names: the analyzer types a call to a dispatch symbol from them */
   for (i = 0; i < g_ndtab; i++) {
@@ -30020,7 +30044,11 @@ static uint64_t rc_key(int argc, char **argv, const char *out, int *ok) {
     uint64_t e = exe_key();
     h = fnv_add(h, &e, sizeof e);
   }
+#if defined(_WIN32)
+  bfmt(&cmd, "%s -dumpfullversion -dumpmachine 2>NUL", cc ? cc : (getenv("CC") ? getenv("CC") : "cc"));
+#else
   bfmt(&cmd, "%s -dumpfullversion -dumpmachine 2>/dev/null", cc ? cc : (getenv("CC") ? getenv("CC") : "cc"));
+#endif
   pf = AUTOMOD_POPEN(cmd.p, "r");
   if (!pf) {
     *ok = 0;

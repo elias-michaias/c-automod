@@ -5,6 +5,7 @@ what the builtin build prints. The monomorphized build's machine code must call 
 build's, and its files must have no GNU builtin, _Generic, or __typeof__, and compile as strict C99. A call no
 instance takes is refused, with its line."""
 import re
+import shutil
 import subprocess
 
 import harness
@@ -78,6 +79,8 @@ def build_and_run(q, conf_extra, flags, build_dir, files=FILES, prog='app'):
 
 
 def run(p):
+    if not shutil.which('ninja'):
+        raise harness.Skip("the builds are compiled with ninja, which isn't installed")
     ref_q = harness.Project(None, 'mono-ref')
     fixtures(ref_q)
     ref_q.write('automod.conf', '')
