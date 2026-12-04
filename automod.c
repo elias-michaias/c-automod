@@ -89,6 +89,10 @@
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+/* XSI too: realpath, which resolves a path's symlinks */
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
 /* macOS hides the BSD parts of its headers (st_mtimespec, _SC_NPROCESSORS_ONLN) under a strict _POSIX_C_SOURCE */
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
@@ -8412,7 +8416,10 @@ static int in_list(char **v, size_t n, const char *s) {
 static char *relpath(const char *from, const char *to) {
   Buf b = {0};
   const char *f = from, *t = to;
-  if ((from[0] == '/') != (to[0] == '/'))
+  /* an absolute path starts with '/', or with a drive (D:/) on Windows */
+  int fa = from[0] == '/' || (isalpha((unsigned char)from[0]) && from[1] == ':');
+  int ta = to[0] == '/' || (isalpha((unsigned char)to[0]) && to[1] == ':');
+  if (fa != ta)
     return NULL;
   for (;;) {
     const char *fe = f, *te = t;
@@ -8442,6 +8449,7 @@ static char *relpath(const char *from, const char *to) {
 }
 
 /* an included project file, as a path from the header's directory hdir */
+static char *real_abs(const char *p);
 static char *inc_rel(const Mod *m, const char *inc, const char *hdir) {
   Buf x = {0};
   char *d = dirof(m->path), *target, *from, *rel, *r;
@@ -8450,8 +8458,8 @@ static char *inc_rel(const Mod *m, const char *inc, const char *hdir) {
     bputc(&x, '/');
   }
   bputs(&x, inc);
-  target = normpath(x.p);
-  from = normpath(hdir);
+  target = real_abs(x.p);
+  from = real_abs(hdir);
   rel = relpath(from, target);
   r = rel ? rel : xstrdup(target);
   free(d);
@@ -10717,9 +10725,37 @@ static char *abs_of(const char *p) {
   return r;
 }
 
+/* A path made absolute and, on POSIX, resolved through its symlinks (macOS's /var is /private/var): two paths that
+ * name one place have one spelling, so the path from one to the other is right. A file that doesn't exist yet is
+ * resolved through its directory. */
+static char *real_abs(const char *p) {
+  char *a = abs_of(p);
+#if !defined(_WIN32)
+  char *r = realpath(a, NULL);
+  if (r) {
+    free(a);
+    return r;
+  }
+  {
+    char *d = dirof(a), *rd;
+    const char *base = strrchr(a, '/');
+    rd = *d ? realpath(d, NULL) : NULL;
+    free(d);
+    if (rd && base) {
+      char *j = join(rd, base + 1);
+      free(rd);
+      free(a);
+      return j;
+    }
+    free(rd);
+  }
+#endif
+  return a;
+}
+
 /* The path to the file src from the directory udir, for an #include in udir. */
 static char *unity_rel(const char *udir, const char *src) {
-  char *a = abs_of(udir), *b = abs_of(src), *r = relpath(a, b);
+  char *a = real_abs(udir), *b = real_abs(src), *r = relpath(a, b);
   free(a);
   free(b);
   return r ? r : xstrdup(src);
@@ -14231,7 +14267,8 @@ static ta_Type *ta_declarator(ta_P *p, ta_Type *base, char **name, ta_Tok **at) 
   for (;;) {
     if (ta_skip_attr(p))
       continue;
-    if (ta_isp(p, "*")) {
+    /* ^ is a block pointer (Apple's blocks, in the macOS headers when __BLOCKS__ is defined): typed as a pointer */
+    if (ta_isp(p, "*") || ta_isp(p, "^")) {
       unsigned q = 0;
       ta_Type *ptr;
       ta_adv(p);
