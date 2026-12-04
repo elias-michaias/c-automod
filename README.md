@@ -72,7 +72,7 @@ The order doesn't matter, either way. The hub takes the files in any order, and 
 
 ### Generic modules
 
-`vec` is a module, and it holds a template, `vec(T)`: one definition that becomes a vector of any type. `vec(int)` and `vec(double)` are two instances with their own code, and with `dispatch=builtin`, `vec_push` picks the instance from the type of its first argument. The `// -- private` line gives the editor a placeholder type, which every instance replaces.
+`vec` is a module, and it holds a template, `vec(T)`: one definition that becomes a vector of any type. automod finds the template from its head, `struct vec(T)`, so no declaration is needed. `vec(int)` and `vec(double)` are two instances with their own code, and each call names its type: `vec_push(int)` is the instance for `int`. The `// -- private` line gives the editor a placeholder type, which every instance replaces.
 
 ```c
 /* vec.c */
@@ -82,11 +82,10 @@ The order doesn't matter, either way. The hub takes the files in any order, and 
 
 // -- private
 typedef int T;   /* for the editor only: every instance replaces T */
-#define template vec, (T: type)
 
 struct vec(T) { T *items; int len, cap; };
 
-int vec_push(vec(T) *v, T x) {
+int vec_push(T)(vec(T) *v, T x) {
     if (v->len == v->cap) {
         int cap = v->cap ? 2 * v->cap : 4;
         T *items = realloc(v->items, cap * sizeof *items);
@@ -107,8 +106,8 @@ A functor is a module that takes a module. `Ordered` is a signature: the names a
 ```c
 /* ordered.c */
 #define signature Ordered
-typedef struct Ordered_t Ordered_t;
-int Ordered_compare(const Ordered_t *a, const Ordered_t *b);
+typedef struct t t;
+int compare(const t *a, const t *b);
 ```
 
 ```c
@@ -124,21 +123,21 @@ int IntOrd_compare(const IntOrd_t *x, const IntOrd_t *y) { return *x < *y ? -1 :
 #include "mod.h"
 #include <stdlib.h>
 
-struct Set_node {
-    struct Set_node *next;
+struct node {
+    struct node *next;
     O_t key;
 };
-typedef struct Set_node *Set_t;
-typedef O_t Set_elem;
+typedef struct node *t;
+typedef O_t elem;
 
-int Set_insert(Set_t *s, Set_elem x) {
-    Set_t *p = s;
+int insert(t *s, elem x) {
+    t *p = s;
     while (*p && O_compare(&(*p)->key, &x) < 0)
         p = &(*p)->next;
     if (*p && O_compare(&(*p)->key, &x) == 0)
         return 0;
     {
-        Set_t n = malloc(sizeof *n);
+        t n = malloc(sizeof *n);
         if (!n)
             return 0;
         n->key = x;
@@ -148,17 +147,17 @@ int Set_insert(Set_t *s, Set_elem x) {
     return 1;
 }
 
-int Set_size(const Set_t *s) {
+int size(const t *s) {
     int n = 0;
-    Set_t p;
+    t p;
     for (p = *s; p; p = p->next)
         n++;
     return n;
 }
 
-void Set_clear(Set_t *s) {
+void clear(t *s) {
     while (*s) {
-        Set_t next = (*s)->next;
+        t next = (*s)->next;
         free(*s);
         *s = next;
     }
@@ -198,9 +197,9 @@ int count_distinct(void) {
 int main(void) {
     vec(int) nums = {0};
     vec(double) reals = {0};
-    vec_push(&nums, 3);       /* picks vec_int_push */
-    vec_push(&nums, 4);
-    vec_push(&reals, 2.5);    /* picks vec_double_push */
+    vec_push(int)(&nums, 3);    /* vec_push_int */
+    vec_push(int)(&nums, 4);
+    vec_push(double)(&reals, 2.5); /* vec_push_double */
 
     printf("%d %d %d\n", is_even(10), is_odd(7), odd_steps(7));
     printf("%d ints, %d doubles, first %d\n", nums.len, reals.len, nums.items[0]);
@@ -214,7 +213,7 @@ int main(void) {
 
 **Headers that write themselves.** A file names its module and its imports, then includes `mod.h`. Functions can call each other across the files of a module in any order, with no declarations. Importers get what the module exports, and nothing else. [Modules](doc/language.md#modules)
 
-**Generics for C.** Define a template once, and call it for any type: `vec(int)`, `vec(cstr)`, and `box(int, float)` each become their own typed instance. With dispatch on, `vec_push(&v, x)` statically selects the instance from the type of `v` at compile-time. [Templates](doc/language.md#templates)
+**Generics for C.** Define a template once, and call it for any type: `vec(int)`, `vec(cstr)`, and `box(int, float)` each become their own typed instance. Each call names its type, `vec_push(int)(&v, x)`, and the compiler checks it. With `dispatch=builtin`, `vec_push_(&v, x)` picks the instance from the type of `v`. [Templates](doc/language.md#templates)
 
 **Interfaces you can check.** A signature says what a module must define. The module asserts it on its own line, `#define module IntOrd: Ordered`, and automod reports a missing or mismatched function on that line. [Signatures](doc/language.md#signatures-and-functors)
 
@@ -226,7 +225,7 @@ int main(void) {
 
 **Any build system.** The hub writes build files for make, ninja, CMake, Meson, just, and JSON for your own tool. Recompile only the files a change touches, or just keep it simple with a unity build. [Building](doc/build.md)
 
-**Small and fast.** automod is one C file, a 179 KiB binary linked only against the C library. A 50-module project regenerates its header in about 13 ms. [Performance](doc/performance.md)
+**Small and fast.** automod is one C file, its type analyzer included, linked only against the C library. A 50-module project regenerates its header in about 13 ms, and a project that dispatches on its own type arguments builds the project twice. [Performance](doc/performance.md)
 
 **Standard C.** Strict C99 by default, so `-std=c99 -Wpedantic -Werror` builds work, but there are caveats. For many projects, you'll want `c11` mode. [Typedef modes](doc/language.md#typedef-modes)
 
@@ -251,7 +250,7 @@ The examples are projects under `tests/cases`, and the test suite builds and run
 | [`tests/cases/quickstart`](tests/cases/quickstart/) | The quick start above |
 | [`tests/cases/c99`](tests/cases/c99/) | A plain project in strict C99, with `-Wpedantic` |
 | [`tests/cases/c11`](tests/cases/c11/) | The same project in `c11` typedef mode |
-| [`tests/cases/param`](tests/cases/param/) | Templates, with dispatch |
+| [`tests/cases/param`](tests/cases/param/) | Templates, with explicit type arguments |
 | [`tests/cases/export`](tests/cases/export/) | Re-exports and a template used through a re-export, with a README of editor experiments |
 | [`tests/cases/functor`](tests/cases/functor/) | A functor, `Set`, over the `Ordered` signature, applied to `IntOrd` and named `IntSet` |
 | [`tests/cases/vendor/project`](tests/cases/vendor/project/) | A vendored package, `pkg`, used through its prefix `lib` |

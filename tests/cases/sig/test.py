@@ -11,6 +11,7 @@ def run(p):
     for f in ['ordered.c', 'intord.c', 'app.c', 'main.c']:
         p.write(f, harness.case('sig', f).read_text())
     p.hub('ordered.c', 'intord.c', 'app.c', 'main.c')
+    p.cc('-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.', '-fsyntax-only', 'ordered.c')
     for f in ['app.c', 'main.c']:
         p.cc('-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.', '-c', f, '-o', f[:-2] + '.o')
     p.cc('-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.', '-c', 'intord.c', '-o', 'intord.o')

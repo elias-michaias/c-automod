@@ -22,7 +22,9 @@ def copy_pkg(p, dest):
 def build_and_run(p, folder=None, mains=('app.c', 'run.c')):
     """Compiles the copies and the project's files (mains), links, and runs. Returns the output."""
     objs = []
-    sources = sorted(f'.automod/vendor/lib/{f.name}' for f in p.path(folder or '', '.automod/vendor/lib').glob('*.c'))
+    # vec.c is a template: its instances are the code, and the file itself is not a C translation unit
+    sources = sorted(f'.automod/vendor/lib/{f.name}' for f in p.path(folder or '', '.automod/vendor/lib').glob('*.c')
+                     if f.name != 'vec.c')
     for src in sources + list(mains):
         obj = src.split('/')[-1][:-2] + '.o'
         p.cc(*FLAGS, '-c', src, '-o', obj, cwd=folder)
@@ -48,8 +50,7 @@ def run(p):
     p.check(p.path('.automod/vendor/lib/util.c').exists(), 'the copy of util.c')
     p.check(p.path('.automod/vendor/lib/rename.map').exists(), 'the rename map')
     p.check('automod: vendored from vendor/foo as lib' in p.read('.automod/vendor/lib/vec.c'), 'the copy is marked')
-    p.check(harness.has_line(p.read('.automod/vendor/lib/vec.c'), '#define template lib_vec, (lib_T: type)'),
-            'the template is renamed')
+    p.check('struct lib_vec(lib_T) {' in p.read('.automod/vendor/lib/vec.c'), 'the template is renamed')
     p.check(build_and_run(p) == '15', 'the copies should build and print 15')
     p.note('vendor: copies built and run ok')
 
@@ -145,7 +146,7 @@ def run(p):
     p.hub('app.c', 'main.c', cwd=f'{multi}/b')
     p.check(p.path(multi, 'a/.automod/vendor/lib/util.c').exists(), 'a has its copies')
     p.check(p.path(multi, 'b/.automod/vendor/lib/util.c').exists(), 'b has its copies')
-    p.check('lib_b_only' in p.read(f'{multi}/b/mod.h'), 'b\'s header has its own function')
+    p.check('lib_b_only' in p.header(f'{multi}/b'), 'b\'s header has its own function')
     p.check('lib_b_only' not in p.read(f'{multi}/a/mod.h'), 'a\'s header has no function of b\'s')
     p.check('lib_' not in p.read(f'{multi}/a/inner/mod.h'), 'the nested project gets none of a\'s names')
     p.check(not p.path(multi, 'a/inner/.automod/vendor').exists(), 'the nested project vendors nothing')

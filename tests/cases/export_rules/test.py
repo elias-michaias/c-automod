@@ -60,5 +60,5 @@ def run(p):
     # export lists are checked: a name must be imported, and a template can't export
     p.write('notimp.c', '#define module notimp\n#define import (foo)\n#define export (baz)\n#include "mod.h"\n')
     p.hub('foo.c', 'baz.c', 'notimp.c', ok=False)
-    p.write('tmpl.c', '#define template tmpl, (T: type)\n#define export (foo)\n#include "mod.h"\n')
+    p.write('tmpl.c', '#define module tmpl\n#define export (foo)\n#include "mod.h"\n// -- private\n#define T int\nstruct tmpl(T) { T x; };\n')
     p.hub('foo.c', 'tmpl.c', ok=False)

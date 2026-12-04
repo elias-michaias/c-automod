@@ -1,6 +1,5 @@
 #define module option
 #include "mod.h"
-#define template option, (T : type)
 
 // -- private
 typedef int T;
@@ -13,7 +12,7 @@ struct option(T) {
   T value;
 };
 
-option(U) option_map(U)(const option(T) * src, U (*f)(T)) {
+option(U) option_map(T, U)(const option(T) * src, U (*f)(T)) {
   option(U) out = {0, 0};
   if (src->has) {
     out.has = 1;
@@ -27,4 +26,4 @@ option(T) option_some(T)(void) {
   return out;
 }
 
-T option_get(option(T) * o) { return o->value; }
+T option_get(T)(option(T) * o) { return o->value; }

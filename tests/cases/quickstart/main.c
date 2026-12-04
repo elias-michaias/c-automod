@@ -7,9 +7,9 @@
 int main(void) {
     vec(int) nums = {0};
     vec(double) reals = {0};
-    vec_push(&nums, 3);       /* picks vec_int_push */
-    vec_push(&nums, 4);
-    vec_push(&reals, 2.5);    /* picks vec_double_push */
+    vec_push(int)(&nums, 3);    /* vec_push_int */
+    vec_push(int)(&nums, 4);
+    vec_push(double)(&reals, 2.5); /* vec_push_double */
 
     printf("%d %d %d\n", is_even(10), is_odd(7), odd_steps(7));
     printf("%d ints, %d doubles, first %d\n", nums.len, reals.len, nums.items[0]);

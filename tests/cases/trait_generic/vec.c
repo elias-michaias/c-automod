@@ -1,7 +1,6 @@
 #define module vec
 #define import (Into)
 #include "mod.h" // IWYU pragma: keep
-#define template vec, (T: type)
 #include "trait.h" // IWYU pragma: keep
 
 // -- private

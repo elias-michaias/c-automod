@@ -14,6 +14,14 @@ CC = os.environ.get('CC', 'cc')
 CLANG = os.environ.get('CLANG', 'clang')
 SUFFIX = '.exe' if os.name == 'nt' else ''
 
+# The types pass (which types the calls to manual functions, and the own type arguments) forks, so it runs on POSIX
+# systems only. AUTOMOD_NO_TYPES_PASS=1 turns it off here too, as Windows has it, to check the tests that need it.
+TYPES_PASS = os.name != 'nt' and not os.environ.get('AUTOMOD_NO_TYPES_PASS')
+
+# The analysis the lowerings read (auto and typeof types, a statement expression's value, a plain module's unit for
+# them) and the monomorphized build run on POSIX systems only: the hub compiles them out on Windows.
+POSIX = os.name != 'nt'
+
 # written by the hub or by a test run; a scratch copy leaves these out
 GENERATED = {'mod.h', 'mod.h.symbols', '.automod', '__pycache__'}
 
@@ -55,6 +63,11 @@ class Project:
 
     def read(self, rel):
         return self.path(rel).read_text()
+
+    def header(self, folder=''):
+        """The generated header's declarations, in folder: mod.h, or with views its full copy, which the views are cut from."""
+        full = Path(folder, '.automod/views/full.h').as_posix()
+        return self.read(full) if self.path(full).exists() else self.read(Path(folder, 'mod.h').as_posix())
 
     def run(self, argv, ok=True, msg=None, cwd=None):
         """Runs argv in the project, or in cwd within it. ok=True expects success, ok=False a

@@ -39,11 +39,11 @@ A project whose build fails writes no header, so its files show `mod.h` not foun
 **Go-to-definition.** The server answers for every top-level name it generates: functions, types, typedefs, macros, and globals. That includes:
 
 - declarations in plain modules,
-- template instances (`vec_int_push` goes to the template's `vec_push`),
+- template instances (`vec_push_int` goes to the template's `vec_push`),
 - functor instances (`IntSet_insert` goes to the functor's `Set_insert`, and an alias such as `#define IntSet Set(IntOrd)` goes to its own line),
 - names of a module that satisfies a signature (`IntOrd_compare` goes to the module that defines it),
-- plain-name dispatch (`vec_push` goes to the template's operation),
-- the macros a template generates: the template's name (`vec(int)` goes to `#define template vec` in the module's file), a constructor's macro (`vec_new(int)` goes to `vec_new(T)(void)`), and a function's own curried macro (`option_map(float)` goes to `option(U) option_map(U)(...)`), and
+- a template's operation, called with its types (`vec_push(int)` goes to the template's `vec_push`), and its dispatch symbol (`vec_push_` goes there too),
+- the macros a template generates: the template's name (`vec(int)` goes to the template's head, `struct vec(T)`, in the module's file), a constructor's macro (`vec_new(int)` goes to `vec_new(T)(void)`), and a function's own curried macro (`option_map(int, float)` goes to `option(U) option_map(T, U)(...)`), and
 - `fileid` modules.
 
 Fields and local variables are clangd's, not automod's.
@@ -60,7 +60,7 @@ Diagnostics come from the same build that writes the header, so they update on e
 
 clangd reads each file on its own, so a file has to be readable without the build's settings.
 
-- **Put the parameter list after a comma**, `#define template vec, (T: type)`, inside the module `vec`, as every template does. An editor's preprocessor reads that form inside the header's `#if` gates.
+- **Declare the template by its head**, `struct vec(T) {...}`, inside the module `vec`, as every template does. The header defines the head's macro, so an editor reads the file as C.
 - **Give a template's parameters a default in a private region**, as `vec` does with `#define T int`. Every instance replaces it, so the default is only for the editor. A private default can also describe any struct or union with the fields a function needs, such as `x` and `y`.
 - **A functor's parameter names are declared for its own file.** The body of `Set` reads `O_t` and `O_compare` with no placeholders.
 

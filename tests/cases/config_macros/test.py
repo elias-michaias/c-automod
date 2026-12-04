@@ -8,11 +8,11 @@ FLAGS = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.']
 
 def run(p):
     p.hub('app.c')
-    header = p.read('mod.h')
+    header = p.header()
     for line in ['#define AUTOMOD_CONFIG_DISPATCH_BUILTIN 1', '#define AUTOMOD_CONFIG_DISPATCH_OFF 0',
                  '#define AUTOMOD_CONFIG_TYPEDEFS_C11 1', '#define AUTOMOD_CONFIG_UNITY_OFF 1',
                  '#define AUTOMOD_CONFIG_UNITY_GROUP 16', '#define AUTOMOD_CONFIG_BUILD_MAKE 1',
                  '#define AUTOMOD_CONFIG_CC "cc"', '#define AUTOMOD_CONFIG_OUT "mod.h"']:
         p.check(harness.has_line(header, line), f'the header should define: {line}')
     p.cc(*FLAGS, '-c', 'app.c', '-o', 'app.o')
-    p.check(p.read('mod.h').count('AUTOMOD_CONFIG_') > 20, 'every setting should be a macro')
+    p.check(p.header().count('AUTOMOD_CONFIG_') > 20, 'every setting should be a macro')

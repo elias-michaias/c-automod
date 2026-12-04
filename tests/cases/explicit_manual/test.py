@@ -1,6 +1,6 @@
-"""explicit_manual: a template function with its own type argument, option_map(U)(...). Each call site
-names the type (option_map(float)), the hub makes one copy per owner instance and per type named, and
-dispatch picks the owner from the value. The copies import their owner and the instances they call, so
+"""explicit_manual: a template function with its own type argument, option_map(T, U)(...). Each call site
+names the owner's type and the function's own (option_map(int, float)), the hub makes one copy per owner
+instance and per type named. The copies import their owner and the instances they call, so
 option(float) comes before the copy that returns it. The program prints 20: 14 from the int copy, 3 from the float
 copy, 0 from an empty option_some, and 3 from option_get."""
 import harness

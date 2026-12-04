@@ -30,7 +30,7 @@ def run(p):
     s.open('vendor/foo/util.c')
     p.check(not s.diagnostics_for('app.c'), 'the project file should have no diagnostics')
     check_definition('a vendored name lands in the package',
-                     s.definition('app.c', 'lib_vec_int_push', 'lib_vec_int_push'), 'vendor/foo/vec.c', 'int vec_push(')
+                     s.definition('app.c', 'lib_vec_push_int', 'lib_vec_push_int'), 'vendor/foo/vec.c', 'int vec_push(')
 
     p.write('pkgapp.c', '#define module pkgapp\n#define import (package(lib))\n'
             '#include "mod.h"\nint pkgapp_f(void) { return lib_twice(2); }\n')
@@ -74,7 +74,7 @@ def run(p):
     s.open('app.c')
     p.check(s.proc.poll() is None, 'a missing vendored folder should leave the server answering')
     check_definition('a missing vendored folder leaves the others working',
-                     s.definition('app.c', 'lib_vec_int_push', 'lib_vec_int_push'), 'vendor/foo/vec.c', 'int vec_push(')
+                     s.definition('app.c', 'lib_vec_push_int', 'lib_vec_push_int'), 'vendor/foo/vec.c', 'int vec_push(')
     s.close()
 
     # a project whose automod.conf is wrong: its error is reported, and the server goes on
@@ -85,7 +85,7 @@ def run(p):
     s.open('app.c')
     p.check(s.proc.poll() is None, 'a bad automod.conf should leave the server answering')
     check_definition('a bad automod.conf leaves the others working',
-                     s.definition('app.c', 'lib_vec_int_push', 'lib_vec_int_push'), 'vendor/foo/vec.c', 'int vec_push(')
+                     s.definition('app.c', 'lib_vec_push_int', 'lib_vec_push_int'), 'vendor/foo/vec.c', 'int vec_push(')
     s.close()
 
     # several projects, each with its own automod.conf, that use one prefix for different packages, and a

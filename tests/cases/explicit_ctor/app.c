@@ -3,5 +3,5 @@
 #include "mod.h"
 int app_run(void) {
     vec(int) v = vec_new(int)();
-    return vec_int_len(&v) + 5;
+    return vec_len_int(&v) + 5;
 }

@@ -5,7 +5,7 @@
 int app_run(void) {
     user(option) a = {0};
     user(result) b = {0};
-    user_option_fill(&a, option_int_some(7));
-    user_result_fill(&b, result_int_ok(5));
-    return user_option_get(&a).value + user_result_get(&b).value;
+    user_fill_option(&a, option_some_int(7));
+    user_fill_result(&b, result_ok_int(5));
+    return user_get_option(&a).value + user_get_result(&b).value;
 }

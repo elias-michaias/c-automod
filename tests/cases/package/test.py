@@ -15,8 +15,8 @@ MAKEFILE = ('all: demo\nCFLAGS = -std=c99 -Wall -Wextra -Werror -I.\ninclude .au
             'demo: $(OBJS)\n\t$(CC) -o demo $(OBJS)\n%.o: %.c\n\t$(CC) $(CFLAGS) -c $< -o $@\n')
 
 APP = ('#define module app\n#define import (package(lib))\n#include "mod.h"\n'
-       'int app_run(void) {\n  lib_vec(int) v = {{0}, 0};\n  lib_vec_int_push(&v, 3);\n'
-       '  return lib_vec_int_total(&v) + lib_twice(4);\n}\n')
+       'int app_run(void) {\n  lib_vec(int) v = {{0}, 0};\n  lib_vec_push_int(&v, 3);\n'
+       '  return lib_vec_total_int(&v) + lib_twice(4);\n}\n')
 MID = ('#define module mid\n#define import (package(lib))\n#define export (package(lib))\n#include "mod.h"\n'
        'int mid_f(void) { return 1; }\n')
 PLAIN = '#define module plain\n#include "mod.h"\nint plain_f(void) { return 7; }\n'
@@ -107,10 +107,10 @@ def run(p):
     copy_pkg(w, w.path('vendor/foo'))
     w.write('automod.conf', 'out=mod.h\nvendor.lib=vendor/foo\n')
     w.write('full.c', '#define module full\n#define import (package(lib))\n#include "mod.h"\n'
-            'int full_run(void) {\n  lib_vec(int) v = {{0}, 0};\n  lib_vec_int_push(&v, 3);\n'
-            '  lib_vec_int_push(&v, 4);\n  return lib_vec_int_total(&v) + lib_twice(4) + lib_add_int(1, 2);\n}\n')
+            'int full_run(void) {\n  lib_vec(int) v = {{0}, 0};\n  lib_vec_push_int(&v, 3);\n'
+            '  lib_vec_push_int(&v, 4);\n  return lib_vec_total_int(&v) + lib_twice(4) + lib_add_int(1, 2);\n}\n')
     w.write('narrow.c', '#define module narrow\n#define import (lib_util)\n#include "mod.h"\n'
-            'int narrow_f(void) { return lib_twice(1) + lib_vec_int_total(0); }\n')
+            'int narrow_f(void) { return lib_twice(1) + lib_vec_total_int(0); }\n')
     w.write('run.c', '#define module run\n#define import (full)\n#include "mod.h"\n#include <stdio.h>\n'
             'int main(void) { printf("%d\\n", full_run()); return 0; }\n')
     w.hub('full.c', 'narrow.c', 'run.c')
@@ -119,7 +119,7 @@ def run(p):
     w.link('demo', ['util.o', 'vec.o', 'full.o', 'run.o'])
     w.check(w.output('demo') == '18', 'the whole-package program should print 18')
     w.cc('-std=c99', '-Wall', '-Wextra', '-Werror', '-I.', '-c', 'narrow.c', '-o', 'narrow.o', ok=False,
-         msg='lib_vec_int_total')
+         msg='lib_vec_total_int')
     p.note('package: package(lib) brings in every module, and a narrower import doesn\'t ok')
 
     # the refusals, each with its message
@@ -150,8 +150,8 @@ def run(p):
     # an importer that sees only the template depends on its stamp, and the package's stamp,
     # which nothing names now, is removed
     p.write('app.c', '#define module app\n#define import (lib_vec)\n#include "mod.h"\n'
-            'int app_run(void) {\n  lib_vec(int) v = {{0}, 0};\n  lib_vec_int_push(&v, 3);\n'
-            '  return lib_vec_int_total(&v);\n}\n')
+            'int app_run(void) {\n  lib_vec(int) v = {{0}, 0};\n  lib_vec_push_int(&v, 3);\n'
+            '  return lib_vec_total_int(&v);\n}\n')
     p.path('mid.c').unlink()
     p.write('run.c', '#define module run\n#define import (app, plain)\n#include "mod.h"\n#include <stdio.h>\n'
             'int main(void) { printf("%d\\n", app_run() + plain_f()); return 0; }\n')

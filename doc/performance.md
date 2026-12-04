@@ -11,7 +11,7 @@ Measured with `bench/lsp.py` on the plain test projects, with each edit an unsav
 | 50 | 0.6 ms | 13 ms | 12 ms | 0.2 ms |
 | 200 | 0.6 ms | 52 ms | 51 ms | 0.8 ms |
 
-Each edit regenerates the whole header, so the edit time follows the header's size. The server is the generator's own binary: 179 KiB on Linux x86-64 with `-O2`, linked only against the C library.
+Each edit regenerates the whole header, so the edit time follows the header's size. The server is the generator's own binary: about 940 KiB on Linux x86-64 with `-O2`, most of it the analyzer's table of clang's builtin declarations, and only against the C library. `make BUILTINS=0` leaves the table out, for a binary of about 475 KiB. The analyzer then can't type a call to a builtin that only the table declares, so a body with such a call is skipped, and a dispatch symbol whose caller has one is refused. A project with dispatch on and a function with its own type argument runs the types pass, a second build that calls the system preprocessor on each caller file, so its edits are slower than with dispatch off.
 
 ## The hub
 
@@ -105,3 +105,23 @@ Unity builds need a parallel build to pay off. Hub time doesn't change with `uni
 - Timings include process startup and file I/O. Compile time is reported separately.
 - Peak memory comes from the child process's own peak in `/proc`, sampled about every 0.5 ms. Where `/proc` isn't available, memory is shown as `n/a`. Small runs are noisy.
 - The test projects are synthetic. Real projects will differ, so use these numbers to compare versions of automod, not to predict a particular project.
+
+## Unprefixed modules
+
+`bench/unprefixed.py` builds the same N modules twice: prefixed names (the control), and `#define unprefixed` with bare names. The two groups must have the same symbols and print the same, and they do. Times are the median of five runs, in milliseconds, control then unprefixed. The cold runs start with no `.automod` folder. The edit runs change one function body, so the run cache can't skip them. `cc` is the summed `cc -O0 -c` of what each build compiles, in seconds.
+
+| modules, functions each | cold hub | hub after one edit | cc | files written | header |
+|---|---|---|---|---|---|
+| 10, 10 | 8.2 / 10.4 | 8.0 / 8.5 | 0.22 / 0.22 | 58 / 69 | 1108 B both |
+| 50, 10 | 16.5 / 25.3 | 15.0 / 19.4 | 1.03 / 1.01 | 218 / 269 | 2948 B both |
+| 200, 10 | 55.2 / 90.5 | 48.6 / 64.3 | 4.06 / 4.02 | 818 / 1019 | 10048 B both |
+| 10, 40 | 11.9 / 17.8 | 11.4 / 13.9 | 0.40 / 0.40 | 58 / 69 | 1108 B both |
+| 50, 40 | 32.8 / 62.9 | 30.9 / 43.6 | 1.91 / 1.90 | 218 / 269 | 2948 B both |
+| 200, 40 | 119.9 / 237.1 | 112.5 / 159.2 | 7.59 / 7.59 | 818 / 1019 | 10048 B both |
+
+The compile step is the same, since the unprefixed group's copies compile to the same code. The hub is slower, and the cost has two parts:
+
+- **Collecting the names** reads each unprefixed file once to find its declared names, which preprocesses and parses it. The result is cached in `.automod/unprefixed.names`, keyed by the file's text and the cpp flags, so only a changed file is read again. A cold build has no cache, so it pays this for every file. That's about half the cold cost at 40 functions per module.
+- **Renaming** writes each file's renamed text, and the unit copy that the build compiles. The renamed text is cached too, keyed by the file's text and the group's names, so a body edit reuses the text of every other file. What's left on an edit is writing and reading the unit copies.
+
+The cost grows with the names each module declares, since the rename looks names up by binary search over a sorted list. A first version scanned linearly, and at 40 functions per module it took 90 ms cold at 50 modules, against 59 ms now.

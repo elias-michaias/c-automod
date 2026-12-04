@@ -122,7 +122,7 @@ def skeleton(text):
 
 
 # templates and signatures are not compiled: their instances are, in the files that use them
-NOT_COMPILED = re.compile(r'#define signature|#define template\s+\w+\s*,\s*\(|#define module\s+\w+\s*,\s*\(')
+NOT_COMPILED = re.compile(r'#define signature|#define module\s+\w+\s*,\s*\(')
 
 
 def build_run(tree, files, hub):

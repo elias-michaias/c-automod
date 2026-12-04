@@ -1,0 +1,22 @@
+#define module option
+#include "mod.h"
+
+// -- private
+typedef int T;
+
+// -- private
+typedef int U;
+
+struct option(T) {
+  int has;
+  T value;
+};
+
+option(U) option_map(T, U)(const option(T) * src, U (*f)(T)) {
+  option(U) out = {0, 0};
+  if (src->has) {
+    out.has = 1;
+    out.value = f(src->value);
+  }
+  return out;
+}

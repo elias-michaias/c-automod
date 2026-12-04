@@ -1,5 +1,7 @@
-"""Templates that must be rejected: each file below breaks one rule of templates,
-and each must fail the hub. The gen command doesn't build templates at all."""
+"""Templates that must be rejected: each file below breaks one rule of templates, and each must fail the hub.
+The gen command doesn't build templates at all. A template is declared by its head or by its functions' type
+lists, so the rules here are about those. A #define template is for a template with no type of its own (a trait's
+macro), and it can't have a head of its name, as macro_head.c shows."""
 import harness
 
 REJECTED = [
@@ -16,19 +18,17 @@ REJECTED = [
 
 # each is refused with its own message
 REFUSED_WITH = [
-    (['old_module_params.c'], 'a type parameter needs #define template'),
-    (['sig_template.c'], 'a signature parameter needs #define module'),
-    (['mixed_params.c'], 'a parameter list is all types'),
-    (['member_name.c'], 'a template in a module is named as the module'),
-    (['template_no_params.c'], 'a template needs parameters'),
-    (['explicit_wrong_param.c'], "'vec_new' mixes the template's parameters with its own type arguments"),
-    (['explicit_wrong_name.c'], "a function with explicit type arguments must start with the template's name"),
-    (['tpl.c', 'bare_tag.c'], "'vec' is a template: write its own type as vec(params)"),
-    (['tpl.c', 'bare_type.c'], "'vec' is a template: write its own type as vec(params)"),
+    (['explicit_wrong_param.c'], "'vec_new' lists U in its type list, but its head doesn't use it"),
+    (['bare_tag.c'], "'vec' is a template: write its own type as vec(params)"),
+    (['bare_type.c'], "'vec' is a template: write its own type as vec(params)"),
+    (['decorator.c'], "#define template is for a module's macros: write #define module first"),
+    (['macro_head.c'], 'a template declared with #define template has no type, and its head declares one'),
 ]
 
 
 def run(p):
+    for f in harness.case('param_refusals', 'bad').glob('*.c'):
+        p.write(f.name, f.read_text())
     for files in REJECTED:
         p.hub(*files, ok=False)
     for files, msg in REFUSED_WITH:

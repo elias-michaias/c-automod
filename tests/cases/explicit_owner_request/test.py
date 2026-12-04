@@ -8,7 +8,7 @@ FLAGS = ['-std=gnu11', '-Wall', '-Wextra', '-Werror', '-I.']
 
 def run(p):
     p.hub('option.c', 'app.c', 'run.c')
-    p.check('typedef struct option_int option_int;' in p.read('mod.h'),
+    p.check('typedef struct option_int option_int;' in p.header(),
             'the header should declare option_int, which only the call names')
     for f in ['app.c', 'run.c']:
         p.cc(*FLAGS, '-c', f, '-o', f[:-2] + '.o')
