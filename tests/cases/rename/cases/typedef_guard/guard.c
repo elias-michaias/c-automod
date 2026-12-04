@@ -1,4 +1,4 @@
-#if defined(__unix__) || defined(__linux__) || defined(__APPLE__)
+#if defined(__unix__) || defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 #define _XTYPEDEF_Thing
 #endif
 

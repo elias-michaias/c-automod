@@ -110,6 +110,7 @@
 #include <io.h>
 #include <sys/stat.h>
 #define MKDIR(p) _mkdir(p)
+#include <process.h>
 #define AUTOMOD_POPEN _popen
 #define AUTOMOD_PCLOSE _pclose
 #define AUTOMOD_QUOTE "\""
@@ -600,8 +601,7 @@ static char **g_dnames; /* every dispatch symbol of the templates' functions: NA
 static size_t g_ndn, g_cdn;
 
 
-/* the types pass's state that the expansion and the header read too: declared on each platform (the pass is
- * POSIX-only, and elsewhere it stays empty) */
+/* the types pass's state, which the expansion and the header read too */
 /* A template instance that a dispatch call needs, found from the call's argument types: the types pass writes it,
  * and the parent makes it as if the calling file had named it. */
 typedef struct {
@@ -625,7 +625,6 @@ static DFn *g_dfn;
 static size_t g_ndfn, g_cdfn;
 static int g_infer;              /* 1 in the types pass's child, 2 while it writes the header it types from */
 
-#if !defined(_WIN32)
 static size_t g_cireq;
 static const char *g_tuples_path; /* the types pass's tuples, read as explicit tuples */
 static size_t g_asked_before; /* the instance requests of the types pass's last round */
@@ -652,7 +651,6 @@ static size_t g_newtup;      /* the tuples this round matched that the tuples fi
 
 static char *g_tuples_out;        /* in the types pass's child: where it writes them */
 static int g_types_round;        /* the types pass's round: the callers are typed in round 0 only */
-#endif
 /* the macros a template generates for its explicit functions, with the line each is defined on,
  * for the symbol table: a template is not kept after its instances are made */
 typedef struct {
@@ -2918,19 +2916,20 @@ static size_t g_nsysdirs, g_csysdirs;
 static int g_sysdirs_done;
 
 static void sysdirs_init(void) {
-#if !defined(_WIN32)
   const char *cc = getenv("CC");
   Buf cmd = {0};
   FILE *f;
   char line[4096];
   int in = 0;
-#endif
   size_t k;
   if (g_sysdirs_done)
     return;
   g_sysdirs_done = 1;
-#if !defined(_WIN32)
+#if defined(_WIN32)
+  bfmt(&cmd, "%s -E -v -x c NUL 2>&1", cc && *cc ? cc : "cc");
+#else
   bfmt(&cmd, "%s -E -v -x c /dev/null 2>&1", cc && *cc ? cc : "cc");
+#endif
   f = AUTOMOD_POPEN(cmd.p, "r");
   free(cmd.p);
   if (f) {
@@ -2956,7 +2955,6 @@ static void sysdirs_init(void) {
     }
     AUTOMOD_PCLOSE(f);
   }
-#endif
   if (!g_nsysdirs)
     for (k = 0; automod_sysdirs[k]; k++)
       PUSH(g_sysdirs, g_nsysdirs, g_csysdirs, xstrdup(automod_sysdirs[k]));
@@ -4157,14 +4155,12 @@ static char *instantiate_plan(const Mod *t, const TplPlan *pl, const Inst *in, s
   return o.p;
 }
 
-#if !defined(_WIN32)
 static char *instantiate(const Mod *t, const Inst *in, size_t *len) {
   TplPlan *pl = tplplan_new(t);
   char *text = instantiate_plan(t, pl, in, len);
   tplplan_free(pl);
   return text;
 }
-#endif
 
 /* The template's macro, which automod writes: "#define vec(T) vec_##T", and
  * "#define map(K, V) map_##K##_##V" for two parameters. */
@@ -4433,11 +4429,9 @@ static size_t g_nfs, g_cfs;
  * has its text made from its template */
 static Mod *g_tmods;
 static size_t g_ntmods, g_ctmods;
-#if !defined(_WIN32)
 static int g_closed;      /* the round's units ask for nothing they can't type: the round is the last one */
 static size_t g_uninst;   /* the requests of the round that have no text to type: a manual copy, or no template */
 static int g_gaps;        /* the bodies the round's last pass skipped: a skipped body may ask for an instance it lacks */
-#endif
 
 static const Mod *find_sig(const Mod *ms, size_t n, const char *name);
 static void check_sig_templates(const Mod *ms, size_t n);
@@ -4735,7 +4729,6 @@ static int has_copy(const Mod *ms, size_t n, const char *name) {
   return 0;
 }
 
-#if !defined(_WIN32)
 /* the types pass's tuples: name, owner arguments, own arguments, and each parameter's C type. They're read as
  * explicit tuples, so the copies are made for them, and their dispatch types are the analyzer's. */
 static void load_tuples(const char *path, const Mod *ms, size_t n) {
@@ -4822,20 +4815,14 @@ static void load_tuples(const char *path, const Mod *ms, size_t n) {
   }
   free(text);
 }
-#endif
 
 /* 1 once the hub has collected the explicit tuples from the modules' own text, before the types pass forks */
 static int g_xtup_pre;
 
 /* the types pass's tuples, which each expansion reads after the module's own explicit tuples */
 static void load_tuples_file(const Mod *ms, size_t n) {
-#if !defined(_WIN32)
   if (g_tuples_path)
     load_tuples(g_tuples_path, ms, n);
-#else
-  (void)ms;
-  (void)n;
-#endif
 }
 
 static void collect_xtuples(const Mod *ms, size_t n) {
@@ -5864,7 +5851,6 @@ static size_t lw_close(const char *s, size_t n, size_t i) {
   return n;
 }
 
-#if !defined(_WIN32)
 /* whether the text has a '({' outside comments, literals, and directive lines: a module with one gets a unit, which the
  * lowering changes */
 static int text_has_stmt_expr(const char *s, size_t n) {
@@ -5883,7 +5869,6 @@ static int text_has_stmt_expr(const char *s, size_t n) {
   }
   return 0;
 }
-#endif
 
 /* A token of s[a..b): a word (an identifier or a number) as 'w', and any other character as itself */
 typedef struct {
@@ -6471,7 +6456,6 @@ static char *gnu_expand(const char *text, size_t len, const char *path) {
   return o.p;
 }
 
-#if !defined(_WIN32)
 /* (POSIX: an operand's lowering needs the analyzer's types, which the types pass's units give) */
 /* A statement expression that is an operand, in a statement with no conditional operator before it: its block is
  * hoisted before the statement, as T name; { BODY } with the block's last statement assigned to name, and the
@@ -7304,7 +7288,6 @@ static void stmt_units(const Mod *ms, size_t n, const char *root) {
     free(t);
   }
 }
-#endif /* the operands' lowering */
 
 static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t srclen, const char *root,
                        const char *out) {
@@ -11757,7 +11740,6 @@ static void emit_config(Buf *h, const char *out) {
   }
 }
 
-#if !defined(_WIN32)
 /* The lines of the tuples file that start with prefix: its instance requests, or its pending calls */
 static size_t count_prefix_lines(const char *path, const char *prefix) {
   size_t len = 0, n = 0, i, pl = strlen(prefix);
@@ -11789,31 +11771,221 @@ static int types_pass_ready(void) {
  * calls there, writing the tuples and the instances the calls need. Each round starts from the same state, and
  * reads the instances the last round asked for, as uses, so an instance's body can need another: the rounds
  * go on until one asks for nothing new. The parent waits, and reads the last round's tuples. */
+/* the command line of this run: a run started again from it (the types pass's child on Windows, the monomorphized
+ * run) is the same command */
+static int g_main_argc;
+static char **g_main_argv;
+
+#if defined(_WIN32)
+/* one argument, quoted for the Windows command line that _spawnv joins the arguments into */
+static void win_quote(Buf *b, const char *a) {
+  size_t bs = 0;
+  if (*a && !strpbrk(a, " \t\"")) {
+    bputs(b, a);
+    return;
+  }
+  bputc(b, '"');
+  for (; *a; a++) {
+    if (*a == '\\') {
+      bs++;
+      continue;
+    }
+    if (*a == '"') {
+      while (bs--)
+        bputs(b, "\\\\");
+      bs = 0;
+      bputs(b, "\\\"");
+      continue;
+    }
+    while (bs) {
+      bputc(b, '\\');
+      bs--;
+    }
+    bputc(b, *a);
+  }
+  while (bs--)
+    bputs(b, "\\\\");
+  bputc(b, '"');
+}
+
+#endif
+
+/* this program, run with the arguments argv (argv[0] is its name) and the environment as it is now: its exit status.
+ * Windows has no fork, so a child that needs this run's state is this program started again (the types pass's rounds
+ * on Windows, and anywhere with AUTOMOD_TYPES_SPAWN=1, which the tests use to check that path) */
+static int spawn_argv(int argc, char **argv) {
+#if defined(_WIN32)
+  char *exe = NULL;
+  char **av = calloc((size_t)argc + 1, sizeof *av);
+  int i, rc;
+  if (!av)
+    die("out of memory", NULL);
+  _get_pgmptr(&exe);
+  if (!exe || !*exe)
+    exe = argv[0];
+  for (i = 0; i < argc; i++) {
+    Buf q = {0};
+    win_quote(&q, argv[i]);
+    av[i] = q.p;
+  }
+  fflush(stdout);
+  fflush(stderr);
+  rc = (int)_spawnv(_P_WAIT, exe, (const char *const *)av);
+  for (i = 0; i < argc; i++)
+    free(av[i]);
+  free(av);
+  return rc;
+#else
+  pid_t pid;
+  int st = 0;
+  (void)argc;
+  fflush(stdout);
+  fflush(stderr);
+  pid = fork();
+  if (pid < 0)
+    return -1;
+  if (pid == 0) {
+    execv("/proc/self/exe", argv);
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+  if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st))
+    return -1;
+  return WEXITSTATUS(st);
+#endif
+}
+
+/* this program, run again with this run's arguments */
+static int spawn_self(void) {
+  return spawn_argv(g_main_argc, g_main_argv);
+}
+
+/* the editor server's state for a round of its types pass (lsp_build writes it): the round is automod lsp-round FILE */
+static char *g_lsp_state;
+
+/* an environment variable, set (val) or removed (NULL), for a run this one starts */
+static void env_put(const char *name, const char *val) {
+#if defined(_WIN32)
+  Buf b = {0};
+  bfmt(&b, "%s=%s", name, val ? val : "");
+  _putenv(b.p);
+  free(b.p);
+#else
+  if (val)
+    setenv(name, val, 1);
+  else
+    unsetenv(name);
+#endif
+}
+
+/* whether a round of the types pass is a started program, not a fork: on Windows, or with AUTOMOD_TYPES_SPAWN=1 */
+static int types_spawn(void) {
+#if defined(_WIN32)
+  return 1;
+#else
+  return getenv("AUTOMOD_TYPES_SPAWN") != NULL;
+#endif
+}
+
 static void types_pass(const char *ad) {
   Buf tp = {0};
   int round;
-  /* the types pass is POSIX-only; AUTOMOD_NO_TYPES_PASS=1 runs without it, as Windows does, so the tests can check that */
+  /* the round's child on Windows: a run of the same command, which takes the forked child's part (below) from the
+   * environment the parent gave it */
+  if (getenv("AUTOMOD_TYPES_CHILD") && !g_infer) {
+    const char *tin = getenv("AUTOMOD_TYPES_IN");
+    g_infer = 1;
+    g_tuples_out = xstrdup(getenv("AUTOMOD_TYPES_OUT") ? getenv("AUTOMOD_TYPES_OUT") : "");
+    g_types_round = atoi(getenv("AUTOMOD_TYPES_ROUND") ? getenv("AUTOMOD_TYPES_ROUND") : "0");
+    if (tin && *tin)
+      g_tuples_path = xstrdup(tin);
+    return;
+  }
+  /* AUTOMOD_NO_TYPES_PASS=1 runs without it, so the tests can check the builds that don't have it */
   /* the monomorphized build types its calls too, so the pass runs when it's on, whatever dispatch is */
   if ((g_dispatch == DISP_OFF && (!g_mono_cfg || g_lsp)) || g_infer || getenv("AUTOMOD_NO_TYPES_PASS"))
     return;
   bfmt(&tp, "%s/types/tuples.txt", ad);
+  {
+    /* round 0 starts from nothing, as a first build does: the last build's requested instances (synth.h, tdefs.h) and
+     * tuples would otherwise be read before the round writes its own, and change its units' keys */
+    static const char *const stale[] = {"synth.h", "tdefs.h", "tuples.txt"};
+    size_t q;
+    for (q = 0; q < 3; q++) {
+      Buf sp = {0};
+      bfmt(&sp, "%s/types/%s", ad, stale[q]);
+      remove(sp.p);
+      free(sp.p);
+    }
+  }
   for (round = 0;; round++) {
     size_t asked, pending, closed;
-    pid_t pid;
-    int st = 0;
     if (round == 8)
       die("the instances of the dispatch calls don't settle: a body keeps needing another", tp.p);
     g_types_round = round;
-    pid = fork();
-    if (pid < 0)
-      die("cannot start the types pass", NULL);
-    if (pid == 0) {
-      g_infer = 1;
-      g_tuples_out = tp.p;
-      return;
+    if (types_spawn()) {
+      /* no fork: the round is this command run again, told by the environment that it's the round's child; its
+       * stderr is a file (it loads the modules again, so their warnings would repeat), shown when it fails */
+      char num[32];
+      Buf ep = {0};
+      int rc;
+      snprintf(num, sizeof num, "%d", round);
+      bfmt(&ep, "%s/types/child.err", ad);
+      mkdirs(ep.p);
+      env_put("AUTOMOD_TYPES_CHILD", "1");
+      env_put("AUTOMOD_TYPES_OUT", tp.p);
+      env_put("AUTOMOD_TYPES_ROUND", num);
+      env_put("AUTOMOD_TYPES_IN", g_tuples_path ? g_tuples_path : "");
+      env_put("AUTOMOD_TYPES_ERR", ep.p);
+      if (g_lsp_state) {
+        /* the editor server's round: its project and open buffers are in the state file, not on its command line */
+        char *av[4];
+        av[0] = g_main_argv[0];
+        av[1] = (char *)"lsp-round";
+        av[2] = g_lsp_state;
+        av[3] = NULL;
+        rc = spawn_argv(3, av);
+      } else
+        rc = spawn_self();
+      env_put("AUTOMOD_TYPES_CHILD", NULL);
+      env_put("AUTOMOD_TYPES_OUT", NULL);
+      env_put("AUTOMOD_TYPES_ROUND", NULL);
+      env_put("AUTOMOD_TYPES_IN", NULL);
+      env_put("AUTOMOD_TYPES_ERR", NULL);
+      if (rc != 0) {
+        size_t el = 0;
+        char *et = slurp(ep.p, &el);
+        /* the editor server builds in its own process: a failed round is the build's error, not the server's exit */
+        if (g_lsp) {
+          Buf msg = {0};
+          bput(&msg, et ? et : "the types pass failed", et ? el : strlen("the types pass failed"));
+          while (msg.n && (msg.p[msg.n - 1] == '\n' || msg.p[msg.n - 1] == '\r'))
+            msg.p[--msg.n] = 0;
+          free(et);
+          die(msg.p, NULL);
+        }
+        if (et)
+          fwrite(et, 1, el, stderr);
+        free(et);
+        exit(1);
+      }
+      free(ep.p);
+    } else {
+#if !defined(_WIN32)
+      pid_t pid;
+      int st = 0;
+      pid = fork();
+      if (pid < 0)
+        die("cannot start the types pass", NULL);
+      if (pid == 0) {
+        g_infer = 1;
+        g_tuples_out = tp.p;
+        return;
+      }
+      if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+        exit(1);
+#endif
     }
-    if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
-      exit(1);
     asked = count_prefix_lines(tp.p, "@inst");
     pending = count_prefix_lines(tp.p, "@pending");
     closed = count_prefix_lines(tp.p, "@closed");
@@ -11826,7 +11998,6 @@ static void types_pass(const char *ad) {
     g_asked_before = asked;
   }
 }
-#endif
 
 static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir);
 
@@ -19552,9 +19723,8 @@ static void analysis_input(const char *text, size_t len, const char *cpath, cons
  * structs. Each call's argument types are matched to the probes: the owner instance by its parameters, and
  * the own types by unifying the placeholders with the argument types. Every tuple, the explicit ones and the
  * inferred, is probed once more with its types spelled, so the dispatch table has the C type of each
- * parameter. The parent reads the tuples as if the source named them. Only POSIX: elsewhere the types pass
- * is skipped. */
-#if !defined(_WIN32)
+ * parameter. The parent reads the tuples as if the source named them. The child is a fork on POSIX, and on
+ * Windows the same command run again (see types_pass). */
 
 typedef struct {
   size_t mi;      /* the manual function */
@@ -19633,7 +19803,7 @@ static char **lines_of(const char *path, size_t *nout) {
 
 /* the analyzer on the preprocessed file in, its rows to out: the C type names, as the hub writes them */
 static int run_decls(const char *in, const char *out) {
-  FILE *f = fopen(out, "w");
+  FILE *f = fopen(out, "wb");
   int rc;
   if (!f)
     return -1;
@@ -20145,7 +20315,7 @@ static void request_instance(const Mod *ms, size_t n, const char *callee, char *
 
 /* The requests, appended to the tuples: one "@inst" line each, read by the parent */
 static void write_inst_requests(const char *path) {
-  FILE *f = fopen(path, "a");
+  FILE *f = fopen(path, "ab");
   size_t r, a;
   if (!f)
     return;
@@ -20717,7 +20887,15 @@ static int g_exe_keyed;
 static uint64_t exe_key(void) {
   if (!g_exe_keyed) {
     size_t n = 0;
-    char *t = slurp("/proc/self/exe", &n);
+    char *t;
+#if defined(_WIN32)
+    /* this program's file: Windows has no /proc/self/exe */
+    char *exe = NULL;
+    _get_pgmptr(&exe);
+    t = exe && *exe ? slurp(exe, &n) : NULL;
+#else
+    t = slurp("/proc/self/exe", &n);
+#endif
     g_exe_key = fnv_add(1469598103934665603ULL, t ? t : "", t ? n : 0);
     free(t);
     g_exe_keyed = 1;
@@ -20727,25 +20905,24 @@ static uint64_t exe_key(void) {
 
 /* the headers beside a unit: their names and contents, summed, so the order they're read in doesn't matter */
 static uint64_t dir_headers_key(const char *cdir) {
-  DIR *d = opendir(*cdir ? cdir : ".");
-  struct dirent *e;
+  size_t nn = 0, k;
+  char **names = dir_names(*cdir ? cdir : ".", &nn);
   uint64_t sum = 0;
-  if (!d)
-    return 0;
-  while ((e = readdir(d)) != NULL) {
-    size_t l = strlen(e->d_name), n = 0;
+  for (k = 0; k < nn; k++) {
+    const char *nm = names[k];
+    size_t l = strlen(nm), n = 0;
     char *t;
     Buf path = {0};
     /* the project's own headers; the generated mod.h is this build's output, which the next build would read back */
-    if (l < 3 || strcmp(e->d_name + l - 2, ".h") || !strcmp(e->d_name, "mod.h"))
+    if (l < 3 || strcmp(nm + l - 2, ".h") || !strcmp(nm, "mod.h"))
       continue;
-    bfmt(&path, "%s/%s", *cdir ? cdir : ".", e->d_name);
+    bfmt(&path, "%s/%s", *cdir ? cdir : ".", nm);
     t = slurp(path.p, &n);
-    sum += fnv_add(fnv_add(1469598103934665603ULL, e->d_name, l), t ? t : "", t ? n : 0);
+    sum += fnv_add(fnv_add(1469598103934665603ULL, nm, l), t ? t : "", t ? n : 0);
     free(t);
     free(path.p);
   }
-  closedir(d);
+  free_names(names, nn);
   return sum;
 }
 
@@ -20753,7 +20930,7 @@ static uint64_t dir_headers_key(const char *cdir) {
  * They are hashed once for each state of the files, which keys_changed reports, and not once for each unit. */
 typedef struct {
   char *dir, *hdr, *cdir;
-  uint64_t hh, sh, dh;
+  uint64_t hh, sh, th, dh;
 } KeyMemo;
 static KeyMemo *g_kmemo;
 static size_t g_nkmemo, g_ckmemo;
@@ -20792,7 +20969,10 @@ static const KeyMemo *key_memo(const char *dir, const char *hdr, const char *cdi
   m.cdir = xstrdup(cdir);
   m.hh = key_file(dir, hdr);
   m.sh = key_file(dir, "synth.h");
-  m.dh = dir_headers_key(cdir);
+  m.th = key_file(dir, "tdefs.h");
+  /* the project's headers beside the unit; a unit in the types folder (bodies) reads only the generated headers there,
+   * which hh, sh and th cover, and the others there (auto-env.h) come and go with the passes */
+  m.dh = strcmp(cdir, dir) ? dir_headers_key(cdir) : 0;
   PUSH(g_kmemo, g_nkmemo, g_ckmemo, m);
   return &g_kmemo[g_nkmemo - 1];
 }
@@ -20807,6 +20987,7 @@ static uint64_t unit_key(const char *dir, const char *stem, const Buf *text, con
   h = fnv_add(h, text->p ? text->p : "", text->n);
   h = fnv_add(h, &km->hh, sizeof km->hh);
   h = fnv_add(h, &km->sh, sizeof km->sh);
+  h = fnv_add(h, &km->th, sizeof km->th);
   h = fnv_add(h, &km->dh, sizeof km->dh);
   /* the dispatch table and the dispatch names: the analyzer types a call to a dispatch symbol from them */
   for (i = 0; i < g_ndtab; i++) {
@@ -20831,28 +21012,20 @@ static uint64_t unit_key(const char *dir, const char *stem, const Buf *text, con
 /* the cache keeps a few hundred unit results; past that, the cache starts over */
 static void cache_prune(const char *dir) {
   Buf cd = {0};
-  DIR *d;
-  struct dirent *e;
-  size_t count = 0;
+  size_t nn = 0, k;
+  char **names;
   bfmt(&cd, "%s/cache", dir);
-  d = opendir(cd.p);
-  if (!d) {
-    free(cd.p);
-    return;
-  }
-  while ((e = readdir(d)) != NULL)
-    count++;
-  rewinddir(d);
-  if (count > 400)
-    while ((e = readdir(d)) != NULL) {
+  names = dir_names(cd.p, &nn);
+  if (nn > 400)
+    for (k = 0; k < nn; k++) {
       Buf f = {0};
-      if (strlen(e->d_name) > 5 && !strcmp(e->d_name + strlen(e->d_name) - 5, ".rows")) {
-        bfmt(&f, "%s/%s", cd.p, e->d_name);
-        unlink(f.p);
+      if (strlen(names[k]) > 5 && !strcmp(names[k] + strlen(names[k]) - 5, ".rows")) {
+        bfmt(&f, "%s/%s", cd.p, names[k]);
+        remove(f.p);
         free(f.p);
       }
     }
-  closedir(d);
+  free_names(names, nn);
   free(cd.p);
 }
 
@@ -22159,6 +22332,7 @@ static void inst_unit(const Mod *ms, size_t n, size_t r, const char *dir, PFn *p
   free(cr);
 }
 
+#if !defined(_WIN32) /* the parallel warm-up forks; elsewhere the passes analyze each unit themselves */
 /* One instance unit's analysis, as inst_unit runs it, but only to cache its rows: the round's own pass reads them. */
 static void prewarm_one(const Mod *ms, size_t n, size_t r, const char *dir) {
   const char *tmpl = g_ireq[r].tmpl, *path = NULL;
@@ -22218,6 +22392,7 @@ static void prewarm_caller(const Mod *ms, size_t k, const char *dir) {
   free(base.p);
   free(stem.p);
 }
+#endif
 
 /* The instance units and the caller units of a round, analyzed in parallel: each worker analyzes its share and caches
  * the rows, and the round's passes then read them. A unit a worker didn't cache is analyzed by those passes, which
@@ -22539,14 +22714,13 @@ static void infer_run(Mod *ms, size_t n, const char *ad, const char *tpath) {
       PFn *pf2 = run_probes(dir, "probe2", &body, &imports, &npf);
       write_tuples(tpath, g_mi, g_tup, g_ntup, pf2, npf);
     } else {
-      FILE *f = fopen(tpath, "w");
+      FILE *f = fopen(tpath, "wb");
       if (f)
         fclose(f);
     }
     write_inst_requests(tpath);
   }
 }
-#endif
 
 /* The declarations in a header: each function definition becomes its prototype, and everything else is kept, the
  * types, the macros, the variables. The types pass's units are analyzed against these: a unit reads a function's
@@ -23342,7 +23516,6 @@ static void write_views(const Buf *full, const Mod *ms, size_t n, const char *vd
 
 static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   Buf h = {0};
-#if !defined(_WIN32)
   if (g_infer == 1) {
     /* the types pass's child: the header it types from has no dispatch symbols, and no fragments */
     g_infer = 2;
@@ -23352,9 +23525,12 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
     auto_types(ms, n, autodir);
     fflush(stdout);
     fflush(stderr);
+#if defined(_WIN32)
+    exit(0);
+#else
     _exit(0);
-  }
 #endif
+  }
   char *dir = xstrdup(autodir);
   const char *central = out; /* the header the user includes: with views, the full header is one level down */
   char *vdir = NULL, *vfull = NULL;
@@ -24451,6 +24627,104 @@ static const char *vendor_clash(const char *modname);
 
 static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char *out);
 
+/* The editor server's state for a spawned round of its types pass: the flags, the project's root, header and files,
+ * and the open buffers, each string as its length and its bytes. automod lsp-round reads it back. */
+static void lsp_state_str(Buf *b, const char *s, size_t n) {
+  bfmt(b, "%lu\n", (unsigned long)n);
+  bput(b, s, n);
+  bputc(b, '\n');
+}
+
+static char *lsp_state_write(const Lsp *L, const Proj *p) {
+  Buf b = {0}, path = {0};
+  size_t i;
+  bfmt(&b, "automod lsp-state 1\n%d %d\n", L->out_given, L->td_given);
+  lsp_state_str(&b, p->root ? p->root : "", strlen(p->root ? p->root : ""));
+  lsp_state_str(&b, p->out, strlen(p->out));
+  bfmt(&b, "%lu\n", (unsigned long)p->nfiles);
+  for (i = 0; i < p->nfiles; i++)
+    lsp_state_str(&b, p->files[i], strlen(p->files[i]));
+  bfmt(&b, "%lu\n", (unsigned long)L->ndocs);
+  for (i = 0; i < L->ndocs; i++) {
+    lsp_state_str(&b, L->docs[i].path, strlen(L->docs[i].path));
+    lsp_state_str(&b, L->docs[i].text ? L->docs[i].text : "", L->docs[i].text ? L->docs[i].len : 0);
+  }
+  if (p->root && *p->root)
+    bfmt(&path, "%s/%s/types/lsp-state", p->root, AUTO_DIR);
+  else
+    bfmt(&path, "%s/types/lsp-state", AUTO_DIR);
+  mkdirs(path.p);
+  write_str(path.p, &b);
+  free(b.p);
+  return path.p;
+}
+
+/* one string of the state: its length line, then its bytes; NULL at a malformed one */
+static char *lsp_state_read_str(const char **q, const char *end, size_t *n) {
+  char *e;
+  unsigned long l = strtoul(*q, &e, 10);
+  char *r;
+  if (e == *q || e >= end || *e != '\n' || (size_t)(end - (e + 1)) < l)
+    return NULL;
+  r = xstrndup(e + 1, l);
+  *n = l;
+  *q = e + 1 + l + (e + 1 + l < end && e[1 + l] == '\n' ? 1 : 0);
+  return r;
+}
+
+static unsigned long lsp_state_read_num(const char **q) {
+  char *e;
+  unsigned long v = strtoul(*q, &e, 10);
+  *q = *e == '\n' ? e + 1 : e;
+  return v;
+}
+
+static int lsp_build(Lsp *L, Proj *p);
+
+/* automod lsp-round FILE: a round of the editor server's types pass, as its forked child would run it */
+static int lsp_round(const char *file) {
+  size_t len = 0, n, i, k;
+  char *t = slurp(file, &len);
+  const char *q, *end;
+  Lsp L;
+  Proj p;
+  int og = 0, tg = 0;
+  if (!t || strncmp(t, "automod lsp-state 1\n", 20))
+    die("not an editor server's state", file);
+  memset(&L, 0, sizeof L);
+  memset(&p, 0, sizeof p);
+  q = t + 20;
+  end = t + len;
+  if (sscanf(q, "%d %d", &og, &tg) != 2)
+    die("not an editor server's state", file);
+  q = strchr(q, '\n') + 1;
+  L.out_given = og;
+  L.td_given = tg;
+  p.root = lsp_state_read_str(&q, end, &n);
+  p.out = lsp_state_read_str(&q, end, &n);
+  if (!p.root || !p.out)
+    die("not an editor server's state", file);
+  k = lsp_state_read_num(&q);
+  for (i = 0; i < k; i++) {
+    char *f = lsp_state_read_str(&q, end, &n);
+    if (!f)
+      die("not an editor server's state", file);
+    PUSH(p.files, p.nfiles, p.cfiles, f);
+  }
+  k = lsp_state_read_num(&q);
+  for (i = 0; i < k; i++) {
+    Doc d;
+    d.path = lsp_state_read_str(&q, end, &n);
+    d.text = lsp_state_read_str(&q, end, &d.len);
+    if (!d.path || !d.text)
+      die("not an editor server's state", file);
+    PUSH(L.docs, L.ndocs, L.cdocs, d);
+  }
+  free(t);
+  g_lsp = 1;
+  return lsp_build(&L, &p);
+}
+
 static int lsp_build(Lsp *L, Proj *p) {
   Mod *ms = NULL;
   size_t n = 0, c = 0, i, total, nvp = 0;
@@ -24460,13 +24734,18 @@ static int lsp_build(Lsp *L, Proj *p) {
   co = load_conf(p->root, L->out_given, L->td_given);
   free(co);
   g_hub = strrchr(p->out, '/') ? strrchr(p->out, '/') + 1 : p->out;
-#if !defined(_WIN32)
   {
     char *ad = join(p->root, AUTO_DIR);
+    /* a spawned round (Windows) reads the server's project and buffers from a state file */
+    if (types_spawn() && !getenv("AUTOMOD_TYPES_CHILD")) {
+      free(g_lsp_state);
+      g_lsp_state = lsp_state_write(L, p);
+    }
     types_pass(ad);
     free(ad);
+    free(g_lsp_state);
+    g_lsp_state = NULL;
   }
-#endif
   /* the vendored copies are written first, and are project files like the others */
   vendor_refresh(p->root, &vc);
   nvp = vc.np;
@@ -28722,9 +29001,7 @@ static void vendor_refresh(const char *confdir, VCopies *vc) {
   free(root.p);
 }
 
-#if !defined(_WIN32)
 /* ---------- the monomorphized build ---------- */
-/* (POSIX: the monomorphized run is a forked second run, and the run cache below walks the tree with dirent) */
 
 /* In a monomorphized build each dispatch call names the candidate its argument types select, so the files the
  * compiler reads have no dispatch macro and no GNU builtin. The build compiles copies of the modules from MONO_DIR,
@@ -29516,23 +29793,20 @@ static void mono_check_file(const char *path, int depth) {
 
 /* every file under dir, checked */
 static void mono_check_tree(const char *dir) {
-  DIR *d = opendir(dir);
-  struct dirent *e;
-  if (!d)
-    return;
-  while ((e = readdir(d)) != NULL) {
+  size_t nn = 0, k;
+  char **names = dir_names(dir, &nn);
+  for (k = 0; k < nn; k++) {
     Buf p = {0};
-    struct stat st;
-    if (e->d_name[0] == '.')
+    if (names[k][0] == '.')
       continue;
-    bfmt(&p, "%s/%s", dir, e->d_name);
-    if (stat(p.p, &st) == 0 && S_ISDIR(st.st_mode))
+    bfmt(&p, "%s/%s", dir, names[k]);
+    if (path_is_dir(p.p))
       mono_check_tree(p.p);
-    else if (stat(p.p, &st) == 0 && S_ISREG(st.st_mode))
+    else
       mono_check_file(p.p, 0);
     free(p.p);
   }
-  closedir(d);
+  free_names(names, nn);
 }
 
 /* The analyzer's rows for the instances' bodies, read once: a call in an instance is at its template's line, in the
@@ -29795,7 +30069,16 @@ static void mono_stage_finish(Mod *ms, size_t n) {
 /* The monomorphized build is a second run of the same command, with AUTOMOD_MONO_STAGE set: it does the expansion
  * and the header in MONO_DIR, with the instances' calls rewritten. The builtin run is done first. */
 static void mono_spawn(int argc, char **argv) {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+  int rc;
+  (void)argc;
+  (void)argv;
+  env_put("AUTOMOD_MONO_STAGE", "1");
+  rc = spawn_self();
+  env_put("AUTOMOD_MONO_STAGE", NULL);
+  if (rc != 0)
+    die("the monomorphized build failed", NULL);
+#else
   pid_t pid;
   int st = 0;
   (void)argc;
@@ -29805,16 +30088,13 @@ static void mono_spawn(int argc, char **argv) {
   if (pid < 0)
     die("cannot start the monomorphized build", NULL);
   if (pid == 0) {
-    setenv("AUTOMOD_MONO_STAGE", "1", 1);
+    env_put("AUTOMOD_MONO_STAGE", "1");
     execv("/proc/self/exe", argv);
     execvp(argv[0], argv);
     _exit(127);
   }
   if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
     die("the monomorphized build failed", NULL);
-#else
-  (void)argc;
-  (void)argv;
 #endif
 }
 
@@ -29828,12 +30108,14 @@ static void mono_spawn(int argc, char **argv) {
 #define RC_MANIFEST AUTO_DIR "/manifest"
 #define RC_ERR AUTO_DIR "/hub.err"
 
+#if !defined(_WIN32)
 extern char **environ;
+#endif
 
 static uint64_t rc_sum; /* the project's files, summed: the order they're read in doesn't matter */
 static uint64_t g_rc_key;
 static int g_rc_on, g_rc_saved = -1;
-static pid_t g_rc_pid;
+static long g_rc_pid;
 
 static int rc_tree_file(const char *nm) {
   static const char *const sfx[] = {".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".inc", ".conf"};
@@ -29849,20 +30131,19 @@ static int rc_tree_file(const char *nm) {
 }
 
 static void rc_walk(const char *dir, const char *rel, const char *skip) {
-  DIR *d = opendir(dir);
-  struct dirent *e;
-  if (!d)
-    return;
-  while ((e = readdir(d)) != NULL) {
+  size_t nn = 0, k;
+  char **names = dir_names(dir, &nn);
+  for (k = 0; k < nn; k++) {
     Buf p = {0}, r = {0};
     struct stat st;
-    if (e->d_name[0] == '.')
+    const char *nm = names[k];
+    if (nm[0] == '.')
       continue;
-    bfmt(&p, "%s/%s", dir, e->d_name);
-    bfmt(&r, "%s%s%s", rel, *rel ? "/" : "", e->d_name);
-    if (stat(p.p, &st) == 0 && S_ISDIR(st.st_mode)) {
+    bfmt(&p, "%s/%s", dir, nm);
+    bfmt(&r, "%s%s%s", rel, *rel ? "/" : "", nm);
+    if (path_is_dir(p.p)) {
       rc_walk(p.p, r.p, skip);
-    } else if (stat(p.p, &st) == 0 && S_ISREG(st.st_mode) && rc_tree_file(e->d_name) && strcmp(r.p, skip)) {
+    } else if (stat(p.p, &st) == 0 && S_ISREG(st.st_mode) && rc_tree_file(nm) && strcmp(r.p, skip)) {
       size_t n = 0;
       char *t = slurp(p.p, &n);
       rc_sum += fnv_add(fnv_add(1469598103934665603ULL, r.p, strlen(r.p)), t ? t : "", t ? n : 0);
@@ -29871,7 +30152,7 @@ static void rc_walk(const char *dir, const char *rel, const char *skip) {
     free(p.p);
     free(r.p);
   }
-  closedir(d);
+  free_names(names, nn);
 }
 
 /* the key of this run's inputs; ok is 0 when a part of it can't be read, and then the run isn't kept */
@@ -29899,7 +30180,12 @@ static uint64_t rc_key(int argc, char **argv, const char *out, int *ok) {
       h = fnv_add(h, t, n);
     free(t);
   }
-  for (ev = environ; ev && *ev; ev++) {
+#if defined(_WIN32)
+  ev = _environ;
+#else
+  ev = environ;
+#endif
+  for (; ev && *ev; ev++) {
     if (!strncmp(*ev, "AUTOMOD_", 8) || !strncmp(*ev, "C_TRAIT_H=", 10) || !strncmp(*ev, "CC=", 3) ||
         !strncmp(*ev, "CFLAGS=", 7) || !strncmp(*ev, "CPPFLAGS=", 9)) {
       h = fnv_add(h, *ev, strlen(*ev) + 1);
@@ -29916,7 +30202,11 @@ static uint64_t rc_key(int argc, char **argv, const char *out, int *ok) {
     uint64_t e = exe_key();
     h = fnv_add(h, &e, sizeof e);
   }
+#if defined(_WIN32)
+  bfmt(&cmd, "%s -dumpfullversion -dumpmachine 2>NUL", cc ? cc : (getenv("CC") ? getenv("CC") : "cc"));
+#else
   bfmt(&cmd, "%s -dumpfullversion -dumpmachine 2>/dev/null", cc ? cc : (getenv("CC") ? getenv("CC") : "cc"));
+#endif
   pf = AUTOMOD_POPEN(cmd.p, "r");
   if (!pf) {
     *ok = 0;
@@ -29937,35 +30227,38 @@ static uint64_t rc_key(int argc, char **argv, const char *out, int *ok) {
 /* An output is as the run left it when its size and modification time are: a rewrite changes the time, so the
  * outputs aren't read again. */
 #if defined(__APPLE__)
-#define RC_MTIME(st) (st).st_mtimespec
+#define RC_MSEC(st) (st).st_mtimespec.tv_sec
+#define RC_MNSEC(st) (st).st_mtimespec.tv_nsec
+#elif defined(_WIN32)
+/* Windows' stat has the time in seconds only */
+#define RC_MSEC(st) (st).st_mtime
+#define RC_MNSEC(st) 0L
 #else
-#define RC_MTIME(st) (st).st_mtim
+#define RC_MSEC(st) (st).st_mtim.tv_sec
+#define RC_MNSEC(st) (st).st_mtim.tv_nsec
 #endif
 
 static void rc_stat_line(Buf *o, const char *path, const struct stat *st) {
-  bfmt(o, "file %lld.%09ld %lld %s\n", (long long)RC_MTIME(*st).tv_sec, (long)RC_MTIME(*st).tv_nsec,
-       (long long)st->st_size, path);
+  bfmt(o, "file %lld.%09ld %lld %s\n", (long long)RC_MSEC(*st), (long)RC_MNSEC(*st), (long long)st->st_size, path);
 }
 
 static void rc_list(const char *dir, Buf *o) {
-  DIR *d = opendir(dir);
-  struct dirent *e;
-  if (!d)
-    return;
-  while ((e = readdir(d)) != NULL) {
+  size_t nn = 0, k;
+  char **names = dir_names(dir, &nn);
+  for (k = 0; k < nn; k++) {
     Buf p = {0};
     struct stat st;
-    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, "manifest"))
+    if (!strcmp(names[k], "manifest"))
       continue;
-    bfmt(&p, "%s/%s", dir, e->d_name);
-    if (stat(p.p, &st) == 0 && S_ISDIR(st.st_mode)) {
+    bfmt(&p, "%s/%s", dir, names[k]);
+    if (path_is_dir(p.p)) {
       rc_list(p.p, o);
     } else if (stat(p.p, &st) == 0 && S_ISREG(st.st_mode)) {
       rc_stat_line(o, p.p, &st);
     }
     free(p.p);
   }
-  closedir(d);
+  free_names(names, nn);
 }
 
 /* 1 when the manifest is the one for key, and every file it names is as the run left it */
@@ -29996,7 +30289,7 @@ static int rc_valid(uint64_t key) {
     if (sscanf(line, "file %lld.%ld %lld %4095[^\n]", &sec, &nsec, &size, path) != 4)
       goto done;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || (long long)st.st_size != size ||
-        (long long)RC_MTIME(st).tv_sec != sec || (long)RC_MTIME(st).tv_nsec != nsec)
+        (long long)RC_MSEC(st) != sec || (long)RC_MNSEC(st) != nsec)
       goto done;
     nfiles++;
   }
@@ -30017,7 +30310,7 @@ static void rc_replay(void) {
 static void rc_restore(void) {
   size_t n = 0;
   char *t;
-  if (g_rc_saved < 0 || getpid() != g_rc_pid)
+  if (g_rc_saved < 0 || (long)getpid() != g_rc_pid)
     return;
   fflush(stderr);
   dup2(g_rc_saved, 2);
@@ -30040,7 +30333,7 @@ static void rc_capture(void) {
   g_rc_saved = dup(2);
   dup2(fd, 2);
   close(fd);
-  g_rc_pid = getpid();
+  g_rc_pid = (long)getpid();
   g_rc_on = 1;
   atexit(rc_restore);
 }
@@ -30055,7 +30348,7 @@ static void rc_write(const char *out) {
     rc_stat_line(&l, out, &st);
   bfmt(&m, "automod manifest 1\nkey %016llx\n", (unsigned long long)g_rc_key);
   bputs(&m, l.p ? l.p : "");
-  f = fopen(RC_MANIFEST, "w");
+  f = fopen(RC_MANIFEST, "wb");
   if (f) {
     fwrite(m.p, 1, m.n, f);
     fclose(f);
@@ -30063,7 +30356,6 @@ static void rc_write(const char *out) {
   free(m.p);
   free(l.p);
 }
-#endif /* the monomorphized build and the run cache */
 
 /* ---------- unprefixed modules ----------
  * A module whose file says #define unprefixed writes its own names without the module's prefix: push, in module vec,
@@ -30531,9 +30823,19 @@ static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char
   unp_cache_save();
 }
 
+static int lsp_round(const char *file);
+
 int main(int argc, char **argv) {
+  g_main_argc = argc;
+  g_main_argv = argv;
+  /* the types pass's round child (Windows): its messages go to the file the parent shows if it fails */
+  if (getenv("AUTOMOD_TYPES_CHILD") && getenv("AUTOMOD_TYPES_ERR") && *getenv("AUTOMOD_TYPES_ERR"))
+    if (!freopen(getenv("AUTOMOD_TYPES_ERR"), "w", stderr))
+      return 1;
   if (argc == 3 && !strcmp(argv[1], "types"))
     return ta_run(argv[2], stdout, 0);
+  if (argc == 3 && !strcmp(argv[1], "lsp-round"))
+    return lsp_round(argv[2]);
   if (argc >= 3 && !strcmp(argv[1], "cpp")) {
     /* the local preprocessor's canonical output for a file: the profile's macros, the -D macros, and the system headers
      * read in full, with the -I directories searched before the system's */
@@ -30665,7 +30967,6 @@ int main(int argc, char **argv) {
   }
   g_mono = g_mono_cfg && !g_mono_run;
 
-#if !defined(_WIN32)
   if (!strcmp(cmd, "hub") && !*nroot && g_cpp != CPP_CC && !getenv("AUTOMOD_NO_RUN_CACHE") &&
       !getenv("AUTOMOD_MONO_STAGE")) {
     int ok = 0;
@@ -30678,7 +30979,6 @@ int main(int argc, char **argv) {
     if (ok)
       rc_capture();
   }
-#endif
   for (; i < argc; i++) { /* skip duplicates (entry file also in the glob) */
     char *np = normpath(argv[i]);
     int dup = 0;
@@ -30719,11 +31019,9 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(cmd, "hub")) {
     char *gd = source_dir(AUTO_DIR);
-#if !defined(_WIN32)
     g_auto_root = nroot;
     g_auto_out = out;
     auto_prepare(&ms, &n, nroot, out);
-#endif
     unprefix_modules(&ms, &n, nroot, out);
     split_members(&ms, &n, &c, nroot, out);
     for (k = 0; k < n; k++)
@@ -30742,13 +31040,12 @@ int main(int argc, char **argv) {
           ms[k].prepped = 1;
         }
     }
-#if !defined(_WIN32)
-    if (getenv("AUTOMOD_MONO_STAGE") && !getenv("AUTOMOD_NO_TYPES_PASS") && types_pass_ready()) {
+    if (getenv("AUTOMOD_MONO_STAGE") && !getenv("AUTOMOD_NO_TYPES_PASS") && types_pass_ready() &&
+        !getenv("AUTOMOD_TYPES_CHILD")) {
       /* the builtin run in the same command has done the types pass: its rows and tuples are this build's */
       g_tuples_path = xstrdup(TYPES_TUPLES);
     } else
       types_pass(AUTO_DIR);
-#endif
     {
       Buf ud = {0};
       if (*nroot)
@@ -30759,18 +31056,14 @@ int main(int argc, char **argv) {
       free(ud.p);
     }
     expand_templates(&ms, &n, &c, gd, nroot);
-#if !defined(_WIN32)
     if (!g_infer && auto_rows_ready())
       auto_instances(ms, n, nroot);
-#endif
     for (k = 0; k < n; k++) {
       free(ms[k].rtok);
       ms[k].rtok = NULL;
     }
-#if !defined(_WIN32)
     if (g_mono_run && !g_infer)
       mono_rewrite_instances(ms, n);
-#endif
     free(gd);
   } else
     reject_templates(ms, n);
@@ -30786,7 +31079,7 @@ int main(int argc, char **argv) {
       FILE *hf;
       if (g_mono_run)
         keep = slurp(out, &keepn);
-      hf = fopen(out, "w");
+      hf = fopen(out, "wb");
       if (hf) {
         fputs("/* placeholder until automod hub writes this file */\n", hf);
         fclose(hf);
@@ -30822,7 +31115,6 @@ int main(int argc, char **argv) {
       run_hub(ms, n, MONO_DIR "/mod.h", MONO_DIR);
     else
       run_hub(ms, n, out, AUTO_DIR);
-#if !defined(_WIN32)
     if (g_mono_run)
       mono_stage_finish(ms, n);
     if (!g_infer) {
@@ -30843,14 +31135,11 @@ int main(int argc, char **argv) {
       auto_units(ms, n, nroot);
       stmt_units(ms, n, nroot);
     }
-#endif
-#if !defined(_WIN32)
     /* the monomorphized output is checked once the pass has written its types */
     if (!g_infer && g_mono_run)
       mono_check_tree(MONO_DIR);
     if (g_mono)
       mono_spawn(argc, argv);
-#endif
   } else if (!strcmp(cmd, "gen")) {
     Buf d = {0};
     for (k = 0; k < n; k++) {
@@ -30934,9 +31223,7 @@ int main(int argc, char **argv) {
     fputc('\n', stdout);
   } else
     usage();
-#if !defined(_WIN32)
   if (g_rc_on)
     rc_write(out);
-#endif
   return 0;
 }

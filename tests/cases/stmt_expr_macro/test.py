@@ -9,8 +9,6 @@ STD = ['-std=c99', '-pedantic-errors', '-Wall', '-Wextra', '-Werror', '-I.']
 
 
 def run(p):
-    if not harness.POSIX:
-        raise harness.Skip("a plain module's unit for its statement expressions is made on POSIX systems only")
     p.write('automod.conf', 'out=mod.h\n')
     for f in ['gnu.h'] + MODULES:
         p.write(f, harness.case('stmt_expr_macro', f).read_text())

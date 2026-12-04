@@ -5,6 +5,7 @@ what the builtin build prints. The monomorphized build's machine code must call 
 build's, and its files must have no GNU builtin, _Generic, or __typeof__, and compile as strict C99. A call no
 instance takes is refused, with its line."""
 import re
+import shutil
 import subprocess
 
 import harness
@@ -62,24 +63,31 @@ def build_and_run(q, conf_extra, flags, build_dir, files=FILES, prog='app'):
     for o in objs:
         dis = subprocess.run(['objdump', '-dr', o], cwd=str(q.dir), capture_output=True, text=True).stdout
         fn = None
+        pending = False
         for line in dis.splitlines():
             m = re.match(r'^[0-9a-f]+ <(.*)>:$', line)
             if m:
                 fn = m.group(1)
+                pending = False
             elif fn and 'call' in line:
                 t = re.search(r'<([^>]*)>', line)
                 # a call whose target is still a relocation shows its own function and an offset: the relocation
                 # line below names the target, so only a target without an offset is a call to a named function
                 if t and '+0x' not in t.group(1):
                     edges.add((fn, t.group(1)))
-            elif fn and 'R_X86_64_PLT32' in line:
+                    pending = False
+                else:
+                    pending = True
+            elif fn and pending and ('R_X86_64_PLT32' in line or 'IMAGE_REL_AMD64_REL32' in line):
+                # the call's relocation: ELF's PLT32, or COFF's REL32 (Windows), which names the target
                 edges.add((fn, line.split()[-1].split('-0x')[0]))
+                pending = False
     return out, edges, objs
 
 
 def run(p):
-    if not harness.POSIX:
-        raise harness.Skip("the monomorphized build runs on POSIX systems only")
+    if not shutil.which('ninja'):
+        raise harness.Skip("the builds are compiled with ninja, which isn't installed")
     ref_q = harness.Project(None, 'mono-ref')
     fixtures(ref_q)
     ref_q.write('automod.conf', '')
