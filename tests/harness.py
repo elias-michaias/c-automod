@@ -14,13 +14,10 @@ CC = os.environ.get('CC', 'cc')
 CLANG = os.environ.get('CLANG', 'clang')
 SUFFIX = '.exe' if os.name == 'nt' else ''
 
-# The types pass (which types the calls to manual functions, and the own type arguments) forks, so it runs on POSIX
-# systems only. AUTOMOD_NO_TYPES_PASS=1 turns it off here too, as Windows has it, to check the tests that need it.
-TYPES_PASS = os.name != 'nt' and not os.environ.get('AUTOMOD_NO_TYPES_PASS')
-
-# The analysis the lowerings read (auto and typeof types, a statement expression's value, a plain module's unit for
-# them) and the monomorphized build run on POSIX systems only: the hub compiles them out on Windows.
-POSIX = os.name != 'nt'
+# The types pass (which types the calls to manual functions, and the own type arguments) runs on every system: a fork
+# per round on POSIX, the same command run again on Windows. AUTOMOD_NO_TYPES_PASS=1 turns it off, to check the tests
+# that need it.
+TYPES_PASS = not os.environ.get('AUTOMOD_NO_TYPES_PASS')
 
 # written by the hub or by a test run; a scratch copy leaves these out
 GENERATED = {'mod.h', 'mod.h.symbols', '.automod', '__pycache__'}
