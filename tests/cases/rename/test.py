@@ -92,22 +92,28 @@ def keep_options():
 
 def system_names():
     """--cpp=cc keeps a name that a system header declares, when the package's code uses it
-    and the package declares it only in another unit. compat.h declares uid_t, which
-    <sys/types.h> declares too, and user.c uses the system's uid_t without compat.h. Without
-    the check, the rename gives user.c a name it doesn't declare."""
+    and the package declares it only in another unit. compat.h declares the name (uid_t, or ino_t
+    where <sys/types.h> has no uid_t, as on Windows), which <sys/types.h> declares too, and user.c
+    uses the system's without compat.h. Without the check, the rename gives user.c a name it
+    doesn't declare."""
     work = Path(tempfile.mkdtemp(prefix='automod-rename-sys-'))
     try:
-        (work / 'probe.c').write_text('#include <sys/types.h>\nuid_t uid_probe;\n')
-        r = checker.run([checker.CC, '-std=gnu11', '-fsyntax-only', 'probe.c'], work)
-        if r.returncode:
-            raise harness.Skip('system names: this host\'s <sys/types.h> does not declare uid_t')
+        name = None
+        for cand in ('uid_t', 'ino_t'):
+            (work / 'probe.c').write_text(f'#include <sys/types.h>\n{cand} probe_value;\n')
+            r = checker.run([checker.CC, '-std=gnu11', '-fsyntax-only', 'probe.c'], work)
+            if not r.returncode:
+                name = cand
+                break
+        if not name:
+            raise harness.Skip('system names: this host\'s <sys/types.h> declares neither uid_t nor ino_t')
         src = work / 'src'
         src.mkdir()
-        (src / 'compat.h').write_text('typedef unsigned int uid_t;\nint impl_uid(uid_t u);\n')
-        (src / 'impl.c').write_text('#include "compat.h"\nint impl_uid(uid_t u) { return (int)u + 1; }\n')
+        (src / 'compat.h').write_text(f'typedef unsigned int {name};\nint impl_uid({name} u);\n')
+        (src / 'impl.c').write_text(f'#include "compat.h"\nint impl_uid({name} u) {{ return (int)u + 1; }}\n')
         (src / 'user.c').write_text('#include <stdio.h>\n#include <sys/types.h>\n'
                                     'int impl_uid(unsigned int u);\n'
-                                    'int main(void) { uid_t u = 41; printf("%d\\n", impl_uid(u)); return 0; }\n')
+                                    f'int main(void) {{ {name} u = 41; printf("%d\\n", impl_uid((unsigned)u)); return 0; }}\n')
         plain = work / 'plain'
         r = checker.run([checker.exe, 'rename', '-o', str(plain), 'tp', 'src'], work)
         if r.returncode:
@@ -119,10 +125,10 @@ def system_names():
         r = checker.run([checker.exe, 'rename', '--cpp=cc', '--cpp-flags=-Isrc', '-o', str(out), 'tp', 'src'], work)
         if r.returncode:
             raise harness.Check('system names: ' + r.stderr.strip())
-        if 'uid_t' not in r.stderr:
-            raise harness.Check('system names: the note does not name uid_t')
-        if 'ord uid_t ' in (out / 'rename.map').read_text():
-            raise harness.Check('system names: uid_t was renamed')
+        if name not in r.stderr:
+            raise harness.Check(f'system names: the note does not name {name}')
+        if f'ord {name} ' in (out / 'rename.map').read_text():
+            raise harness.Check(f'system names: {name} was renamed')
         r = checker.run([checker.CC, '-std=gnu11', '-w', 'user.c', 'impl.c', '-o', checker.EXE], out)
         if r.returncode:
             raise harness.Check('system names: the copy does not build: ' + r.stderr.strip())

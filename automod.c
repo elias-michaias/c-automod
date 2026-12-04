@@ -11773,10 +11773,10 @@ static int types_pass_ready(void) {
  * go on until one asks for nothing new. The parent waits, and reads the last round's tuples. */
 /* the command line of this run: a run started again from it (the types pass's child on Windows, the monomorphized
  * run) is the same command */
-#if defined(_WIN32)
 static int g_main_argc;
 static char **g_main_argv;
 
+#if defined(_WIN32)
 /* one argument, quoted for the Windows command line that _spawnv joins the arguments into */
 static void win_quote(Buf *b, const char *a) {
   size_t bs = 0;
@@ -11808,30 +11808,60 @@ static void win_quote(Buf *b, const char *a) {
   bputc(b, '"');
 }
 
-/* this program, run again with this run's arguments and the environment as it is now: its exit status */
-static int spawn_self(void) {
+#endif
+
+/* this program, run with the arguments argv (argv[0] is its name) and the environment as it is now: its exit status.
+ * Windows has no fork, so a child that needs this run's state is this program started again (the types pass's rounds
+ * on Windows, and anywhere with AUTOMOD_TYPES_SPAWN=1, which the tests use to check that path) */
+static int spawn_argv(int argc, char **argv) {
+#if defined(_WIN32)
   char *exe = NULL;
-  char **av = calloc((size_t)g_main_argc + 1, sizeof *av);
+  char **av = calloc((size_t)argc + 1, sizeof *av);
   int i, rc;
   if (!av)
     die("out of memory", NULL);
   _get_pgmptr(&exe);
   if (!exe || !*exe)
-    exe = g_main_argv[0];
-  for (i = 0; i < g_main_argc; i++) {
+    exe = argv[0];
+  for (i = 0; i < argc; i++) {
     Buf q = {0};
-    win_quote(&q, g_main_argv[i]);
+    win_quote(&q, argv[i]);
     av[i] = q.p;
   }
   fflush(stdout);
   fflush(stderr);
   rc = (int)_spawnv(_P_WAIT, exe, (const char *const *)av);
-  for (i = 0; i < g_main_argc; i++)
+  for (i = 0; i < argc; i++)
     free(av[i]);
   free(av);
   return rc;
-}
+#else
+  pid_t pid;
+  int st = 0;
+  (void)argc;
+  fflush(stdout);
+  fflush(stderr);
+  pid = fork();
+  if (pid < 0)
+    return -1;
+  if (pid == 0) {
+    execv("/proc/self/exe", argv);
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+  if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st))
+    return -1;
+  return WEXITSTATUS(st);
 #endif
+}
+
+/* this program, run again with this run's arguments */
+static int spawn_self(void) {
+  return spawn_argv(g_main_argc, g_main_argv);
+}
+
+/* the editor server's state for a round of its types pass (lsp_build writes it): the round is automod lsp-round FILE */
+static char *g_lsp_state;
 
 /* an environment variable, set (val) or removed (NULL), for a run this one starts */
 static void env_put(const char *name, const char *val) {
@@ -11845,6 +11875,15 @@ static void env_put(const char *name, const char *val) {
     setenv(name, val, 1);
   else
     unsetenv(name);
+#endif
+}
+
+/* whether a round of the types pass is a started program, not a fork: on Windows, or with AUTOMOD_TYPES_SPAWN=1 */
+static int types_spawn(void) {
+#if defined(_WIN32)
+  return 1;
+#else
+  return getenv("AUTOMOD_TYPES_SPAWN") != NULL;
 #endif
 }
 
@@ -11884,8 +11923,7 @@ static void types_pass(const char *ad) {
     if (round == 8)
       die("the instances of the dispatch calls don't settle: a body keeps needing another", tp.p);
     g_types_round = round;
-#if defined(_WIN32)
-    {
+    if (types_spawn()) {
       /* no fork: the round is this command run again, told by the environment that it's the round's child; its
        * stderr is a file (it loads the modules again, so their warnings would repeat), shown when it fails */
       char num[32];
@@ -11899,7 +11937,16 @@ static void types_pass(const char *ad) {
       env_put("AUTOMOD_TYPES_ROUND", num);
       env_put("AUTOMOD_TYPES_IN", g_tuples_path ? g_tuples_path : "");
       env_put("AUTOMOD_TYPES_ERR", ep.p);
-      rc = spawn_self();
+      if (g_lsp_state) {
+        /* the editor server's round: its project and open buffers are in the state file, not on its command line */
+        char *av[4];
+        av[0] = g_main_argv[0];
+        av[1] = (char *)"lsp-round";
+        av[2] = g_lsp_state;
+        av[3] = NULL;
+        rc = spawn_argv(3, av);
+      } else
+        rc = spawn_self();
       env_put("AUTOMOD_TYPES_CHILD", NULL);
       env_put("AUTOMOD_TYPES_OUT", NULL);
       env_put("AUTOMOD_TYPES_ROUND", NULL);
@@ -11908,15 +11955,23 @@ static void types_pass(const char *ad) {
       if (rc != 0) {
         size_t el = 0;
         char *et = slurp(ep.p, &el);
+        /* the editor server builds in its own process: a failed round is the build's error, not the server's exit */
+        if (g_lsp) {
+          Buf msg = {0};
+          bput(&msg, et ? et : "the types pass failed", et ? el : strlen("the types pass failed"));
+          while (msg.n && (msg.p[msg.n - 1] == '\n' || msg.p[msg.n - 1] == '\r'))
+            msg.p[--msg.n] = 0;
+          free(et);
+          die(msg.p, NULL);
+        }
         if (et)
           fwrite(et, 1, el, stderr);
         free(et);
         exit(1);
       }
       free(ep.p);
-    }
-#else
-    {
+    } else {
+#if !defined(_WIN32)
       pid_t pid;
       int st = 0;
       pid = fork();
@@ -11929,8 +11984,8 @@ static void types_pass(const char *ad) {
       }
       if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
         exit(1);
-    }
 #endif
+    }
     asked = count_prefix_lines(tp.p, "@inst");
     pending = count_prefix_lines(tp.p, "@pending");
     closed = count_prefix_lines(tp.p, "@closed");
@@ -24572,6 +24627,104 @@ static const char *vendor_clash(const char *modname);
 
 static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char *out);
 
+/* The editor server's state for a spawned round of its types pass: the flags, the project's root, header and files,
+ * and the open buffers, each string as its length and its bytes. automod lsp-round reads it back. */
+static void lsp_state_str(Buf *b, const char *s, size_t n) {
+  bfmt(b, "%lu\n", (unsigned long)n);
+  bput(b, s, n);
+  bputc(b, '\n');
+}
+
+static char *lsp_state_write(const Lsp *L, const Proj *p) {
+  Buf b = {0}, path = {0};
+  size_t i;
+  bfmt(&b, "automod lsp-state 1\n%d %d\n", L->out_given, L->td_given);
+  lsp_state_str(&b, p->root ? p->root : "", strlen(p->root ? p->root : ""));
+  lsp_state_str(&b, p->out, strlen(p->out));
+  bfmt(&b, "%lu\n", (unsigned long)p->nfiles);
+  for (i = 0; i < p->nfiles; i++)
+    lsp_state_str(&b, p->files[i], strlen(p->files[i]));
+  bfmt(&b, "%lu\n", (unsigned long)L->ndocs);
+  for (i = 0; i < L->ndocs; i++) {
+    lsp_state_str(&b, L->docs[i].path, strlen(L->docs[i].path));
+    lsp_state_str(&b, L->docs[i].text ? L->docs[i].text : "", L->docs[i].text ? L->docs[i].len : 0);
+  }
+  if (p->root && *p->root)
+    bfmt(&path, "%s/%s/types/lsp-state", p->root, AUTO_DIR);
+  else
+    bfmt(&path, "%s/types/lsp-state", AUTO_DIR);
+  mkdirs(path.p);
+  write_str(path.p, &b);
+  free(b.p);
+  return path.p;
+}
+
+/* one string of the state: its length line, then its bytes; NULL at a malformed one */
+static char *lsp_state_read_str(const char **q, const char *end, size_t *n) {
+  char *e;
+  unsigned long l = strtoul(*q, &e, 10);
+  char *r;
+  if (e == *q || e >= end || *e != '\n' || (size_t)(end - (e + 1)) < l)
+    return NULL;
+  r = xstrndup(e + 1, l);
+  *n = l;
+  *q = e + 1 + l + (e + 1 + l < end && e[1 + l] == '\n' ? 1 : 0);
+  return r;
+}
+
+static unsigned long lsp_state_read_num(const char **q) {
+  char *e;
+  unsigned long v = strtoul(*q, &e, 10);
+  *q = *e == '\n' ? e + 1 : e;
+  return v;
+}
+
+static int lsp_build(Lsp *L, Proj *p);
+
+/* automod lsp-round FILE: a round of the editor server's types pass, as its forked child would run it */
+static int lsp_round(const char *file) {
+  size_t len = 0, n, i, k;
+  char *t = slurp(file, &len);
+  const char *q, *end;
+  Lsp L;
+  Proj p;
+  int og = 0, tg = 0;
+  if (!t || strncmp(t, "automod lsp-state 1\n", 20))
+    die("not an editor server's state", file);
+  memset(&L, 0, sizeof L);
+  memset(&p, 0, sizeof p);
+  q = t + 20;
+  end = t + len;
+  if (sscanf(q, "%d %d", &og, &tg) != 2)
+    die("not an editor server's state", file);
+  q = strchr(q, '\n') + 1;
+  L.out_given = og;
+  L.td_given = tg;
+  p.root = lsp_state_read_str(&q, end, &n);
+  p.out = lsp_state_read_str(&q, end, &n);
+  if (!p.root || !p.out)
+    die("not an editor server's state", file);
+  k = lsp_state_read_num(&q);
+  for (i = 0; i < k; i++) {
+    char *f = lsp_state_read_str(&q, end, &n);
+    if (!f)
+      die("not an editor server's state", file);
+    PUSH(p.files, p.nfiles, p.cfiles, f);
+  }
+  k = lsp_state_read_num(&q);
+  for (i = 0; i < k; i++) {
+    Doc d;
+    d.path = lsp_state_read_str(&q, end, &n);
+    d.text = lsp_state_read_str(&q, end, &d.len);
+    if (!d.path || !d.text)
+      die("not an editor server's state", file);
+    PUSH(L.docs, L.ndocs, L.cdocs, d);
+  }
+  free(t);
+  g_lsp = 1;
+  return lsp_build(&L, &p);
+}
+
 static int lsp_build(Lsp *L, Proj *p) {
   Mod *ms = NULL;
   size_t n = 0, c = 0, i, total, nvp = 0;
@@ -24581,13 +24734,18 @@ static int lsp_build(Lsp *L, Proj *p) {
   co = load_conf(p->root, L->out_given, L->td_given);
   free(co);
   g_hub = strrchr(p->out, '/') ? strrchr(p->out, '/') + 1 : p->out;
-#if !defined(_WIN32)
   {
     char *ad = join(p->root, AUTO_DIR);
+    /* a spawned round (Windows) reads the server's project and buffers from a state file */
+    if (types_spawn() && !getenv("AUTOMOD_TYPES_CHILD")) {
+      free(g_lsp_state);
+      g_lsp_state = lsp_state_write(L, p);
+    }
     types_pass(ad);
     free(ad);
+    free(g_lsp_state);
+    g_lsp_state = NULL;
   }
-#endif
   /* the vendored copies are written first, and are project files like the others */
   vendor_refresh(p->root, &vc);
   nvp = vc.np;
@@ -30665,17 +30823,19 @@ static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char
   unp_cache_save();
 }
 
+static int lsp_round(const char *file);
+
 int main(int argc, char **argv) {
-#if defined(_WIN32)
   g_main_argc = argc;
   g_main_argv = argv;
-#endif
   /* the types pass's round child (Windows): its messages go to the file the parent shows if it fails */
   if (getenv("AUTOMOD_TYPES_CHILD") && getenv("AUTOMOD_TYPES_ERR") && *getenv("AUTOMOD_TYPES_ERR"))
     if (!freopen(getenv("AUTOMOD_TYPES_ERR"), "w", stderr))
       return 1;
   if (argc == 3 && !strcmp(argv[1], "types"))
     return ta_run(argv[2], stdout, 0);
+  if (argc == 3 && !strcmp(argv[1], "lsp-round"))
+    return lsp_round(argv[2]);
   if (argc >= 3 && !strcmp(argv[1], "cpp")) {
     /* the local preprocessor's canonical output for a file: the profile's macros, the -D macros, and the system headers
      * read in full, with the -I directories searched before the system's */

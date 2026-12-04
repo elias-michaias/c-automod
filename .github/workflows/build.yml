@@ -30,6 +30,8 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-cmake
 
       - name: Name the tools the tests call (Windows)
         if: matrix.os == 'windows-latest'
