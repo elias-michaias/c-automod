@@ -17,16 +17,29 @@ profile_gnuc=$(grep -o '"#define __GNUC__ [0-9]*' "$HERE/../../profile.h" | head
 host_gnuc=$(gcc -dumpversion 2>/dev/null | cut -d. -f1)
 gcc_is_gcc=0
 gcc --version 2>/dev/null | head -1 | grep -qi 'clang' || gcc_is_gcc=1
+# the profile is x86_64 Linux's gcc: its system headers are elsewhere on other machines
+case "$(gcc -dumpmachine 2>/dev/null)" in
+  x86_64*linux*) ;;
+  *) gcc_is_gcc=0 ;;
+esac
+# whether two files are the same (cmp isn't on every system: MSYS2's base has cksum)
+same() {
+  if command -v cmp >/dev/null 2>&1; then
+    cmp -s "$1" "$2"
+  else
+    [ "$(cksum < "$1")" = "$(cksum < "$2")" ]
+  fi
+}
 for f in "$HERE"/cases/*.c; do
   name=$(basename "$f")
   base=${name%.c}
   if [ -f "$HERE/cases/$base.profile" ] && { [ "$gcc_is_gcc" != 1 ] || [ "$host_gnuc" != "$profile_gnuc" ]; }; then
-    echo "skip $name (reads system headers: needs gcc $profile_gnuc, the profile's compiler; this is gcc ${host_gnuc:-none})"
+    echo "skip $name (reads system headers: needs x86_64 Linux gcc $profile_gnuc, the profile's compiler)"
     continue
   fi
   case $base in
     glib*)
-      if ! pkg-config --exists glib-2.0 gobject-2.0; then
+      if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists glib-2.0 gobject-2.0; then
         echo "skip $name (glib-2.0 is not installed)"
         continue
       fi
@@ -53,7 +66,7 @@ for f in "$HERE"/cases/*.c; do
     fail=1
     continue
   fi
-  if cmp -s "$TMP/orig.s" "$TMP/ours.s"; then
+  if same "$TMP/orig.s" "$TMP/ours.s"; then
     echo "ok   $name"
   else
     echo "FAIL $name :: assembly differs from gcc's"
