@@ -9,6 +9,8 @@ STD = ['-std=c99', '-pedantic-errors', '-Wall', '-Wextra', '-Werror', '-I.']
 
 
 def run(p):
+    if not harness.POSIX:
+        raise harness.Skip("an operand's lowering reads the analyzer, which runs on POSIX systems only")
     p.write('automod.conf', 'out=mod.h\n')
     for f in MODULES:
         p.write(f, harness.case('stmt_expr_cond', f).read_text())

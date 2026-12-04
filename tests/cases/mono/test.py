@@ -78,6 +78,8 @@ def build_and_run(q, conf_extra, flags, build_dir, files=FILES, prog='app'):
 
 
 def run(p):
+    if not harness.POSIX:
+        raise harness.Skip("the monomorphized build runs on POSIX systems only")
     ref_q = harness.Project(None, 'mono-ref')
     fixtures(ref_q)
     ref_q.write('automod.conf', '')

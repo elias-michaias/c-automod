@@ -20,6 +20,8 @@ def refused(name, f, msg):
 
 
 def run(p):
+    if not harness.POSIX:
+        raise harness.Skip("the typeof lowering reads the analyzer, which runs on POSIX systems only")
     for mode in ['c11', 'builtin', 'mono']:
         p.write('automod.conf', f'out=mod.h\ndispatch={'builtin' if mode == 'mono' else mode}\n')
         for f in MODULES:

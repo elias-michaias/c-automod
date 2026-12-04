@@ -16,6 +16,8 @@ def build(p, conf):
 
 
 def run(p):
+    if not harness.POSIX:
+        raise harness.Skip("the lowerings read the analyzer, which runs on POSIX systems only")
     for f in MODULES:
         p.write(f, harness.case('canon_config', f).read_text())
     build(p, 'canonicalize=auto\n')

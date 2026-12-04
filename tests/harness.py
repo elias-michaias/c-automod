@@ -18,6 +18,10 @@ SUFFIX = '.exe' if os.name == 'nt' else ''
 # systems only. AUTOMOD_NO_TYPES_PASS=1 turns it off here too, as Windows has it, to check the tests that need it.
 TYPES_PASS = os.name != 'nt' and not os.environ.get('AUTOMOD_NO_TYPES_PASS')
 
+# The analysis the lowerings read (auto and typeof types, a statement expression's value, a plain module's unit for
+# them) and the monomorphized build run on POSIX systems only: the hub compiles them out on Windows.
+POSIX = os.name != 'nt'
+
 # written by the hub or by a test run; a scratch copy leaves these out
 GENERATED = {'mod.h', 'mod.h.symbols', '.automod', '__pycache__'}
 

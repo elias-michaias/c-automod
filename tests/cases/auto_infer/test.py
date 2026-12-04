@@ -18,6 +18,8 @@ def refused(name, files, msg):
 
 
 def run(p):
+    if not harness.POSIX:
+        raise harness.Skip("the auto lowering reads the analyzer, which runs on POSIX systems only")
     for f in MODULES:
         p.write(f, harness.case('auto_infer', f).read_text())
     p.write('automod.conf', 'out=mod.h\n')

@@ -89,6 +89,10 @@
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+/* macOS hides the BSD parts of its headers (st_mtimespec, _SC_NPROCESSORS_ONLN) under a strict _POSIX_C_SOURCE */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -112,12 +116,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/wait.h>
-#include "profile.h"
 #define MKDIR(p) mkdir((p), 0777)
 #define AUTOMOD_POPEN popen
 #define AUTOMOD_PCLOSE pclose
 #define AUTOMOD_QUOTE "'"
 #endif
+#include "profile.h"
 
 /* ---------- small utilities ---------- */
 
@@ -592,9 +596,8 @@ static char **g_dnames; /* every dispatch symbol of the templates' functions: NA
 static size_t g_ndn, g_cdn;
 
 
-#if !defined(_WIN32)
-static const char *g_tuples_path; /* the types pass's tuples, read as explicit tuples */
-static size_t g_asked_before; /* the instance requests of the types pass's last round */
+/* the types pass's state that the expansion and the header read too: declared on each platform (the pass is
+ * POSIX-only, and elsewhere it stays empty) */
 /* A template instance that a dispatch call needs, found from the call's argument types: the types pass writes it,
  * and the parent makes it as if the calling file had named it. */
 typedef struct {
@@ -604,7 +607,24 @@ typedef struct {
   int line;
 } InstReq;
 static InstReq *g_ireq;
-static size_t g_nireq, g_cireq;
+static size_t g_nireq;
+/* a template's function that dispatches, as the types pass needs it: the templates are dropped after the
+ * expansion, so their functions are kept here */
+typedef struct {
+  char *tmpl, *name, *text;
+  char **par;
+  size_t npar;
+  int *dpos;
+  size_t ndpos;
+} DFn;
+static DFn *g_dfn;
+static size_t g_ndfn, g_cdfn;
+static int g_infer;              /* 1 in the types pass's child, 2 while it writes the header it types from */
+
+#if !defined(_WIN32)
+static size_t g_cireq;
+static const char *g_tuples_path; /* the types pass's tuples, read as explicit tuples */
+static size_t g_asked_before; /* the instance requests of the types pass's last round */
 /* A call to a manual function that no instance matches yet: a later round, with the instances this one asked
  * for, may match it. The callers with a pending call are typed again. */
 typedef struct {
@@ -625,20 +645,8 @@ typedef struct {
 static SInst *g_sinst;    /* the instances declared this run, so a call's argument type names its arguments */
 static size_t g_nsinst, g_csinst;
 static size_t g_newtup;      /* the tuples this round matched that the tuples file didn't already name */
-/* a template's function that dispatches, as the types pass needs it: the templates are dropped after the
- * expansion, so their functions are kept here */
-typedef struct {
-  char *tmpl, *name, *text;
-  char **par;
-  size_t npar;
-  int *dpos;
-  size_t ndpos;
-} DFn;
-static DFn *g_dfn;
-static size_t g_ndfn, g_cdfn;
 
 static char *g_tuples_out;        /* in the types pass's child: where it writes them */
-static int g_infer;              /* 1 in the types pass's child, 2 while it writes the header it types from */
 static int g_types_round;        /* the types pass's round: the callers are typed in round 0 only */
 #endif
 /* the macros a template generates for its explicit functions, with the line each is defined on,
@@ -2897,15 +2905,65 @@ static size_t g_cpp_ndef;
 static const char *g_cpp_std = "gnu11";
 
 /* the directory at index i of the search for a system header: the -I directories, then the profile's; NULL past the end */
-static const char *sysdir_at(size_t i) {
+/* The system header directories, as the host compiler searches them ($CC, or cc: its -E -v list, the
+ * #include <...> part), read once. The output keeps each system include as written, so these are read only for
+ * the macros the headers define. When the compiler can't be asked (on Windows, or none on the path), the profile's
+ * directories are the list. */
+static char **g_sysdirs;
+static size_t g_nsysdirs, g_csysdirs;
+static int g_sysdirs_done;
+
+static void sysdirs_init(void) {
+#if !defined(_WIN32)
+  const char *cc = getenv("CC");
+  Buf cmd = {0};
+  FILE *f;
+  char line[4096];
+  int in = 0;
+#endif
   size_t k;
+  if (g_sysdirs_done)
+    return;
+  g_sysdirs_done = 1;
+#if !defined(_WIN32)
+  bfmt(&cmd, "%s -E -v -x c /dev/null 2>&1", cc && *cc ? cc : "cc");
+  f = AUTOMOD_POPEN(cmd.p, "r");
+  free(cmd.p);
+  if (f) {
+    while (fgets(line, sizeof line, f)) {
+      size_t L = strlen(line);
+      char *q = line;
+      while (L && (line[L - 1] == '\n' || line[L - 1] == '\r'))
+        line[--L] = 0;
+      if (!strncmp(line, "#include <...> search starts here:", 34)) {
+        in = 1;
+        continue;
+      }
+      if (!strncmp(line, "End of search list.", 19))
+        in = 0;
+      if (!in)
+        continue;
+      while (*q == ' ' || *q == '\t')
+        q++;
+      /* a macOS framework directory has no plain headers */
+      if (!*q || strstr(q, "(framework directory)"))
+        continue;
+      PUSH(g_sysdirs, g_nsysdirs, g_csysdirs, xstrdup(q));
+    }
+    AUTOMOD_PCLOSE(f);
+  }
+#endif
+  if (!g_nsysdirs)
+    for (k = 0; automod_sysdirs[k]; k++)
+      PUSH(g_sysdirs, g_nsysdirs, g_csysdirs, xstrdup(automod_sysdirs[k]));
+}
+
+static const char *sysdir_at(size_t i) {
   if (i < g_cpp_ninc)
     return g_cpp_incs[i];
   i -= g_cpp_ninc;
-  for (k = 0; automod_sysdirs[k]; k++)
-    if (k == i)
-      return automod_sysdirs[k];
-  return NULL;
+  sysdirs_init();
+  return i < g_nsysdirs ? g_sysdirs[i] : NULL;
 }
 
 /* the name of an angle include, <name>, from its tokens: the text between < and > */
@@ -4095,12 +4153,14 @@ static char *instantiate_plan(const Mod *t, const TplPlan *pl, const Inst *in, s
   return o.p;
 }
 
+#if !defined(_WIN32)
 static char *instantiate(const Mod *t, const Inst *in, size_t *len) {
   TplPlan *pl = tplplan_new(t);
   char *text = instantiate_plan(t, pl, in, len);
   tplplan_free(pl);
   return text;
 }
+#endif
 
 /* The template's macro, which automod writes: "#define vec(T) vec_##T", and
  * "#define map(K, V) map_##K##_##V" for two parameters. */
@@ -4369,9 +4429,11 @@ static size_t g_nfs, g_cfs;
  * has its text made from its template */
 static Mod *g_tmods;
 static size_t g_ntmods, g_ctmods;
+#if !defined(_WIN32)
 static int g_closed;      /* the round's units ask for nothing they can't type: the round is the last one */
 static size_t g_uninst;   /* the requests of the round that have no text to type: a manual copy, or no template */
 static int g_gaps;        /* the bodies the round's last pass skipped: a skipped body may ask for an instance it lacks */
+#endif
 
 static const Mod *find_sig(const Mod *ms, size_t n, const char *name);
 static void check_sig_templates(const Mod *ms, size_t n);
@@ -5798,6 +5860,7 @@ static size_t lw_close(const char *s, size_t n, size_t i) {
   return n;
 }
 
+#if !defined(_WIN32)
 /* whether the text has a '({' outside comments, literals, and directive lines: a module with one gets a unit, which the
  * lowering changes */
 static int text_has_stmt_expr(const char *s, size_t n) {
@@ -5816,6 +5879,7 @@ static int text_has_stmt_expr(const char *s, size_t n) {
   }
   return 0;
 }
+#endif
 
 /* A token of s[a..b): a word (an identifier or a number) as 'w', and any other character as itself */
 typedef struct {
@@ -6403,6 +6467,8 @@ static char *gnu_expand(const char *text, size_t len, const char *path) {
   return o.p;
 }
 
+#if !defined(_WIN32)
+/* (POSIX: an operand's lowering needs the analyzer's types, which the types pass's units give) */
 /* A statement expression that is an operand, in a statement with no conditional operator before it: its block is
  * hoisted before the statement, as T name; { BODY } with the block's last statement assigned to name, and the
  * expression is name. T is the value's type, from the analyzer. Sites are matched to the analyzer's rows in the order
@@ -7234,6 +7300,7 @@ static void stmt_units(const Mod *ms, size_t n, const char *root) {
     free(t);
   }
 }
+#endif /* the operands' lowering */
 
 static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t srclen, const char *root,
                        const char *out) {
@@ -7364,7 +7431,83 @@ static void record_mitem(const Mod *tm, const Mod *t, size_t j) {
   PUSH(g_dnames, g_ndn, g_cdn, dn.p);
 }
 
-static int src_defines_typedef(const char *s, size_t n, const char *name);
+/* the identifier at s[*k], skipping spaces first, or NULL-length 0 when there's none */
+static size_t dt_ident(const char *s, size_t n, size_t *k) {
+  size_t st, e;
+  while (*k < n && (s[*k] == ' ' || s[*k] == '\t' || s[*k] == '\n' || s[*k] == '\r'))
+    (*k)++;
+  st = *k;
+  if (*k >= n || !(isalpha((unsigned char)s[*k]) || s[*k] == '_'))
+    return 0;
+  e = st;
+  while (e < n && idchar((unsigned char)s[e]))
+    e++;
+  *k = e;
+  return e - st;
+}
+
+/* whether a source declares a typedef named name of a struct, union, or enum: typedef struct TAG {...} NAME;,
+ * typedef struct TAG NAME;, or the template's own form, typedef struct TAG(T) TAG(T);. A pointer typedef of the tag
+ * doesn't count. The declaration a generated forward typedef would repeat is the one this finds. */
+static int src_defines_typedef(const char *s, size_t n, const char *name) {
+  size_t i;
+  for (i = 0; i + 7 <= n; i++) {
+    size_t k = i + 7, d;
+    int depth;
+    if (memcmp(s + i, "typedef", 7) || (i && idchar((unsigned char)s[i - 1])) || (k < n && idchar((unsigned char)s[k])))
+      continue;
+    {
+      size_t kw = k;
+      int tagged = 0;
+      size_t ll = dt_ident(s, n, &kw);
+      if (ll == 6 && !memcmp(s + kw - 6, "struct", 6))
+        tagged = 1;
+      else if (ll == 5 && !memcmp(s + kw - 5, "union", 5))
+        tagged = 1;
+      else if (ll == 4 && !memcmp(s + kw - 4, "enum", 4))
+        tagged = 1;
+      if (!tagged)
+        continue;
+      k = kw;
+      if (!dt_ident(s, n, &k))
+        continue;
+    }
+    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r'))
+      k++;
+    if (k < n && s[k] == '(') {
+      depth = 0;
+      for (; k < n; k++) {
+        if (s[k] == '(')
+          depth++;
+        else if (s[k] == ')' && --depth == 0) {
+          k++;
+          break;
+        }
+      }
+    }
+    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r'))
+      k++;
+    if (k < n && s[k] == '{') {
+      depth = 0;
+      for (; k < n; k++) {
+        if (s[k] == '{')
+          depth++;
+        else if (s[k] == '}' && --depth == 0) {
+          k++;
+          break;
+        }
+      }
+    }
+    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r'))
+      k++;
+    if (k < n && s[k] == '*')
+      continue;
+    d = dt_ident(s, n, &k);
+    if (d == strlen(name) && !memcmp(s + k - d, name, d))
+      return 1;
+  }
+  return 0;
+}
 
 static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gendir,
                              const char *root) {
@@ -15901,7 +16044,7 @@ static ta_Ex *ta_ex_cond(ta_P *p) {
   ta_adv(p);
   {
     ta_Ex *a, *b;
-    ta_Type *t;
+    ta_Type *t = NULL;
     a = ta_rv(ta_ex_assign(p));
     if (!ta_isp(p, ":"))
       ta_die(ta_files[ta_pk(p)->file], ta_pk(p)->line, "expected : in ?:", NULL);
@@ -19223,6 +19366,146 @@ const char *ta_last_error(void) {
 #undef free
 
 
+/* The analyzer's input from analysis-mode tokens: C text, with a marker wherever the file or the line changes. A token
+ * a macro produced is written on the current line: its line is its definition's, not the use's. */
+static void analysis_text(const TV *v, Buf *o, int canon) {
+  int cur = 0, bol = 1, sp = 1;
+  size_t oc = 0, i;
+  Buf qb = {0}; /* the quoted name of the file the last marker named */
+  bput(&qb, "\"\"", 2);
+  for (i = 0; i < v->n; i++) {
+    const Tok *t = &v->v[i];
+    if (t->kind == T_PP) {
+      int nl = 0;
+      if (!bol)
+        bputc(o, '\n');
+      bput(o, t->s, t->len);
+      const char *mkn = t->s + 1;
+      if (!strncmp(mkn, "line", 4))
+        mkn += 4;
+      if (sscanf(mkn, " %d", &nl) == 1)
+        cur = nl;
+      if (strchr(t->s, '"')) {
+        const char *a = strchr(t->s, '"'), *b = strchr(a + 1, '"');
+        if (b) {
+          qb.n = 0;
+          bput(&qb, a, (size_t)(b - a + 1));
+        }
+      }
+      bol = 1;
+      sp = 1;
+      oc = 0;
+      continue;
+    }
+    if (!t->hs) {
+      /* a far jump of lines is a marker, not blank lines: the input stays small */
+      if (t->line < cur || t->line > cur + 8 || (t->line == cur && oc > (size_t)t->col)) {
+        if (!bol)
+          bputc(o, '\n');
+        if (canon)
+          bfmt(o, "#line %d %.*s\n", t->line, (int)qb.n, qb.p);
+        else
+          bfmt(o, "# %d %.*s\n", t->line, (int)qb.n, qb.p);
+        cur = t->line;
+        bol = 1;
+        sp = 1;
+        oc = 0;
+      }
+      while (cur < t->line) {
+        bputc(o, '\n');
+        cur++;
+        bol = 1;
+        sp = 1;
+        oc = 0;
+      }
+      while (oc < (size_t)t->col) {
+        bputc(o, ' ');
+        oc++;
+        sp = 1;
+      }
+    } else if (!sp) {
+      /* an expanded token is separated from what came before it: its column is the invocation's, not the source's */
+      bputc(o, ' ');
+      oc++;
+      sp = 1;
+    }
+    bput(o, t->s, t->len);
+    oc += t->len;
+    bol = 0;
+    sp = 0;
+    if (t->hs) {
+      bputc(o, ' ');
+      oc++;
+      sp = 1;
+    }
+  }
+  if (!bol)
+    bputc(o, '\n');
+  free(qb.p);
+}
+
+/* A unit's analyzer input without the system preprocessor: its project headers are expanded with their declarations,
+ * and a system include is left out. cpath is the unit's file, which the markers name, as cc names it. */
+/* the canonical mode of automod cpp: the profile's macros, and system headers read in full */
+static int g_canon_cpp;
+
+/* one #define line of the profile: its tokens after #define go to define_macro */
+static void pp_define_line(Pp *pp, const char *line) {
+  size_t cnt = 0;
+  const char *body = line + strlen("#define ");
+  Tok *t = lex(body, strlen(body), &cnt);
+  if (cnt)
+    define_macro(pp, t, cnt);
+  free(t);
+}
+
+static void analysis_input(const char *text, size_t len, const char *cpath, const char *dir, const char *cdir, Buf *o) {
+  Pp *pp = calloc(1, sizeof *pp);
+  TV out = {0};
+  size_t cnt = 0;
+  Tok *toks;
+  Buf mk = {0};
+  if (!pp)
+    die("out of memory", NULL);
+  if (g_canon_cpp) {
+    size_t k;
+    const char *const *prof = !strcmp(g_cpp_std, "c99") ? automod_profile_c99 : automod_profile_gnu11;
+    for (k = 0; prof[k]; k++)
+      pp_define_line(pp, prof[k]);
+    for (k = 0; k < g_cpp_ndef; k++) {
+      const char *eq = strchr(g_cpp_defs[k], '=');
+      if (eq) {
+        char *nm = xstrndup(g_cpp_defs[k], (size_t)(eq - g_cpp_defs[k]));
+        define_text(pp, nm, eq + 1);
+        free(nm);
+      } else
+        define_text(pp, g_cpp_defs[k], "1");
+    }
+    pp->canon = 1;
+  } else {
+    define_text(pp, "__STDC__", "1");
+    define_text(pp, "__STDC_VERSION__", "199901L");
+    define_text(pp, "__GNUC__", "14");
+    define_text(pp, "__GNUC_MINOR__", "2");
+    define_text(pp, "__linux__", "1");
+    define_text(pp, "__x86_64__", "1");
+    define_text(pp, "__LP64__", "1");
+  }
+  pp->analysis = 1;
+  pp->aout = &out;
+  pp->incdir = cdir;
+  pp->cur = cpath;
+  bmarker(pp, &mk, 1, cpath);
+  push_marker(&out, mk.p);
+  free(mk.p);
+  toks = lex(text, len, &cnt);
+  pp_stream(pp, toks, cnt, dir, 0, 1, &out);
+  analysis_text(&out, o, pp->canon);
+  free(toks);
+  free(out.v);
+  free_pp(pp);
+}
+
 /* ---- the types pass: the argument types of the calls to a manual function's dispatch symbol ----
  * A manual function has its own type argument, so its copies can't be told apart by the type of the
  * owner's argument alone: the copy for option_map(T, U) depends on U, which the call's argument fixes. The
@@ -20047,83 +20330,6 @@ static void dtab_add_synth(const char *name, const char *fn, const DFn *d, char 
 }
 
 /* whether the template declares its own struct, union, or enum: its instances have the typedef the header gives them */
-/* the identifier at s[*k], skipping spaces first, or NULL-length 0 when there's none */
-static size_t dt_ident(const char *s, size_t n, size_t *k) {
-  size_t st, e;
-  while (*k < n && (s[*k] == ' ' || s[*k] == '\t' || s[*k] == '\n' || s[*k] == '\r'))
-    (*k)++;
-  st = *k;
-  if (*k >= n || !(isalpha((unsigned char)s[*k]) || s[*k] == '_'))
-    return 0;
-  e = st;
-  while (e < n && idchar((unsigned char)s[e]))
-    e++;
-  *k = e;
-  return e - st;
-}
-
-/* whether a source declares a typedef named name of a struct, union, or enum: typedef struct TAG {...} NAME;,
- * typedef struct TAG NAME;, or the template's own form, typedef struct TAG(T) TAG(T);. A pointer typedef of the tag
- * doesn't count. The declaration a generated forward typedef would repeat is the one this finds. */
-static int src_defines_typedef(const char *s, size_t n, const char *name) {
-  size_t i;
-  for (i = 0; i + 7 <= n; i++) {
-    size_t k = i + 7, d;
-    int depth;
-    if (memcmp(s + i, "typedef", 7) || (i && idchar((unsigned char)s[i - 1])) || (k < n && idchar((unsigned char)s[k])))
-      continue;
-    {
-      size_t kw = k;
-      int tagged = 0;
-      size_t ll = dt_ident(s, n, &kw);
-      if (ll == 6 && !memcmp(s + kw - 6, "struct", 6))
-        tagged = 1;
-      else if (ll == 5 && !memcmp(s + kw - 5, "union", 5))
-        tagged = 1;
-      else if (ll == 4 && !memcmp(s + kw - 4, "enum", 4))
-        tagged = 1;
-      if (!tagged)
-        continue;
-      k = kw;
-      if (!dt_ident(s, n, &k))
-        continue;
-    }
-    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r'))
-      k++;
-    if (k < n && s[k] == '(') {
-      depth = 0;
-      for (; k < n; k++) {
-        if (s[k] == '(')
-          depth++;
-        else if (s[k] == ')' && --depth == 0) {
-          k++;
-          break;
-        }
-      }
-    }
-    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r'))
-      k++;
-    if (k < n && s[k] == '{') {
-      depth = 0;
-      for (; k < n; k++) {
-        if (s[k] == '{')
-          depth++;
-        else if (s[k] == '}' && --depth == 0) {
-          k++;
-          break;
-        }
-      }
-    }
-    while (k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r'))
-      k++;
-    if (k < n && s[k] == '*')
-      continue;
-    d = dt_ident(s, n, &k);
-    if (d == strlen(name) && !memcmp(s + k - d, name, d))
-      return 1;
-  }
-  return 0;
-}
 
 /* whether a generated forward typedef of the template's tag is needed: the template declares its tag, and its own
  * source doesn't define the typedef */
@@ -20613,145 +20819,6 @@ static void cache_prune(const char *dir) {
   free(cd.p);
 }
 
-/* The analyzer's input from analysis-mode tokens: C text, with a marker wherever the file or the line changes. A token
- * a macro produced is written on the current line: its line is its definition's, not the use's. */
-static void analysis_text(const TV *v, Buf *o, int canon) {
-  int cur = 0, bol = 1, sp = 1;
-  size_t oc = 0, i;
-  Buf qb = {0}; /* the quoted name of the file the last marker named */
-  bput(&qb, "\"\"", 2);
-  for (i = 0; i < v->n; i++) {
-    const Tok *t = &v->v[i];
-    if (t->kind == T_PP) {
-      int nl = 0;
-      if (!bol)
-        bputc(o, '\n');
-      bput(o, t->s, t->len);
-      const char *mkn = t->s + 1;
-      if (!strncmp(mkn, "line", 4))
-        mkn += 4;
-      if (sscanf(mkn, " %d", &nl) == 1)
-        cur = nl;
-      if (strchr(t->s, '"')) {
-        const char *a = strchr(t->s, '"'), *b = strchr(a + 1, '"');
-        if (b) {
-          qb.n = 0;
-          bput(&qb, a, (size_t)(b - a + 1));
-        }
-      }
-      bol = 1;
-      sp = 1;
-      oc = 0;
-      continue;
-    }
-    if (!t->hs) {
-      /* a far jump of lines is a marker, not blank lines: the input stays small */
-      if (t->line < cur || t->line > cur + 8 || (t->line == cur && oc > (size_t)t->col)) {
-        if (!bol)
-          bputc(o, '\n');
-        if (canon)
-          bfmt(o, "#line %d %.*s\n", t->line, (int)qb.n, qb.p);
-        else
-          bfmt(o, "# %d %.*s\n", t->line, (int)qb.n, qb.p);
-        cur = t->line;
-        bol = 1;
-        sp = 1;
-        oc = 0;
-      }
-      while (cur < t->line) {
-        bputc(o, '\n');
-        cur++;
-        bol = 1;
-        sp = 1;
-        oc = 0;
-      }
-      while (oc < (size_t)t->col) {
-        bputc(o, ' ');
-        oc++;
-        sp = 1;
-      }
-    } else if (!sp) {
-      /* an expanded token is separated from what came before it: its column is the invocation's, not the source's */
-      bputc(o, ' ');
-      oc++;
-      sp = 1;
-    }
-    bput(o, t->s, t->len);
-    oc += t->len;
-    bol = 0;
-    sp = 0;
-    if (t->hs) {
-      bputc(o, ' ');
-      oc++;
-      sp = 1;
-    }
-  }
-  if (!bol)
-    bputc(o, '\n');
-  free(qb.p);
-}
-
-/* A unit's analyzer input without the system preprocessor: its project headers are expanded with their declarations,
- * and a system include is left out. cpath is the unit's file, which the markers name, as cc names it. */
-/* the canonical mode of automod cpp: the profile's macros, and system headers read in full */
-static int g_canon_cpp;
-
-/* one #define line of the profile: its tokens after #define go to define_macro */
-static void pp_define_line(Pp *pp, const char *line) {
-  size_t cnt = 0;
-  const char *body = line + strlen("#define ");
-  Tok *t = lex(body, strlen(body), &cnt);
-  if (cnt)
-    define_macro(pp, t, cnt);
-  free(t);
-}
-
-static void analysis_input(const char *text, size_t len, const char *cpath, const char *dir, const char *cdir, Buf *o) {
-  Pp *pp = calloc(1, sizeof *pp);
-  TV out = {0};
-  size_t cnt = 0;
-  Tok *toks;
-  Buf mk = {0};
-  if (!pp)
-    die("out of memory", NULL);
-  if (g_canon_cpp) {
-    size_t k;
-    const char *const *prof = !strcmp(g_cpp_std, "c99") ? automod_profile_c99 : automod_profile_gnu11;
-    for (k = 0; prof[k]; k++)
-      pp_define_line(pp, prof[k]);
-    for (k = 0; k < g_cpp_ndef; k++) {
-      const char *eq = strchr(g_cpp_defs[k], '=');
-      if (eq) {
-        char *nm = xstrndup(g_cpp_defs[k], (size_t)(eq - g_cpp_defs[k]));
-        define_text(pp, nm, eq + 1);
-        free(nm);
-      } else
-        define_text(pp, g_cpp_defs[k], "1");
-    }
-    pp->canon = 1;
-  } else {
-    define_text(pp, "__STDC__", "1");
-    define_text(pp, "__STDC_VERSION__", "199901L");
-    define_text(pp, "__GNUC__", "14");
-    define_text(pp, "__GNUC_MINOR__", "2");
-    define_text(pp, "__linux__", "1");
-    define_text(pp, "__x86_64__", "1");
-    define_text(pp, "__LP64__", "1");
-  }
-  pp->analysis = 1;
-  pp->aout = &out;
-  pp->incdir = cdir;
-  pp->cur = cpath;
-  bmarker(pp, &mk, 1, cpath);
-  push_marker(&out, mk.p);
-  free(mk.p);
-  toks = lex(text, len, &cnt);
-  pp_stream(pp, toks, cnt, dir, 0, 1, &out);
-  analysis_text(&out, o, pp->canon);
-  free(toks);
-  free(out.v);
-  free_pp(pp);
-}
 
 /* the lines of a buffer, each a NUL-terminated string in the buffer's own text (the buffer is freed by its owner) */
 static char **rows_split(char *text, size_t n, size_t *nout) {
@@ -28618,7 +28685,9 @@ static void vendor_refresh(const char *confdir, VCopies *vc) {
   free(root.p);
 }
 
+#if !defined(_WIN32)
 /* ---------- the monomorphized build ---------- */
+/* (POSIX: the monomorphized run is a forked second run, and the run cache below walks the tree with dirent) */
 
 /* In a monomorphized build each dispatch call names the candidate its argument types select, so the files the
  * compiler reads have no dispatch macro and no GNU builtin. The build compiles copies of the modules from MONO_DIR,
@@ -29957,6 +30026,7 @@ static void rc_write(const char *out) {
   free(m.p);
   free(l.p);
 }
+#endif /* the monomorphized build and the run cache */
 
 /* ---------- unprefixed modules ----------
  * A module whose file says #define unprefixed writes its own names without the module's prefix: push, in module vec,
@@ -30558,6 +30628,7 @@ int main(int argc, char **argv) {
   }
   g_mono = g_mono_cfg && !g_mono_run;
 
+#if !defined(_WIN32)
   if (!strcmp(cmd, "hub") && !*nroot && g_cpp != CPP_CC && !getenv("AUTOMOD_NO_RUN_CACHE") &&
       !getenv("AUTOMOD_MONO_STAGE")) {
     int ok = 0;
@@ -30570,6 +30641,7 @@ int main(int argc, char **argv) {
     if (ok)
       rc_capture();
   }
+#endif
   for (; i < argc; i++) { /* skip duplicates (entry file also in the glob) */
     char *np = normpath(argv[i]);
     int dup = 0;
@@ -30658,8 +30730,10 @@ int main(int argc, char **argv) {
       free(ms[k].rtok);
       ms[k].rtok = NULL;
     }
+#if !defined(_WIN32)
     if (g_mono_run && !g_infer)
       mono_rewrite_instances(ms, n);
+#endif
     free(gd);
   } else
     reject_templates(ms, n);
@@ -30711,9 +30785,9 @@ int main(int argc, char **argv) {
       run_hub(ms, n, MONO_DIR "/mod.h", MONO_DIR);
     else
       run_hub(ms, n, out, AUTO_DIR);
+#if !defined(_WIN32)
     if (g_mono_run)
       mono_stage_finish(ms, n);
-#if !defined(_WIN32)
     if (!g_infer) {
       /* without the types pass, an instance is analyzed in the header this build writes: when one changes, the
        * header is written again with it */
@@ -30733,11 +30807,13 @@ int main(int argc, char **argv) {
       stmt_units(ms, n, nroot);
     }
 #endif
+#if !defined(_WIN32)
     /* the monomorphized output is checked once the pass has written its types */
     if (!g_infer && g_mono_run)
       mono_check_tree(MONO_DIR);
     if (g_mono)
       mono_spawn(argc, argv);
+#endif
   } else if (!strcmp(cmd, "gen")) {
     Buf d = {0};
     for (k = 0; k < n; k++) {
@@ -30821,7 +30897,9 @@ int main(int argc, char **argv) {
     fputc('\n', stdout);
   } else
     usage();
+#if !defined(_WIN32)
   if (g_rc_on)
     rc_write(out);
+#endif
   return 0;
 }

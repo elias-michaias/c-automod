@@ -3,15 +3,27 @@
 # gcc -std=gnu11 -S -O0, and its canonical output is compiled the same way; the two assembly files must be identical.
 # NAME.flags, when present, holds the flags for every compile (the canonical output keeps the library includes, so
 # its compile needs the -I directories too): a shell line, so $(pkg-config ...) works. A glib case is
-# skipped when glib-2.0 isn't installed. Needs gcc on PATH and the automod binary built in the repository.
+# skipped when glib-2.0 isn't installed. A case with NAME.profile beside it reads system headers, so its expansions
+# are the profile's compiler's: it runs only with that gcc version. Needs gcc on PATH and the automod binary built in
+# the repository.
 HERE=$(cd "$(dirname "$0")" && pwd)
 AUTOMOD="$HERE/../../automod"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 fail=0
+# the profile's compiler: a case that reads system headers (NAME.profile beside it) expands their macros as the
+# profile's gcc does, so it is compared only when the host gcc is that version
+profile_gnuc=$(grep -o '"#define __GNUC__ [0-9]*' "$HERE/../../profile.h" | head -1 | grep -o '[0-9]*$')
+host_gnuc=$(gcc -dumpversion 2>/dev/null | cut -d. -f1)
+gcc_is_gcc=0
+gcc --version 2>/dev/null | head -1 | grep -qi 'clang' || gcc_is_gcc=1
 for f in "$HERE"/cases/*.c; do
   name=$(basename "$f")
   base=${name%.c}
+  if [ -f "$HERE/cases/$base.profile" ] && { [ "$gcc_is_gcc" != 1 ] || [ "$host_gnuc" != "$profile_gnuc" ]; }; then
+    echo "skip $name (reads system headers: needs gcc $profile_gnuc, the profile's compiler; this is gcc ${host_gnuc:-none})"
+    continue
+  fi
   case $base in
     glib*)
       if ! pkg-config --exists glib-2.0 gobject-2.0; then
@@ -29,7 +41,7 @@ for f in "$HERE"/cases/*.c; do
     fail=1
     continue
   fi
-  if ! (cd "$HERE/cases" && "$AUTOMOD" cpp $flags "$name" > "$TMP/$name"); then
+  if ! (cd "$HERE/cases" && CC=gcc "$AUTOMOD" cpp $flags "$name" > "$TMP/$name"); then
     echo "FAIL $name :: automod cpp failed"
     fail=1
     continue

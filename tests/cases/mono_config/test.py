@@ -8,6 +8,8 @@ MODULES = ['tpl.c', 'app.c', 'run.c']
 
 
 def run(p):
+    if not harness.POSIX:
+        raise harness.Skip("the monomorphized build runs on POSIX systems only")
     for f in MODULES:
         p.write(f, harness.case('stmt_expr_tplop', f).read_text())
     p.write('automod.conf', 'out=mod.h\n')
