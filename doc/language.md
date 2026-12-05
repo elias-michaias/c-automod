@@ -130,9 +130,9 @@ A name in the parentheses is a parameter when the declaration's type uses it, as
 
 Importing a module imports all of its templates, as it imports its other symbols: a template comes with its module, so `#define import (shapes)` gives the file `option(int)`, `pair(int)`, and any other template `shapes` declares.
 
-A module whose functions name their type parameters also declares a template, with no head and no type of its own. In `pick.c`, `int pick_has(T)(T x)` makes `pick(T)`: the functions' lists name the parameters, in order, and they must all be the same. The template is named by the module, and its functions start with the module's name followed by `_`. A template with a type comes from its head or its functions' lists. A template with no type of its own, such as a trait's macro, is declared with the template directive: `#define template Into, (T: type)` in the module `Into`. It declares the macro `Into(T)` and no type, so the module can't also have a head of that name.
+A generic function that belongs to none of the module's templates is a template of its own: see [Generic functions](#generic-functions). A template with a type comes from its head. A template with no type of its own, such as a trait's macro, is declared with the template directive: `#define template Into, (T: type)` in the module `Into`. It declares the macro `Into(T)` and no type, so the module can't also have a head of that name.
 
-A function that uses a parameter in its head names it in its own parentheses, `vec_push(T)(...)`, as [Explicit type arguments](#explicit-type-arguments) describes. A template comes with its module, so importing the module imports it. A parameter's editor default is a private `#define T int` or a private `typedef int T;`, which names the parameter without a prefix and isn't copied into instances. When the template declares its own type as a struct, union, or enum, the header declares that type for the editor, named by its private defaults (`vec_int` for `#define T int`). A template with no such type, such as a trait, gets only the macro for its name, so `vec(T)` is a type in the template's file without a typedef written by hand. `#define module vec, (T: type)` is an error: the head, or the functions' lists, declare a template's parameters. A functor's parameters are signatures, as `#define module Set, (O: Ordered)` shows. A template is also not imported as a module's namespace: see [Using one](#using-one). The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
+A function that uses a parameter in its head names it in its own parentheses, `vec_push(T)(...)`, as [Explicit type arguments](#explicit-type-arguments) describes. A template comes with its module, so importing the module imports it. A parameter's editor default is a private `#define T int` or a private `typedef int T;`, which names the parameter without a prefix and isn't copied into instances. When the template declares its own type as a struct, union, or enum, the header declares that type for the editor, named by its private defaults (`vec_int` for `#define T int`). A template with no such type, such as a trait, gets only the macro for its name, so `vec(T)` is a type in the template's file without a typedef written by hand. `#define module vec, (T: type)` is an error: the head declares a template's parameters. A functor's parameters are signatures, as `#define module Set, (O: Ordered)` shows. A template is also not imported as a module's namespace: see [Using one](#using-one). The `#define T int` line in the private region lets the editor read the file as ordinary C. Every instance replaces it, and the template file itself is never compiled.
 
 ### Using one
 
@@ -287,11 +287,47 @@ int vec_banner(void) { return 42; }  /* an ordinary member of the module */
 - **The template's parameter** (`vec_push(T)`): copied for each instance, and called as `vec_push(int)`.
 - **The function's own type argument** (`box_get(U)` with `box(U)`): a generic member, copied for each explicit argument. It has no owner: `box_get(int)` is `box_get_int`.
 - **Both** (`option_map(T, U)`): copied for each owner and explicit argument, and called as `option_map(int, float)`, or by its dispatch symbol with `dispatch=c11` or `builtin`, which reads `U` from the call.
-- **Neither**: an ordinary member, compiled once in the module's own file.
+- **Neither**: an ordinary member, compiled once in the module's own file. It can use the template with concrete types, `vec(int)` and `vec_push(int)`, and stays one function. The instance's type comes from the header, so it can't hold a type the file itself defines by value, as [Using types across files of one module](#using-types-across-files-of-one-module) describes.
 
 The module's file splits into a module unit and a template unit, and the build compiles the module unit from `.automod/units/`. This works with unity on or off, with fragments on or off, and with `templates=inline` or `templates=source`. The language server shows the template's own file the same way: the editor default, `typedef int T;`, gives the template's own names a type. A parameter's own editor default is a private `typedef` or `#define`, as above.
 
 Remove the template line and the unit goes with it.
+
+### Generic functions
+
+A function with type parameters is a generic function: its list follows its name, `NAME(T, ...)(params)`, and each set of types a call names makes one copy of it. It needs no template and no type: any module can declare one, with any name, and each one has its own list.
+
+```c
+/* num.c */
+#define module num
+#include "mod.h"
+// -- private
+typedef int T;
+// -- private
+typedef int A;
+// -- private
+typedef int B;
+
+T max_of(T)(T a, T b) { return a > b ? a : b; }
+A first(A, B)(A a, B b) { (void)b; return a; }
+T max3(T)(T a, T b, T c) { return max_of(T)(max_of(T)(a, b), c); }
+
+int num_biggest(void) { return max_of(int)(3, 9); }  /* an ordinary function of the module */
+```
+
+```c
+max_of(int)(3, 4);          /* max_of_int */
+max_of(double)(2.5, 1.0);   /* max_of_double */
+first(char, double)('q', 1.0);  /* first_char_double */
+```
+
+A copy is named by the function and its arguments, `max_of_int`, and returns what its types make it return, so `max_of(double)(1, 2)` is a `double`. Each function is copied on its own: a call of `max_of(int)` makes `max_of_int` and nothing else, so a function that only compiles for some types, such as `int len_of(S)(const S *s) { return s->len; }`, is fine as long as each call names one of those. A copy's body can call the module's other generic functions with its own parameters, `max_of(T)`, and those copies are made too.
+
+The module's own files call its generic functions as they call its other functions, with no import, in the file that defines them and in the module's other files, in either order. The functions' bodies can use the module's macros and types, a generic function can be declared before it's defined (`T twice(T)(T x);`), and the editor reads each file as C, with every copy declared. A function's list names every type its head uses, as [Explicit type arguments](#explicit-type-arguments) describes. A private generic function, under `// -- private`, can be called from its own module only, and a `static` one is copied as any other is. With `dispatch=c11` or `builtin`, each one gets a dispatch symbol that reads its types from the arguments, `max_of_(3, 4)`, as a template's functions do.
+
+A generic function in a module with a template is the template's when it uses one of the template's parameters or applies the template, as `vec_push(T)` and `first_or(T)(const vec(T) *v, T d)` do: it's copied with each of the template's instances. One that uses neither, such as `U ident(U)(U x)` in the module `vec`, is a generic function of its own. A generic function can't have a template's name, and two declarations of one function must name the same parameters.
+
+The module that declares a generic function is compiled from its unit, as a template's module is. Each of the module's files gets one, which defines the copies it calls after its own code, where the module's types are defined.
 
 ## Signatures and functors
 
@@ -408,6 +444,7 @@ Every name in a program is a C name, so names have to be unique, and some are re
 | `static` function in a plain module | Private to its file | `static int helper` | — |
 | Template's type | Start with the template's name, then `_` or nothing; an instance adds its arguments after the name | `vec`, `vec_ref`; instance `vec_int` | Yes |
 | Template's function | Any name; an instance adds its arguments after the name | `vec_push`; instance `vec_push_int` | Yes |
+| Generic function | Any name; a copy adds its arguments after the name | `max_of`; copy `max_of_int` | Yes |
 | Helper macro in a private region | Exempt | `#define For vec(T)` | — |
 | Signature's names | Written without a prefix (`t`, `compare`); a module asserting the signature gets its own prefix | `IntOrd_t`, `IntOrd_compare` | Yes |
 | Functor's own names | Written without a prefix (`insert`, `size`); each instance gets its prefix | `IntSet_insert` | Yes |
