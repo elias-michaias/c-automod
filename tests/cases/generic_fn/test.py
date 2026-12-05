@@ -152,3 +152,26 @@ def run(p):
     r.hub('acc.c', 'use.c')
     r.cc('-std=c99', *FLAGS, '-c', 'use.c', '-o', 'use.o')
     p.note('struct acc in the module acc reaches its importers')
+
+    # a template whose type holds an enum of its module by value, used with a concrete type by an ordinary function of
+    # the module, in the template's file and in another file of the module: the header defines the module's types for
+    # those units, ahead of the instance's, and the units leave their own out
+    o = harness.Project(None, 'generic_fn-own-types')
+    o.write('option.c', '#define module option\n#include "mod.h"\n// -- private\n#define T int\n\n'
+            'enum option_tag { OPTION_SOME, OPTION_NONE };\nstruct option(T) { enum option_tag tag; T some; };\n\n'
+            'struct option(T) option_some(T)(T v) { struct option(T) o; o.tag = OPTION_SOME; o.some = v; return o; }\n\n'
+            'int option_check(void) { option(int) o = option_some(int)(3); return o.tag == OPTION_SOME ? o.some : -1; }\n')
+    o.write('option_more.c', '#define module option\n#include "mod.h"\n'
+            'struct option_pair { int n; };\n'
+            'int option_more(void) { option(long) o = option_some(long)(4); struct option_pair p = {1}; '
+            'return o.tag == OPTION_SOME ? (int)o.some + p.n : -1; }\n')
+    o.write('main.c', '#define module main\n#define import (option)\n#include "mod.h"\n#include <stdio.h>\n'
+            'int main(void) { option(int) o = option_some(int)(2); printf("%d %d %d\\n", option_check(), option_more(), '
+            'o.some); return 0; }\n')
+    for unity, templates in itertools.product(['off', 'on'], ['inline', 'source']):
+        fresh(o)
+        o.write('automod.conf', f'out=mod.h\nbuild=json\nunity={unity}\ntemplates={templates}\n')
+        o.hub('option.c', 'option_more.c', 'main.c')
+        got = build(o, '-std=c99', 'own types')
+        o.check(got == '3 5 2', f'unity={unity} templates={templates}: the program should print 3 5 2, got {got!r}')
+    p.note('a module uses its template with a concrete type, though the template holds the module\'s enum')

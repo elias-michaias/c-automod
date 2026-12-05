@@ -807,6 +807,8 @@ typedef struct {
   size_t nwantu, cwantu;
   int unit_tail; /* a module compiled from its unit, whose templates' instances it may use (module_unit) */
   int tpriv;     /* a generic function's template, or its instance, that is private to its module */
+  int own_types; /* a unit that uses an instance of its module's template: the header defines the module's types for
+                  * it, ahead of the instance's, and the unit leaves its own out (unit_own_types) */
   char *tmacro; /* for an instance: the template's own macro, "#define vec(T) ..." */
   int aline; /* a template: the line of its module declaration, #define module vec, (T: type) */
   Op *ops; /* a template's dispatch ops, for its functions that take its type */
@@ -6030,8 +6032,13 @@ static void split_fn_templates(Mod **msp, size_t *np, size_t *cp, const char *ro
   free(copy);
 }
 
+/* the project's root and header, as the split had them: a unit is written again once the expansion knows what it uses */
+static const char *g_split_root, *g_split_out;
+
 static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, const char *out) {
   size_t i, n0 = *np;
+  g_split_root = root;
+  g_split_out = out;
   for (i = 0; i < n0; i++) {
     Mod t, tm, tmp, nm_mod, nm_tpl;
     Tok fk;
@@ -7871,6 +7878,8 @@ static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t src
   um = unit_macro(up.p);
   if (src->has_mem || src->unit_tail)
     bfmt(&ub, "#define CMOD_TAIL_PENDING 1\n#define %s 1\n", um);
+  if (src->own_types && src->modname)
+    bfmt(&ub, "#define CMOD_OWN_TYPES_%s 1\n", src->modname);
   bputs(&ub, "#line 1 ");
   put_c_string(&ub, path);
   bputc(&ub, '\n');
@@ -7911,6 +7920,8 @@ static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t src
     }
     bfmt(&ub, "#undef %s\n", um);
   }
+  if (src->own_types && src->modname)
+    bfmt(&ub, "#undef CMOD_OWN_TYPES_%s\n", src->modname);
   free(um);
   free(lo.p);
   if (root && *root)
@@ -7925,6 +7936,31 @@ static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t src
   nm_mod = load_text(path, mtext, srclen, root);
   nm_mod.unit = up.p;
   return nm_mod;
+}
+
+/* A unit that uses an instance of its own module's template, as option.c's ordinary function uses option(int): the
+ * instance's type is in the header, which the unit includes before its own code, and it may hold the module's own
+ * types by value (option(T)'s enum option_tag). The unit is written again without the module's types that the header
+ * defines, and the header defines them for it (CMOD_OWN_TYPES_), ahead of the instance's. */
+static void unit_own_types(Mod *m) {
+  char *mtext = xstrndup(m->src, m->srclen);
+  size_t k;
+  Mod nm, t;
+  /* the module's items, read from its text: the expansion comes before the modules are parsed */
+  t = load_text(m->path, xstrndup(m->src, m->srclen), m->srclen, g_split_root ? g_split_root : "");
+  preprocess_local(&t);
+  parse(&t);
+  for (k = 0; k < t.nit; k++) {
+    const Item *it = &t.it[k];
+    if (it->kind != I_BODY || it->priv || !it->is_type || it->eoff <= it->soff)
+      continue;
+    if (g_typedefs == TD_C11 && it->is_td && !it->is_agg)
+      continue;
+    blank_decl(mtext, it->soff, semi_end(m->src, m->srclen, it->soff, it->eoff));
+  }
+  m->unit_tail = 1;
+  nm = module_unit(m, m->path, mtext, m->srclen, g_split_root ? g_split_root : "", g_split_out ? g_split_out : "mod.h");
+  (void)nm;
 }
 
 /* a manual function that takes only its own type arguments, not the template's: a generic member, which
@@ -8759,6 +8795,8 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         if ((*msp)[z].is_inst && (*msp)[z].modname && !strcmp((*msp)[z].modname, req[q].name) && f->unit) {
           char *um = unit_macro(f->unit);
           (*msp)[z].ownuse = 1;
+          if (!(*msp)[z].tfn)
+            (*msp)[req[q].file].own_types = 1;
           if (name_index((*msp)[z].wantu, (*msp)[z].nwantu, um, strlen(um)) < 0)
             PUSH((*msp)[z].wantu, (*msp)[z].nwantu, (*msp)[z].cwantu, um);
           else
@@ -8784,6 +8822,9 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
     }
   }
 
+  for (q = 0; q < *np; q++)
+    if ((*msp)[q].own_types && (*msp)[q].unit)
+      unit_own_types(&(*msp)[q]);
   check_sig_templates(*msp, *np);
   check_exports(*msp, *np);
   /* an instance whose text names another instance, as pair_swap's copy returns pair(int, float), imports it:
@@ -9809,10 +9850,11 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
       free(cond.p);
       continue;
     }
+    /* a unit that uses its own module's template instances has its module's types from here (unit_own_types) */
     if (LF[x]->fid)
-      bfmt(&cond, "!CMOD_EQ(fileid, %s)", LF[x]->fid);
+      bfmt(&cond, "(!CMOD_EQ(fileid, %s) || defined(CMOD_OWN_TYPES_%s))", LF[x]->fid, ms[lo].modname);
     else
-      bfmt(&cond, "!CMOD_EQ(CMOD_THIS, %s)", ms[lo].modname);
+      bfmt(&cond, "(!CMOD_EQ(CMOD_THIS, %s) || defined(CMOD_OWN_TYPES_%s))", ms[lo].modname, ms[lo].modname);
     if (g_unity == UNITY_ON) {
       if (LF[x]->fid)
         bfmt(&cond, " && !defined(CMOD_IN_UNIT_F_%s)", LF[x]->fid);
@@ -11469,6 +11511,9 @@ static int unity_member(const Mod *m) {
   /* a type's instance that its own module uses: the module's file needs the instance's types, which the header gives
    * it only when the instance's file isn't in a unity file with it */
   if (m->is_inst && m->ownuse && !m->tfn)
+    return 0;
+  /* a unit that has its module's types from the header: a file of the module beside it in a unity file defines them */
+  if (m->own_types)
     return 0;
   return !unity_excluded(m->modname);
 }
