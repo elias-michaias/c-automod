@@ -659,13 +659,16 @@ typedef struct {
 } XSym;
 static XSym *g_xsym;
 static size_t g_nxsym, g_cxsym;
-/* a template's own type as the editor sees it: its name with the private defaults (#define T int
- * makes vec(T) the type vec_int). The header declares it in the template's own file only. */
+/* a template's own type as the editor sees it: its name with its parameters (vec(T) is the type vec_T). The header
+ * declares it in the template's own file only. */
 typedef struct {
   char *tmpl, *name;
   char *owner; /* the module the template comes with: the own file is the module's */
   size_t narg; /* the template's parameters: the editor's macro takes as many */
   int tag;     /* the template declares its own type as a struct, union, or enum */
+  char **own;  /* the manual functions' own type arguments, which the file applies the template to: option(U) */
+  size_t nown, cown;
+  char **par;  /* the template's parameters */
 } TDef;
 static TDef *g_tdef;
 static size_t g_ntdef, g_ctdef;
@@ -673,6 +676,10 @@ static size_t g_ntdef, g_ctdef;
  * option_map(U)(...) names the function, whatever the macro takes */
 static TDef *g_mdef;
 static size_t g_nmdef, g_cmdef;
+/* a template's functions that its parameters name, NAME(T)(...), for the editor's view of the template's own module:
+ * there NAME(T) names the function the file defines, NAME_T, and NAME(int) the instance's, NAME_int */
+static TDef *g_odef;
+static size_t g_nodef, g_codef;
 
 static size_t g_nxtup, g_cxtup;
 
@@ -5029,7 +5036,26 @@ static int text_mentions(const char *s, size_t n, const char *name) {
  * the template */
 static int text_mentions_bare(const char *s, size_t n, const char *name) {
   size_t nl = strlen(name), i;
-  for (i = 0; i + nl <= n; i++)
+  for (i = 0; i + nl <= n; i++) {
+    /* a literal or a comment names nothing: "vec's" is no use of vec */
+    if (s[i] == '"' || s[i] == '\'') {
+      char c = s[i++];
+      while (i < n && s[i] != c && s[i] != '\n')
+        i += s[i] == '\\' ? 2 : 1;
+      continue;
+    }
+    if (s[i] == '/' && i + 1 < n && s[i + 1] == '/') {
+      while (i < n && s[i] != '\n')
+        i++;
+      continue;
+    }
+    if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') {
+      i += 2;
+      while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/'))
+        i++;
+      i++;
+      continue;
+    }
     if (!memcmp(s + i, name, nl) && (i == 0 || !(isalnum((unsigned char)s[i - 1]) || s[i - 1] == '_')) &&
         (i + nl == n || !(isalnum((unsigned char)s[i + nl]) || s[i + nl] == '_'))) {
       size_t k = i + nl;
@@ -5038,6 +5064,7 @@ static int text_mentions_bare(const char *s, size_t n, const char *name) {
       if (k >= n || s[k] != '(')
         return 1;
     }
+  }
   return 0;
 }
 
@@ -5337,11 +5364,13 @@ static int mem_is_fn(const MemDir *d) {
  * parameters make it a template of its own, named as the function, whose only member is the function. Any name
  * will do, and each function has its own parameters, so max_of(T) and pair_swap(A, B) are two templates of one
  * module, and a call of one makes only that function's copy. A function belongs to one of the module's templates
- * (a head, or #define template) when it uses one of the template's parameters, or applies the template. */
+ * (a head, or #define template) when it applies the template (vec(T)), names a type or a macro of the template's
+ * (vec_iter, a #define For vec(T)), or uses a parameter of the template's that its own list doesn't name. A function
+ * that lists T and uses nothing of vec's is a generic function of its own, whatever its parameter is called. */
 static void detect_fn_template(Mod *m) {
   const Tok *t = m->tok;
-  size_t n = m->ntok, i, dp = 0, db = 0, d, nhn = 0, chn = 0, nhp = 0, chp = 0;
-  char **hn = NULL, **hp = NULL;
+  size_t n = m->ntok, i, dp = 0, db = 0, d, nhn = 0, chn = 0, nhp = 0, chp = 0, nhm = 0, chm = 0, start = 0;
+  char **hn = NULL, **hp = NULL, **hm = NULL;
   for (d = 0; d < m->nmems; d++) {
     char **par;
     size_t np, q;
@@ -5352,17 +5381,40 @@ static void detect_fn_template(Mod *m) {
       PUSH(hp, nhp, chp, par[q]);
     free(par);
   }
+  /* the macros whose bodies apply a template, #define For vec(T): a function that uses one uses the template */
+  for (i = 0; i < n && nhn; i++) {
+    size_t ml = 0, cnt = 0, q;
+    const char *mn;
+    Tok *sub;
+    if (t[i].kind != T_PP || !(mn = pp_word(&t[i], "define", &ml)))
+      continue;
+    sub = lex(mn + ml, (size_t)(t[i].s + t[i].len - (mn + ml)), &cnt);
+    for (q = 0; q + 1 < cnt; q++)
+      if (sub[q].kind == T_ID && tp(&sub[q + 1], '(') && name_index(hn, nhn, sub[q].s, sub[q].len) >= 0) {
+        PUSH(hm, nhm, chm, xstrndup(mn, ml));
+        break;
+      }
+    free(sub);
+  }
   for (i = 0; i < n; i++) {
     size_t k, np = 0, c, e, q;
     int owned = 0;
+    if (t[i].kind == T_PP) {
+      if (!db && !dp)
+        start = i + 1;
+      continue;
+    }
     if (tp(&t[i], '{'))
       db++;
-    else if (tp(&t[i], '}') && db)
-      db--;
-    else if (tp(&t[i], '('))
+    else if (tp(&t[i], '}') && db) {
+      if (--db == 0 && !dp)
+        start = i + 1;
+    } else if (tp(&t[i], '('))
       dp++;
     else if (tp(&t[i], ')') && dp)
       dp--;
+    else if (tp(&t[i], ';') && !db && !dp)
+      start = i + 1;
     if (db || dp || t[i].kind != T_ID || i + 1 >= n || !tp(&t[i + 1], '('))
       continue;
     if (name_is_keyword(t[i].s, t[i].len) || fn_c_keyword(&t[i]))
@@ -5397,13 +5449,29 @@ static void detect_fn_template(Mod *m) {
         }
       }
     }
-    for (q = i + 2; q <= e && q < n && !owned; q++) {
-      if (t[q].kind != T_ID)
+    for (q = start < i ? start : i; q <= e && q < n && !owned; q++) {
+      size_t h;
+      int call = q + 1 < n && tp(&t[q + 1], '(');
+      if (t[q].kind != T_ID || q == i)
         continue;
-      if (name_index(hp, nhp, t[q].s, t[q].len) >= 0)
-        owned = 1;
-      else if (q + 1 < n && tp(&t[q + 1], '(') && name_index(hn, nhn, t[q].s, t[q].len) >= 0)
-        owned = 1;
+      if (call && name_index(hn, nhn, t[q].s, t[q].len) >= 0)
+        owned = 1; /* vec(T) */
+      else if (name_index(hm, nhm, t[q].s, t[q].len) >= 0)
+        owned = 1; /* For, a macro that applies the template */
+      else if (name_index(hp, nhp, t[q].s, t[q].len) >= 0) {
+        /* a parameter of the template's that the function's own list doesn't name */
+        size_t w;
+        int listed = 0;
+        for (w = i + 2; w <= k; w++)
+          if (t[w].kind == T_ID && t[w].len == t[q].len && !memcmp(t[w].s, t[q].s, t[q].len))
+            listed = 1;
+        owned = !listed;
+      } else if (!call)
+        for (h = 0; h < nhn && !owned; h++) {
+          /* a name of the template's, vec_iter: its instances rename it */
+          size_t hl = strlen(hn[h]);
+          owned = t[q].len > hl && !memcmp(t[q].s, hn[h], hl) && t[q].s[hl] == '_';
+        }
     }
     if (!owned && name_index(hn, nhn, t[i].s, t[i].len) >= 0)
       fail_at(m, t[i].line, "a generic function is named as one of the module's templates: rename one of them");
@@ -5439,6 +5507,7 @@ static void detect_fn_template(Mod *m) {
       }
     }
     i = e;
+    start = e + 1;
   }
   for (d = 0; d < nhn; d++)
     free(hn[d]);
@@ -5446,6 +5515,9 @@ static void detect_fn_template(Mod *m) {
   for (d = 0; d < nhp; d++)
     free(hp[d]);
   free(hp);
+  for (d = 0; d < nhm; d++)
+    free(hm[d]);
+  free(hm);
 }
 
 /* The templates a module declares by its heads: each parameterized head, as `struct option(T) {...}`, `union u(T, U)
@@ -5646,15 +5718,6 @@ static void split_members_multi(Mod **msp, size_t *np, size_t *cp, const char *r
   free(tpls);
 }
 
-/* whether a comment line is a private marker: // -- private, and its begin and end forms */
-static int text_has_marker(const char *s, size_t n) {
-  size_t i;
-  for (i = 0; i + 10 <= n; i++)
-    if (!memcmp(s + i, "-- private", 10))
-      return 1;
-  return 0;
-}
-
 /* the name a private default declares, typedef int T;: the last identifier before its ';' */
 static char *default_span_name(const char *s, const Span *sp) {
   size_t e = sp->eoff, b;
@@ -5839,21 +5902,10 @@ static void split_fn_templates(Mod **msp, size_t *np, size_t *cp, const char *ro
         blank_decl(ttext, fsp[k].soff, fsp[k].eoff);
     for (k = 0; k < nfkw; k++)
       blank_span(ttext, fkw[k].soff, fkw[k].eoff);
-    {
-      /* a private function's copies are declared to its module: its markers go, and the template is private */
-      size_t x = 0;
-      while (x < srclen) {
-        size_t e = x, q = x;
-        while (e < srclen && ttext[e] != '\n')
-          e++;
-        while (q < e && (ttext[q] == ' ' || ttext[q] == '\t'))
-          q++;
-        if (e - q > 12 && ttext[q] == '/' && (ttext[q + 1] == '/' || ttext[q + 1] == '*') &&
-            text_has_marker(ttext + q, e - q))
-          blank_span(ttext, q, e);
-        x = e + 1;
-      }
-    }
+    /* a private function's copies are declared to its module: its marker goes, and the template is private */
+    for (k = 0; k < nfsp; k++)
+      if (fof[k] == j)
+        blank_marker(ttext, fsp[k].soff);
     for (k = 0; k < ns; k++) {
       if (name_index(fpar[j], fnpar[j], dname[k], strlen(dname[k])) >= 0)
         blank_marker(ttext, sp[k].soff);
@@ -5889,8 +5941,12 @@ static void split_fn_templates(Mod **msp, size_t *np, size_t *cp, const char *ro
           while (q < e && idchar((unsigned char)copy[q]))
             q++;
           ml = q - w;
-          /* a public macro is the module's: its header has it */
-          if (ml && !name_is_keyword(copy + w, ml) && name_index(fpar[j], fnpar[j], copy + w, ml) < 0)
+          /* a public macro is the module's: its header has it. Another parameter's default, #define T int, is
+           * that parameter's function's or template's */
+          if (ml && name_index(fpar[j], fnpar[j], copy + w, ml) < 0 &&
+              (name_index(all, nall, copy + w, ml) >= 0 || name_index(hp, nhp, copy + w, ml) >= 0))
+            blank_span(ttext, x, z);
+          else if (ml && !name_is_keyword(copy + w, ml) && name_index(fpar[j], fnpar[j], copy + w, ml) < 0)
             for (y = 0; y < t.nit; y++)
               if (t.it[y].kind == I_MACRO && t.it[y].def1 && strlen(t.it[y].def1) == ml &&
                   !memcmp(t.it[y].def1, copy + w, ml) && t.it[y].oline == (int)ln && !t.it[y].priv &&
@@ -6214,8 +6270,8 @@ static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, c
     free(copy);
   }
   {
-    /* the other files of a module with generic functions are compiled from units too, so each declares and defines
-     * the copies it calls (see unit_macro) */
+    /* the other files of a module with templates are compiled from units too, so each declares and defines the
+     * instances it uses (see unit_macro), and a file the editor reads is told from one the build compiles */
     size_t k;
     for (i = 0; i < n0; i++) {
       Mod *m = &(*msp)[i];
@@ -6223,7 +6279,7 @@ static void split_members(Mod **msp, size_t *np, size_t *cp, const char *root, c
       if (!m->modname || m->npar || m->is_inst || m->signame || m->unit || m->has_mem || !m->src)
         continue;
       for (k = n0; k < *np && !owns; k++)
-        owns = tmpl_is_fn(&(*msp)[k]) && (*msp)[k].owner && !strcmp((*msp)[k].owner, m->modname);
+        owns = (*msp)[k].npar && (*msp)[k].owner && !strcmp((*msp)[k].owner, m->modname);
       if (owns) {
         Mod nm;
         m->unit_tail = 1;
@@ -8028,6 +8084,7 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
   memset(&g_xmacro, 0, sizeof g_xmacro);
   g_nxsym = 0;
   g_ntdef = 0;
+  g_nodef = 0;
   g_nmdef = 0;
   if (!g_xtup_pre)
     collect_xtuples(*msp, *np);
@@ -8041,9 +8098,20 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
       free(gm);
       if (dn) {
         TDef td;
+        Buf on = {0};
+        size_t a;
+        /* the editor's name for the template's own type in its own file is named by the parameters, vec_T, so a
+         * concrete vec(int) there is the instance's */
+        bputs(&on, (*msp)[i].modname);
+        for (a = 0; a < (*msp)[i].npar; a++)
+          bfmt(&on, "_%s", (*msp)[i].par[a]);
+        free(dn);
         td.tmpl = xstrdup((*msp)[i].modname);
         td.owner = xstrdup(tmpl_owner(&(*msp)[i]));
-        td.name = dn;
+        td.name = on.p;
+        td.own = NULL;
+        td.nown = td.cown = 0;
+        td.par = (*msp)[i].par;
         td.narg = (*msp)[i].npar;
         td.tag = declares_own_tag(&(*msp)[i]) && !src_defines_typedef((*msp)[i].src, (*msp)[i].srclen, (*msp)[i].modname);
         PUSH(g_tdef, g_ntdef, g_ctdef, td);
@@ -8128,10 +8196,22 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
         PUSH(ms[i].xit, ms[i].nxit, ms[i].cxit, x);
         if (!nparam) {
           TDef md;
+          size_t z;
+          /* the own arguments name the template's type in the file: option(U) is the editor's option_T too */
+          for (z = 0; z < g_ntdef; z++)
+            if (!strcmp(g_tdef[z].tmpl, ms[i].modname))
+              for (v = 0; v < x.nxpar; v++)
+                if (name_index(g_tdef[z].own, g_tdef[z].nown, x.xpar[v], strlen(x.xpar[v])) < 0 &&
+                    name_index(ms[i].par, ms[i].npar, x.xpar[v], strlen(x.xpar[v])) < 0)
+                  PUSH(g_tdef[z].own, g_tdef[z].nown, g_tdef[z].cown, xstrdup(x.xpar[v]));
           md.tmpl = xstrdup(ms[i].modname);
           md.owner = xstrdup(tmpl_owner(&ms[i]));
           md.name = xstrdup(x.name);
           md.narg = 0;
+          md.tag = 0;
+          md.own = NULL;
+          md.nown = md.cown = 0;
+          md.par = NULL;
           PUSH(g_mdef, g_nmdef, g_cmdef, md);
         }
         {
@@ -8190,11 +8270,21 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           bfmt(mb, "%s%s", v ? ", " : "", x.xpar[v]);
         bfmt(mb, ") ");
         if (nparam) {
+          TDef od;
           bfmt(mb, "%s", x.name);
           for (v = 0; v < x.nxpar; v++)
             bfmt(mb, "##_##%s", x.xpar[v]);
           bfmt(mb, "\n");
           add_decl_fn(&ms[i], x.name);
+          od.tmpl = xstrdup(x.name);
+          od.owner = xstrdup(tmpl_owner(&ms[i]));
+          od.name = NULL;
+          od.narg = x.nxpar;
+          od.tag = 0;
+          od.own = NULL;
+          od.nown = od.cown = 0;
+          od.par = NULL;
+          PUSH(g_odef, g_nodef, g_codef, od);
           if (t.it[j].ndpos && !t.it[j].nundis && t.it[j].text && t.it[j].eoff > t.it[j].soff) {
             DFn d;
             size_t q2;
@@ -10984,7 +11074,7 @@ static void gate_of(Buf *g, const GateCtx *cx, const char *name, int depth) {
       bfmt(g, " || CMOD_HAS(%s, %s)", ms[x].towner ? ms[x].towner : ms[x].tmpl, g_iname);
     /* the module's own files: the editor reads a file of the module as it is, and sees a generic function's copies
      * declared; the build compiles each from its unit, which sees the copies it uses */
-    if (ms[x].tfn && ms[x].towner)
+    if ((ms[x].tfn || ms[x].ownuse) && ms[x].towner)
       bfmt(g, " || (CMOD_EQ(CMOD_THIS, %s) && !defined(CMOD_IS_UNIT))", ms[x].towner);
     if (ms[x].nwantu && ms[x].towner) {
       size_t w;
@@ -24288,12 +24378,41 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
            g_tdef[td].tmpl, g_tdef[td].tmpl, g_tdef[td].owner);
       if (g_tdef[td].tag)
         bfmt(&h, "typedef struct %s %s;\n", g_tdef[td].name, g_tdef[td].name);
-      /* in the template's own file each parameter is its default, so the template's macro names
-       * the default instance, whatever the argument is written as (a typedef can't be expanded) */
+      {
+        /* the template applied to a manual function's own arguments, option(U), is the file's type too, as a
+         * struct tag and as a type name: each position takes its parameter or an own argument */
+        size_t combos = 1, c, w, nalt = g_tdef[td].nown + 1;
+        for (w = 0; w < g_tdef[td].narg && combos <= 64; w++)
+          combos *= nalt;
+        for (c = 1; g_tdef[td].nown && combos <= 64 && c < combos; c++) {
+          size_t r = c;
+          bfmt(&h, "#define %s", g_tdef[td].tmpl);
+          for (w = 0; w < g_tdef[td].narg; w++, r /= nalt)
+            bfmt(&h, "_%s", r % nalt ? g_tdef[td].own[r % nalt - 1] : g_tdef[td].par[w]);
+          bfmt(&h, " %s\n", g_tdef[td].name);
+        }
+      }
+      /* in the template's own file the template's macro pastes its arguments as written: vec(T) is the type the
+       * file defines, vec_T, whatever T's default is, and vec(int) is the instance */
       bfmt(&h, "#undef %s\n#define %s(", g_tdef[td].tmpl, g_tdef[td].tmpl);
       for (a = 0; a < g_tdef[td].narg; a++)
         bfmt(&h, "%sA%lu", a ? ", " : "", (unsigned long)a + 1);
-      bfmt(&h, ") %s\n#endif\n", g_tdef[td].name);
+      bfmt(&h, ") %s", g_tdef[td].tmpl);
+      for (a = 0; a < g_tdef[td].narg; a++)
+        bfmt(&h, "##_##A%lu", (unsigned long)a + 1);
+      bputs(&h, "\n#endif\n");
+    }
+    for (td = 0; td < g_nodef; td++) {
+      size_t a;
+      /* the template's functions likewise: vec_push(T) is the function the file defines, vec_push_T */
+      bfmt(&h, "#if !defined(CMOD_IS_UNIT) && CMOD_EQ(CMOD_THIS, %s)\n#undef %s\n#define %s(", g_odef[td].owner,
+           g_odef[td].tmpl, g_odef[td].tmpl);
+      for (a = 0; a < g_odef[td].narg; a++)
+        bfmt(&h, "%sA%lu", a ? ", " : "", (unsigned long)a + 1);
+      bfmt(&h, ") %s", g_odef[td].tmpl);
+      for (a = 0; a < g_odef[td].narg; a++)
+        bfmt(&h, "##_##A%lu", (unsigned long)a + 1);
+      bputs(&h, "\n#endif\n");
     }
   {
     size_t md;
@@ -24416,15 +24535,14 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
           Buf dc = {0};
           header_decls(&dc, CB[g].p, CB[g].n);
           bfmt(&h, "#if %s\n", gate.p);
-          if (ms[GL[g]].tfn) {
+          {
             Buf ex = {0};
             extern_decls(&ex, dc.p, dc.n);
             bfmt(&h, "#if CMOD_EQ(CMOD_THIS, %s) && !defined(CMOD_IS_UNIT)\n", ms[GL[g]].towner);
             bput(&h, ex.p, ex.n);
             bputs(&h, "#el");
             free(ex.p);
-          } else
-            bputs(&h, "#");
+          }
           bfmt(&h, "if defined(CMOD_TAIL_PENDING) && CMOD_EQ(CMOD_THIS, %s)\n", ms[GL[g]].towner);
           bput(&h, dc.p, dc.n);
           bfmt(&h, "#elif !defined(CMOD_CODE_%s)\n#define CMOD_CODE_%s\n", M, M);

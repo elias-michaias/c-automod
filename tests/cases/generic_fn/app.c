@@ -23,6 +23,6 @@ int main(void) {
     printf("%d %d %d %d %ld\n", len_of(seq)(&s), num_biggest(), num_cubes(), num_more_top(), num_accum());
     printf("%d %g %d %g %d\n", first_or(int)(&v, -1), first_or(double)(&w, -1), ident(int)(11), ident(double)(0.25),
            plus_base(int)(1));
-    printf("%g %d %ld %d\n", sum3(float)(1.5f, 2, 3), quad(int)(3), num_plain_max(), vec_total());
+    printf("%g %d %ld %d %ld\n", sum3(float)(1.5f, 2, 3), quad(int)(3), num_plain_max(), vec_total(), twice(long)(21));
     return 0;
 }

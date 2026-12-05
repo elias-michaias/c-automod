@@ -28,13 +28,13 @@ EXPECT = '\n'.join([
     'q 4.5 9 7',        # first(char, double), first(double, char), max3(int), max3(long)
     '3 10 35 16 5',     # len_of(seq), num_biggest 9 + 1, num_cubes 8 + 27, num_more_top 8 + 2 + 6, num_accum 2 + 3
     '7 2.5 11 0.25 101',  # first_or(int), first_or(double), ident(int), ident(double), plus_base(int)
-    '6.5 12 15 8',      # sum3(float), quad(int)(3), num_plain_max 11 + 4, vec_total 1 + 5 + 2
+    '6.5 12 15 9 42',   # sum3(float), quad(int)(3), num_plain_max 11 + 4, vec_total 1 + 5 + 2 + 1, twice(long)
 ])
 # every copy the program makes, and the ones no call names, which must not be made
 MADE = ['max_of_int', 'max_of_double', 'max_of_long', 'first_char_double', 'first_double_char', 'len_of_seq', 'sq_int',
         'sq_long', 'hidden_cube_int', 'accum_add_int', 'accum_add_double', 'twice_later_int', 'quad_long', 'sum3_float',
-        'sum3_long', 'ident_int', 'ident_double', 'ident_long', 'first_or_int', 'vec_push_double']
-NOT_MADE = ['len_of_int', 'max_of_char', 'quad_double', 'num_int', 'vec_total_int']
+        'sum3_long', 'ident_int', 'ident_double', 'ident_long', 'first_or_int', 'vec_push_double', 'twice_long']
+NOT_MADE = ['len_of_int', 'max_of_char', 'quad_double', 'num_int', 'vec_total_int', 'vec_long']
 
 DISPATCH = '''#define module disp
 #define import (num, vec)
@@ -97,11 +97,12 @@ def run(p):
         p.check(got == EXPECT, f'{name}: the program should print\n{EXPECT}\ngot\n{got}')
         p.note(f'{name}: prints what it should')
 
-    # each file reads as C on its own, as the editor reads it: num.c's static assertions hold there too
+    # each file reads as C on its own, as the editor reads it: num.c's and vec.c's static assertions hold there too,
+    # and in vec.c, vec(T) is the type the file defines while vec(int) and vec(double) are the instances
     fresh(p)
     p.write('automod.conf', 'out=mod.h\n')
     p.hub(*FILES)
-    for f in ['num.c', 'num_more.c', 'num_plain.c', 'app.c']:
+    for f in FILES:
         p.cc('-std=c11', *FLAGS, '-fsyntax-only', f)
     p.note('each file reads as C on its own')
 
@@ -138,3 +139,16 @@ def run(p):
     q.hub('hid.c', 'peek.c', ok=False, msg='calls secret(int), which is private to hid')
     p.note('refusals: two lists for one function, a function named as a template, a call without its import, a call '
            'of another module\'s private generic function')
+
+    # a struct named as its module, holding an enum of the module: the header orders the two by what they use, and
+    # the file name in a #line directive ("acc.c") is no use of struct acc
+    r = harness.Project(None, 'generic_fn-acc')
+    r.write('automod.conf', 'out=mod.h\n')
+    r.write('acc.c', '#define module acc\n#include "mod.h"\n// -- private\ntypedef int T;\n'
+            'enum acc_kind { ACC_SUM, ACC_MAX };\nstruct acc { enum acc_kind kind; long total; };\n'
+            'void acc_add(T)(struct acc *a, T x) { a->total += (long)x; }\n')
+    r.write('use.c', '#define module use\n#define import (acc)\n#include "mod.h"\n'
+            'long use_run(void) { acc a = {ACC_MAX, 1}; acc_add(int)(&a, 2); return a.total; }\n')
+    r.hub('acc.c', 'use.c')
+    r.cc('-std=c99', *FLAGS, '-c', 'use.c', '-o', 'use.o')
+    p.note('struct acc in the module acc reaches its importers')
