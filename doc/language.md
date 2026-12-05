@@ -230,6 +230,12 @@ The editor reads each file on its own, before any instance exists, so give each 
 
 In the file that declares them, `vec(T)` and `max_of(T)` are the file's own placeholders, `vec_T` and `max_of_T`, while `vec(int)` and `max_of(double)` are the real instances, so static assertions about them hold in the editor too. The module's other files read the declaring file's types by value when it has a [`fileid`](#using-types-across-files-of-one-module).
 
+### Includes
+
+A file's `#include` lines at its top, before its first declaration or macro, are its dependencies, and they stay outside the module system: they're never copied into generic code. The header reads each of them once per translation unit, wherever the module or any of its instances is visible, so the files that use a generic read its headers once, with or without an include guard, however many instances they see.
+
+An `#include` further down, after the macros that configure it, as a trait's header is, is part of the code around it: each instance of the generic code reads it again, for its own types.
+
 ### Generic macros
 
 A generic that is only a macro, such as a trait in c-trait, is declared with `#define template Into, (T: type)` in the module `Into`. It declares the macro `Into(T)` and no type.

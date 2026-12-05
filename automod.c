@@ -5541,6 +5541,7 @@ static void detect_template(Mod *m) {
 
 static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t srclen, const char *root,
                        const char *out);
+static void top_includes(const Tok *t, size_t n, unsigned char *pre);
 
 /* the macro a module's unit defines while it's compiled, so the header gives it the instances it uses: CMOD_UNIT_ and
  * the unit's file name, units/num_more.c's is CMOD_UNIT_num_more */
@@ -7901,6 +7902,20 @@ static Mod module_unit(const Mod *src, const char *path, char *mtext, size_t src
     lo.n--;
   }
   free(gx);
+  {
+    /* the file's own includes are the header's, read once (top_includes): the copy leaves them out */
+    size_t cnt = 0, q;
+    Tok *tk = lex(lo.p, lo.n, &cnt);
+    unsigned char *pre = calloc(cnt ? cnt : 1, 1);
+    if (!pre)
+      die("out of memory", NULL);
+    top_includes(tk, cnt, pre);
+    for (q = 0; q < cnt; q++)
+      if (pre[q])
+        blank_span(lo.p, tk[q].off, tk[q].off + tk[q].len);
+    free(pre);
+    free(tk);
+  }
   hit = strstr(lo.p, inc);
   if (hit) {
     bput(&ub, lo.p, (size_t)(hit - lo.p));
@@ -9256,11 +9271,22 @@ static char *instance_source(const Mod *m, const char *gdir, const char *out, si
   const char *src = src0 ? src0 : m->src;
   size_t srclen = src0 ? srclen0 : m->srclen;
   Tok *t = lex(src, srclen, &n);
+  unsigned char *pre = calloc(n ? n : 1, 1);
+  if (!pre)
+    die("out of memory", NULL);
+  /* the template's file's own includes are the header's, read once (top_includes) */
+  top_includes(t, n, pre);
   for (i = 0; i < n; i++) {
     const Tok *k = &t[i];
     const char *p, *e, *q = NULL, *qe = NULL;
     if (k->kind != T_PP)
       continue;
+    if (pre[i]) {
+      bput(&o, src + pos, k->off - pos);
+      put_newlines(&o, k->s, k->len);
+      pos = k->off + k->len;
+      continue;
+    }
     p = k->s + 1;
     e = k->s + k->len;
     while (p < e && (*p == ' ' || *p == '\t'))
@@ -9295,6 +9321,7 @@ static char *instance_source(const Mod *m, const char *gdir, const char *out, si
   }
   bput(&o, src + pos, srclen - pos);
   free(t);
+  free(pre);
   free(src0);
   *len = o.n;
   return o.p ? o.p : xstrdup("");
@@ -9374,10 +9401,81 @@ static void inst_cls_set(const Tok *t, size_t a, size_t e, int fn, const unsigne
 
 /* The instance's source as one copy: the statements of class keep (1: types, 2: code) are written, and the
  * others are left out, with the preprocessor lines and the gaps between statements kept in both. */
+/* A file's own includes, as opposed to the generic code it holds: the #include lines at the top of a text, before its
+ * first declaration, macro definition, or conditional (automod's own directives, #line and #pragma don't end it).
+ * They are the file's dependencies, outside the module system: the header includes each once per translation unit
+ * (put_include_once), and a generic's instances don't copy them. An #include among the declarations, after a macro that
+ * configures it (a trait's header, say), is part of the generic code, and each instance keeps it. pre[i] is 1 for each
+ * such top include; the hub's own header isn't one. */
+static void top_includes(const Tok *t, size_t n, unsigned char *pre) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    const Tok *k = &t[i];
+    const char *p, *e;
+    size_t wl = 0;
+    const char *w;
+    if (k->kind != T_PP)
+      return;
+    p = k->s + 1;
+    e = k->s + k->len;
+    while (p < e && (*p == ' ' || *p == '\t'))
+      p++;
+    if (e - p >= 7 && !memcmp(p, "include", 7)) {
+      const char *qs = memchr(p + 7, '"', (size_t)(e - p - 7));
+      const char *qe = qs ? memchr(qs + 1, '"', (size_t)(e - qs - 1)) : NULL;
+      const char *base = qs ? qs + 1 : NULL, *x;
+      if (qs && qe) {
+        for (x = qs + 1; x < qe; x++)
+          if (*x == '/')
+            base = x + 1;
+        if ((size_t)(qe - base) == strlen(g_hub) && !memcmp(base, g_hub, strlen(g_hub)))
+          continue;
+      }
+      pre[i] = 1;
+      continue;
+    }
+    if ((e - p >= 4 && !memcmp(p, "line", 4)) || (e - p >= 6 && !memcmp(p, "pragma", 6)))
+      continue;
+    w = pp_word(k, "define", &wl);
+    if (w && (wis(w, wl, g_mname) || wis(w, wl, g_iname) || wis(w, wl, "export") || wis(w, wl, "fileid") ||
+              wis(w, wl, g_tname) || wis(w, wl, "unprefixed") || wis(w, wl, g_sname)))
+      continue;
+    return;
+  }
+}
+
+/* An include the header writes for a file, once per translation unit: the same text from another module, or from
+ * another instance of a generic, is skipped where it was already read. */
+static void put_include_once(Buf *o, const char *text) {
+  uint64_t h = 1469598103934665603ULL;
+  const char *p = text;
+  /* the key is the include and the conditions around it, not the #line that says where it came from */
+  while (*p) {
+    const char *e = strchr(p, '\n');
+    size_t l = e ? (size_t)(e - p) : strlen(p);
+    if (!(l >= 5 && !memcmp(p, "#line", 5)))
+      h = fnv_add(h, p, l);
+    p += l + (e ? 1 : 0);
+  }
+  bfmt(o, "#ifndef CMOD_INC_%08lx\n#define CMOD_INC_%08lx\n", (unsigned long)(h & 0xffffffffUL),
+       (unsigned long)(h & 0xffffffffUL));
+  bputs(o, text);
+  if (!*text || text[strlen(text) - 1] != '\n')
+    bputc(o, '\n');
+  bputs(o, "#endif\n");
+}
+
 static void inst_emit(Buf *o, const Mod *m, Tok *t, size_t n, const unsigned char *mark,
-                      const unsigned char *cls, int keep, int local, const char *hdir) {
+                      const unsigned char *cls, const unsigned char *pre, int keep, int local, const char *hdir) {
   size_t i, pos = 0;
   for (i = 0; i < n; i++) {
+    /* the file's own includes are the header's, once per translation unit (top_includes) */
+    if (pre[i]) {
+      bput(o, m->src + pos, t[i].off - pos);
+      put_newlines(o, t[i].s, t[i].len);
+      pos = t[i].off + t[i].len;
+      continue;
+    }
     /* an instance with a local include of its own (a trait's header, say) is written whole as code: the
      * include's expansion defines functions that use the instance's own functions */
     if (local && keep == 1 && t[i].kind == T_PP) {
@@ -9449,9 +9547,11 @@ static void inst_paste(Buf *o, Buf *oc, const Mod *m, const char *hdir) {
   Tok *t = lex(m->src, m->srclen, &n);
   unsigned char *mark = calloc(n ? n : 1, 1);
   unsigned char *cls = calloc(n ? n : 1, 1);
+  unsigned char *pre = calloc(n ? n : 1, 1);
   int brc = 0, par = 0, brk = 0, fn = 0;
-  if (!mark || !cls)
+  if (!mark || !cls || !pre)
     die("out of memory", NULL);
+  top_includes(t, n, pre);
   for (i = 0; i < n; i++) {
     if (t[i].kind == T_PP)
       continue;
@@ -9490,7 +9590,7 @@ static void inst_paste(Buf *o, Buf *oc, const Mod *m, const char *hdir) {
     for (q = 0; q < n; q++) {
       const Tok *k = &t[q];
       const char *ps;
-      if (k->kind != T_PP)
+      if (k->kind != T_PP || pre[q])
         continue;
       ps = k->s + 1;
       while (ps < k->s + k->len && (*ps == ' ' || *ps == '\t'))
@@ -9506,11 +9606,12 @@ static void inst_paste(Buf *o, Buf *oc, const Mod *m, const char *hdir) {
       for (q = 0; q < n; q++)
         if (cls[q] == 1)
           ((unsigned char *)cls)[q] = 2;
-    inst_emit(o, m, t, n, mark, cls, 1, local, hdir);
-    inst_emit(oc, m, t, n, mark, cls, 2, 0, hdir);
+    inst_emit(o, m, t, n, mark, cls, pre, 1, local, hdir);
+    inst_emit(oc, m, t, n, mark, cls, pre, 2, 0, hdir);
   }
   free(mark);
   free(cls);
+  free(pre);
   free(t);
 }
 
@@ -9777,19 +9878,60 @@ static void build_module(const Mod *ms, size_t lo, size_t hi,
   for (f = lo; !inst && f < hi; f++)
     for (i = 0; i < ms[f].nexp; i++)
       bfmt(pub, "/* automod: exports %s */\n", ms[f].exp[i]);
-  for (f = lo; !inst && f < hi; f++)
+  /* the files' own includes, each once per translation unit; an include after a macro or a declaration is written
+   * where it is, since what it expands to can depend on them (see top_includes) */
+  for (f = lo; !inst && f < hi; f++) {
+    int top = 1;
     for (i = 0; i < ms[f].nit; i++) {
       char *t;
+      if (ms[f].it[i].kind == I_BODY || ms[f].it[i].kind == I_MACRO)
+        top = 0;
       if (ms[f].it[i].kind != I_INC)
         continue;
       t = hub_include(&ms[f], &ms[f].it[i], hdir);
       if (in_list(seen, ns, t))
         free(t);
       else {
-        bputs(pub, t);
+        if (top)
+          put_include_once(pub, t);
+        else
+          bputs(pub, t);
         PUSH(seen, ns, cs, t);
       }
     }
+  }
+  if (inst) {
+    /* an instance's file's own includes are the header's, once per translation unit, as a module's are */
+    size_t cnt = 0;
+    Tok *tk = lex(ms[lo].src, ms[lo].srclen, &cnt);
+    unsigned char *pre = calloc(cnt ? cnt : 1, 1);
+    if (!pre)
+      die("out of memory", NULL);
+    top_includes(tk, cnt, pre);
+    for (i = 0; i < cnt; i++)
+      if (pre[i]) {
+        const char *p = tk[i].s + 1, *e = tk[i].s + tk[i].len, *qs, *qe = NULL;
+        Buf d = {0};
+        while (p < e && (*p == ' ' || *p == '\t'))
+          p++;
+        qs = memchr(p, '"', (size_t)(e - p));
+        if (qs)
+          qe = memchr(qs + 1, '"', (size_t)(e - qs - 1));
+        if (qs && qe) {
+          char *name = xstrndup(qs + 1, (size_t)(qe - qs - 1)), *rel = inc_rel(&ms[lo], name, hdir);
+          bfmt(&d, "#include \"%s\"", rel);
+          bput(&d, qe + 1, (size_t)(e - (qe + 1)));
+          free(rel);
+          free(name);
+        } else
+          bput(&d, tk[i].s, tk[i].len);
+        bputc(&d, '\n');
+        put_include_once(pub, d.p);
+        free(d.p);
+      }
+    free(pre);
+    free(tk);
+  }
   for (f = lo; !inst && f < hi; f++)
     for (i = 0; i < ms[f].nit; i++)
       if (ms[f].it[i].kind == I_MACRO && !ms[f].it[i].priv) {
@@ -20290,6 +20432,10 @@ static int ta_analyze(const char *path, FILE *out, int ctypes) {
   return 0;
 }
 
+/* a unit of the types pass is analyzed with its error kept, not printed: the pass may type it again another way (the
+ * system preprocessor's text), and reports the error itself if that fails too */
+static int ta_keep_err;
+
 /* ta_run analyzes one preprocessed file, printing its rows to out, and frees what the run allocated */
 static int ta_run(const char *path, FILE *out, int ctypes) {
   int rc;
@@ -20299,7 +20445,7 @@ static int ta_run(const char *path, FILE *out, int ctypes) {
     rc = ta_analyze(path, out, ctypes);
   } else {
     rc = 2;
-    if (!ta_quiet)
+    if (!ta_quiet && !ta_keep_err)
       fprintf(stderr, "decls: %s\n", ta_err_msg);
   }
   ta_top_armed = 0;
@@ -20563,10 +20709,12 @@ static int run_unit_decls(const char *in, const char *out) {
   int rc;
   const char *base = strrchr(in, '/');
   ta_quiet = 1;
+  ta_keep_err = 1;
   ta_decl_rows = base ? strncmp(base + 1, "probe", 5) == 0 : strncmp(in, "probe", 5) == 0;
   rc = run_decls(in, out);
   ta_decl_rows = 1;
   ta_quiet = 0;
+  ta_keep_err = 0;
   if (rc != 0) {
     free(g_unit_err);
     g_unit_err = xstrdup(ta_last_error());
@@ -20574,12 +20722,19 @@ static int run_unit_decls(const char *in, const char *out) {
   return rc;
 }
 
-/* the source preprocessed, with the given folders for its includes: the analyzer reads preprocessed text */
+/* the source preprocessed, with the given folders for its includes: the analyzer reads preprocessed text. It's read
+ * under the build's -std (cflags, gnu11 by default), not the compiler's own default: a newer default makes the system
+ * headers declare what the build never sees, such as C23's nullptr_t. */
 static int preprocess_for_types(const char *src, const char *out, const char *inc1, const char *inc2) {
-  Buf cmd = {0};
-  const char *cc = getenv("AUTOMOD_CC");
+  Buf cmd = {0}, std = {0};
+  const char *cc = getenv("AUTOMOD_CC"), *f = g_cflags ? strstr(g_cflags, "-std=") : NULL;
   int rc;
-  bfmt(&cmd, "%s -E -x c -I%s -I%s %s %s > %s", cc ? cc : "cc", inc1, inc2, g_cppflags, src, out);
+  if (f && (f == g_cflags || f[-1] == ' ' || f[-1] == '\t'))
+    bput(&std, f, strcspn(f, " \t"));
+  else
+    bputs(&std, "-std=gnu11");
+  bfmt(&cmd, "%s -E -x c %s -I%s -I%s %s %s > %s", cc ? cc : "cc", std.p, inc1, inc2, g_cppflags, src, out);
+  free(std.p);
   rc = system(cmd.p);
   free(cmd.p);
   return rc == 0 ? 0 : -1;

@@ -90,7 +90,7 @@ just has no file dependencies, so each generated recipe checks its own inputs: i
 
 ## Generated sources
 
-The hub writes a copy of some files to `.automod/units/`, with the same name, and the build compiles the copy instead of the file. The copy has the same lines, so errors and debug info point at your file. A file is compiled from its copy when:
+The hub writes a copy of some files to `.automod/units/`, with the same name, and the build compiles the copy instead of the file. The copy has the same lines, so errors and debug info point at your file, and it leaves out the file's own top includes, which the header reads for it ([Includes](language.md#includes)). A file is compiled from its copy when:
 
 - it declares generic code, or belongs to a module that does;
 - it uses `auto`, `typeof`, or a GNU statement expression, which the copy writes out in C99;

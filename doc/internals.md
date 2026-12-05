@@ -55,6 +55,8 @@ The C preprocessor names the instances. For each generic, the header defines a m
 
 A file is read once, then split. Each generic function that doesn't use a generic type becomes a generic of its own, whose text is the file with everything else blanked, so a call of it makes that function and nothing more. A generic type collects the declarations that depend on it: the functions that use it with its parameters, and the types and macros it declares. The rest is the module's ordinary code, written to a copy in `.automod/units/` with the same line numbers, which is what the build compiles.
 
+The `#include` lines at the top of a file are its dependencies. Instances don't copy them: the header writes each one under a guard of its own, `CMOD_INC_<hash>`, in the module's section and in each instance's, so a translation unit reads it once however many of those it sees, and a unit leaves its own top includes to the header. An include among the declarations is part of the generic code, and each instance keeps it.
+
 A unit that uses instances of its own module's generics includes the header twice: at the top, where the instances' functions are declared, and again at its end, where they're defined, after the file's own types. When an instance's type holds one of the module's types by value, the header defines the module's types for that unit and the unit leaves its own out. The editor reads the source, not the unit, so there the header declares the instance's type and the generic's macro defines it at the generic type's own head, `struct option(T) {`, which must come after the types it holds. That one use takes the instances' definitions before its own and restores the plain macro (`#pragma push_macro`, `_Pragma("pop_macro")`).
 
 ### Dispatch
