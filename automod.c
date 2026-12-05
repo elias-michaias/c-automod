@@ -809,6 +809,12 @@ typedef struct {
   int tpriv;     /* a generic function's template, or its instance, that is private to its module */
   int own_types; /* a unit that uses an instance of its module's template: the header defines the module's types for
                   * it, ahead of the instance's, and the unit leaves its own out (unit_own_types) */
+  /* for an instance: its template's file id, head keyword, whether the head is typedef struct NAME(T) {...} NAME(T);,
+   * and parameters, which the editor's view of the template's file reads (ed_inject) */
+  char *tfid, *thead;
+  int ttd;
+  char **tpars;
+  size_t ntpars;
   char *tmacro; /* for an instance: the template's own macro, "#define vec(T) ..." */
   int aline; /* a template: the line of its module declaration, #define module vec, (T: type) */
   Op *ops; /* a template's dispatch ops, for its functions that take its type */
@@ -8613,6 +8619,11 @@ static void expand_templates(Mod **msp, size_t *np, size_t *cp, const char *gend
           im.towner = xstrdup(tmpl_owner(&ms[req[q].tmpl]));
           im.tfn = tmpl_is_fn(&ms[req[q].tmpl]);
           im.tpriv = ms[req[q].tmpl].tpriv;
+          im.tfid = ms[req[q].tmpl].fid ? xstrdup(ms[req[q].tmpl].fid) : NULL;
+          im.thead = ms[req[q].tmpl].tkind ? xstrdup(ms[req[q].tmpl].tkind) : NULL;
+          im.ttd = src_defines_typedef(ms[req[q].tmpl].src, ms[req[q].tmpl].srclen, ms[req[q].tmpl].modname);
+          im.tpars = ms[req[q].tmpl].par;
+          im.ntpars = ms[req[q].tmpl].npar;
           im.tmacro = gen_macro(&ms[req[q].tmpl]);
 
           im.aline = ms[req[q].tmpl].aline;
@@ -24261,6 +24272,179 @@ static void write_views(const Buf *full, const Mod *ms, size_t n, const char *vd
   free(it.v);
 }
 
+/* The editor's view of a template's own file, when the module's ordinary code uses an instance of the template whose
+ * type holds one of the module's own types by value (option(int) holds option.c's enum option_tag). The editor reads
+ * the file as written, with the header before the file's enum, so the header can't define the instance's type there.
+ * It declares it, and the template's macro defines it where the file first applies the template to its parameters,
+ * the head struct option(T) {...}, which comes after the types the template's type holds: that use takes the
+ * instance's definitions before its own, and puts the plain macro back (#pragma push_macro, _Pragma pop_macro). */
+typedef struct {
+  char *tmpl, *owner, *fid, *head;
+  int ttd;
+  char **pars;
+  size_t npars;
+  Buf defs;
+} EdInj;
+
+static void ed_cond(Buf *b, const char *owner, const char *fid) {
+  bfmt(b, "CMOD_EQ(CMOD_THIS, %s) && !defined(CMOD_IS_UNIT)", owner);
+  if (fid)
+    bfmt(b, " && CMOD_EQ(fileid, %s)", fid);
+}
+
+/* Whether the instance m's types are defined by its template's head in the editor's view (see EdInj): when they are,
+ * the header's types section for m starts the editor's branch, which declares the instance's types, and the caller
+ * ends it after the section's usual text. */
+static int ed_inject_take(EdInj **eds, size_t *neds, size_t *ceds, const Mod *ms, size_t n, const Mod *m, const Buf *pb,
+                          Buf *h) {
+  const char *p = pb->p ? pb->p : "", *mk, *bs, *be, *q;
+  size_t k, i, ls;
+  int needs = 0;
+  Buf one = {0}, cond = {0};
+  EdInj *e = NULL;
+  if (!m->is_inst || !m->ownuse || m->tfn || !m->towner || !m->tmpl || !m->thead ||
+      (strcmp(m->thead, "struct") && strcmp(m->thead, "union")))
+    return 0;
+  /* the declarations end where the definitions start: the instance's text (templates=inline), or the first of its
+   * types, each under its order guard (templates=source) */
+  mk = strstr(p, "/* automod: instance for");
+  q = strstr(p, "\n#if (!CMOD_EQ(");
+  if (q && (!mk || q < mk))
+    mk = q + 1;
+  if (!mk)
+    return 0;
+  ls = (size_t)(mk - p);
+  while (ls > 0 && p[ls - 1] != '\n')
+    ls--;
+  bs = p + ls;
+  be = p + pb->n;
+  for (q = bs; (q = strstr(q, "#ifdef __cplusplus")) != NULL; q++)
+    be = q;
+  /* only an instance whose types hold the module's own */
+  for (k = 0; k < n && !needs; k++) {
+    if (ms[k].is_inst || ms[k].npar || !ms[k].modname || strcmp(ms[k].modname, m->towner))
+      continue;
+    for (i = 0; i < ms[k].nit && !needs; i++) {
+      const Item *it = &ms[k].it[i];
+      if (it->kind != I_BODY || it->priv || !it->is_type)
+        continue;
+      needs = (it->def1 && text_mentions_bare(bs, (size_t)(be - bs), it->def1)) ||
+              (it->def2 && text_mentions_bare(bs, (size_t)(be - bs), it->def2));
+    }
+  }
+  if (!needs)
+    return 0;
+  /* the definitions on one line, for the macro: comments and #line go, and any other directive keeps the old way */
+  for (q = bs; q < be;) {
+    const char *l = q;
+    while (l < be && (*l == ' ' || *l == '\t'))
+      l++;
+    if (l < be && *l == '#') {
+      static const char *const ok[] = {"#line", "#if (!CMOD_EQ(", "#define AUTOMOD_OK_", "#endif"};
+      size_t d;
+      for (d = 0; d < sizeof ok / sizeof *ok; d++)
+        if ((size_t)(be - l) >= strlen(ok[d]) && !memcmp(l, ok[d], strlen(ok[d])))
+          break;
+      if (d == sizeof ok / sizeof *ok) {
+        free(one.p);
+        return 0;
+      }
+      while (q < be && *q != '\n')
+        q++;
+      continue;
+    }
+    while (q < be && *q != '\n') {
+      if (*q == '/' && q + 1 < be && q[1] == '/') {
+        while (q < be && *q != '\n')
+          q++;
+        break;
+      }
+      if (*q == '/' && q + 1 < be && q[1] == '*') {
+        q += 2;
+        while (q + 1 < be && !(q[0] == '*' && q[1] == '/'))
+          q++;
+        q += 2;
+        bputc(&one, ' ');
+        continue;
+      }
+      if (*q == '"' || *q == '\'') {
+        char c = *q;
+        bputc(&one, *q++);
+        while (q < be && *q != c && *q != '\n') {
+          if (*q == '\\' && q + 1 < be)
+            bputc(&one, *q++);
+          bputc(&one, *q++);
+        }
+        if (q < be && *q == c)
+          bputc(&one, *q++);
+        continue;
+      }
+      bputc(&one, *q == '\r' || *q == '\t' ? ' ' : *q);
+      q++;
+    }
+    if (q < be)
+      q++;
+    bputc(&one, ' ');
+  }
+  for (k = 0; k < *neds; k++)
+    if (!strcmp((*eds)[k].tmpl, m->tmpl))
+      e = &(*eds)[k];
+  if (!e) {
+    EdInj x;
+    memset(&x, 0, sizeof x);
+    x.tmpl = m->tmpl;
+    x.owner = m->towner;
+    x.fid = m->tfid;
+    x.head = m->thead;
+    x.ttd = m->ttd;
+    x.pars = m->tpars;
+    x.npars = m->ntpars;
+    PUSH(*eds, *neds, *ceds, x);
+    e = &(*eds)[*neds - 1];
+  }
+  bput(&e->defs, one.p ? one.p : "", one.n);
+  free(one.p);
+  ed_cond(&cond, m->towner, m->tfid);
+  bfmt(h, "#if %s\n", cond.p);
+  bput(h, p, ls);
+  bputs(h, "#ifdef __cplusplus\n}\n#endif\n#else\n");
+  free(cond.p);
+  return 1;
+}
+
+/* the template macros that define the instances' types at the template's head, in the editor's view (see EdInj) */
+static void ed_inject_emit(Buf *h, EdInj *eds, size_t neds) {
+  size_t k, a;
+  if (!neds)
+    return;
+  bputs(h, "#ifndef CMOD_ED_IS\n#define CMOD_ED_CAT(a, b) CMOD_ED_CAT_(a, b)\n#define CMOD_ED_CAT_(a, b) a##b\n"
+           "#define CMOD_ED_SECOND(a, b, ...) b\n#define CMOD_ED_IS(...) CMOD_ED_SECOND(__VA_ARGS__, 0, ~)\n#endif\n");
+  for (k = 0; k < neds; k++) {
+    const EdInj *e = &eds[k];
+    Buf cond = {0};
+    ed_cond(&cond, e->owner, e->fid);
+    bfmt(h, "#if %s\n#pragma push_macro(\"%s\")\n#undef %s\n#define CMOD_ED_PAR_%s", cond.p, e->tmpl, e->tmpl, e->tmpl);
+    for (a = 0; a < e->npars; a++)
+      bfmt(h, "_%s", e->pars[a]);
+    bfmt(h, " ~, 1\n#define CMOD_ED_SEL_%s_0\n#define CMOD_ED_SEL_%s_1 CMOD_ED_TAG_%s *CMOD_ED_PTR_%s; ", e->tmpl, e->tmpl,
+         e->tmpl, e->tmpl);
+    bput(h, e->defs.p ? e->defs.p : "", e->defs.n);
+    bfmt(h, "_Pragma(\"pop_macro(\\\"%s\\\")\") %s%s\n#define %s(", e->tmpl, e->ttd ? "typedef " : "", e->head, e->tmpl);
+    for (a = 0; a < e->npars; a++)
+      bfmt(h, "%sA%lu", a ? ", " : "", (unsigned long)a + 1);
+    bfmt(h, ") CMOD_ED_CAT(CMOD_ED_SEL_%s_, CMOD_ED_IS(CMOD_ED_PAR_%s", e->tmpl, e->tmpl);
+    for (a = 0; a < e->npars; a++)
+      bfmt(h, "##_##A%lu", (unsigned long)a + 1);
+    bfmt(h, ")) %s", e->tmpl);
+    for (a = 0; a < e->npars; a++)
+      bfmt(h, "##_##A%lu", (unsigned long)a + 1);
+    bputs(h, "\n#endif\n");
+    free(cond.p);
+    free(e->defs.p);
+  }
+  free(eds);
+}
+
 static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   Buf h = {0};
   if (g_infer == 1) {
@@ -24281,6 +24465,9 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   char *dir = xstrdup(autodir);
   const char *central = out; /* the header the user includes: with views, the full header is one level down */
   char *vdir = NULL, *vfull = NULL;
+  EdInj *eds = NULL;
+  size_t neds = 0, ceds = 0;
+  int ed = 0;
   size_t first, lo, hi, i, k, p;
   if (g_views && !g_lsp && g_infer == 0) {
     vdir = join(autodir, "views");
@@ -24306,7 +24493,9 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
     die("out of memory", NULL);
   for (i = 0; i < n; i++)
     for (k = i + 1; k < n; k++)
-      if (ms[i].fid && ms[k].fid && !strcmp(ms[i].fid, ms[k].fid)) {
+      if (ms[i].fid && ms[k].fid && !strcmp(ms[i].fid, ms[k].fid) && !ms[i].npar && !ms[k].npar && !ms[i].is_inst &&
+          !ms[k].is_inst) {
+        /* a template's file splits into the module and the template, which keep its id; its instances are named */
         fprintf(stderr, "automod: fileid '%s' is used by both %s and %s\n",
                 ms[i].fid, ms[i].path, ms[k].path);
         automod_bail();
@@ -24541,6 +24730,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
         type_excl(&gate, ms, n, GL[g]);
         bfmt(&h, "#if %s\n#ifndef CMOD_PUB_%s\n#define CMOD_PUB_%s\n", gate.p, M, M);
         free(gate.p);
+        ed = ed_inject_take(&eds, &neds, &ceds, ms, n, &ms[GL[g]], &PB[g], &h);
         if (g_fragments == FRAG_ON) {
           bfmt(&h, "#include \"%s/mods/%s.h\"\n", frel, M);
           bfmt(&frag, "/* automod: fragment of %s, generated: do not edit */\n", g_hub);
@@ -24560,6 +24750,8 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
           }
           mh[GL[g]] = fnv_add(CMOD_FNV_BASIS, PB[g].p, PB[g].n);
         }
+        if (ed)
+          bputs(&h, "#endif\n");
         bputs(&h, "#endif\n#endif\n");
         free(sp.p);
         free(fp.p);
@@ -24639,6 +24831,7 @@ static void run_hub(Mod *ms, size_t n, const char *out, const char *autodir) {
   /* a functor's own file reads its parameters' names from the header (see emit_param_names) */
   for (k = 0; k < g_nfs; k++)
     emit_param_names(&h, g_fshadow[k], ms, n);
+  ed_inject_emit(&h, eds, neds);
   if (g_nvendor)
     bputs(&h, "#undef package\n");
   bfmt(&h,

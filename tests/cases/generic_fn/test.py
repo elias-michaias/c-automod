@@ -174,4 +174,19 @@ def run(p):
         o.hub('option.c', 'option_more.c', 'main.c')
         got = build(o, '-std=c99', 'own types')
         o.check(got == '3 5 2', f'unity={unity} templates={templates}: the program should print 3 5 2, got {got!r}')
+        # the editor reads option.c as written: option(int) is complete where option_check uses it, though the header
+        # comes before the file's enum (the template's head defines it)
+        o.cc('-std=c99', '-pedantic', *FLAGS, '-fsyntax-only', 'option.c')
     p.note('a module uses its template with a concrete type, though the template holds the module\'s enum')
+    # with a fileid on the template's file, the module's other files read its types in the editor too
+    o.write('option.c', o.read('option.c').replace('#define module option\n', '#define module option\n#define fileid option_c\n'))
+    o.write('option_more.c', o.read('option_more.c').replace('struct option_pair { int n; };\n', ''))
+    o.write('option_more.c', o.read('option_more.c').replace('struct option_pair p = {1}; ', '').replace('+ p.n', '+ 1'))
+    fresh(o)
+    o.write('automod.conf', 'out=mod.h\nbuild=json\n')
+    o.hub('option.c', 'option_more.c', 'main.c')
+    got = build(o, '-std=c99', 'own types, fileid')
+    o.check(got == '3 5 2', f'fileid: the program should print 3 5 2, got {got!r}')
+    for f in ['option.c', 'option_more.c', 'main.c']:
+        o.cc('-std=c99', '-pedantic', *FLAGS, '-fsyntax-only', f)
+    p.note('each file of the module reads as C in the editor, with option.c\'s fileid')
