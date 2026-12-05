@@ -1,6 +1,6 @@
 # Building
 
-`automod hub` writes `mod.h` and the build files, and your build compiles the module files. Each module file includes `mod.h`, and nothing else from automod is needed:
+`automod hub` writes `mod.h` and the build files, and your build compiles what the build files list. For a small project of plain modules, that's just the module files:
 
 ```sh
 automod hub vec.c app.c main.c
@@ -8,7 +8,7 @@ cc -std=gnu11 -Wall -Wextra -I. -c app.c main.c
 cc -o app app.o main.o
 ```
 
-Compile the module files only. A template's or signature's file isn't a program. Its code goes into `mod.h`, so there's nothing to compile for it. (With `templates=source`, the instances are files in `gen/`, and you do compile those; see [Layout](config.md#layout).)
+Some files are compiled from a generated copy instead, and some have nothing to compile; [Generated sources](#generated-sources) says which. The build files below always name the right source, so use one of them, or read `.automod/automod.json`, rather than keep the list by hand.
 
 ## Build tools
 
@@ -88,6 +88,20 @@ just has no file dependencies, so each generated recipe checks its own inputs: i
 
 `.automod/automod.json` lists each object with `output`, `source`, `inputs`, and `order_only`, plus `unity_objects` and `header`. The paths are relative to the file. `order_only` inputs must exist but don't trigger a rebuild. A tool that reads the file needs to treat them that way.
 
+## Generated sources
+
+The hub writes a copy of some files to `.automod/units/`, with the same name, and the build compiles the copy instead of the file. The copy has the same lines, so errors and debug info point at your file. A file is compiled from its copy when:
+
+- it declares generic code, or belongs to a module that does;
+- it uses `auto`, `typeof`, or a GNU statement expression, which the copy writes out in C99;
+- its module is `#define unprefixed`, so the copy has the prefixed names.
+
+Some files have no code of their own to compile: a file with only generic code (its instances are generated where they're used), a functor (generated for each application), and a signature. With `templates=source`, each instance is a file of its own under `.automod/gen/` (see [Layout](config.md#layout)).
+
+### The monomorphized build
+
+With `monomorphize=on`, the default, the hub writes a second set of build files under `.automod/mono/`, beside its own copies of the sources, in which every dispatch call (`vec_push_(&v, x)`) is a direct call to its instance. That build is strict C99 with no `_Generic` or GCC builtins, whatever `dispatch` is set to. Use `.automod/mono/deps.mk` (or the other formats there) in place of `.automod/deps.mk` to build it. Your sources and `mod.h` keep the dispatch calls, so the editor still reads them. `monomorphize=off` skips it.
+
 ## Rebuilds after an edit
 
 A rebuild recompiles the objects that depend on what changed. Two kinds of change matter:
@@ -108,9 +122,7 @@ The cost of a rebuild is the cost of the objects it recompiles. Compile times fo
 
 ## Stamps
 
-A module's object depends on the signature of each module it imports or sees. A file that imports a template sees every instance of it, and a file that imports a vendored package sees every module of it. Naming each of those would make `.automod/deps.mk` grow as files times instances, so the hub names a stamp instead: `stamps/<template>.stamp`, or `stamps/package-<NAME>.stamp` for a package. A stamp holds a hash of its members' names and signatures, and the hub writes it only when that hash changes. An object rebuilds when a stamp changes, which is when one of the members changes, so it rebuilds exactly when it would have with one dependency per member.
-
-A file that sees only some of a template's instances still names those instances' signatures. A stamp is used only when a file sees all of its members. A stamp that no build file names is removed on the next run.
+A file that imports a module with generic code sees every instance of it, and a file that imports a vendored package sees every module of it. Naming each of those as a dependency would make the build files grow as files times instances, so the build names one stamp per generic, `.automod/stamps/<name>.stamp`, or per package, `stamps/package-<NAME>.stamp`, instead. A stamp changes exactly when one of its members' public declarations does, so an object rebuilds exactly when it would with one dependency per member.
 
 ## Unity builds
 
@@ -124,4 +136,4 @@ Before you turn it on:
 - **Per-file compile flags don't apply.** Every file in a group uses the group's flags. A file that needs its own `-D` or `-I` belongs in `unity_exclude`.
 - **Link the groups, not the module objects.** A function defined in both would be a duplicate. Use `$(AUTOMOD_UNITY)` with make, or `automod_unity` with ninja.
 - **A failing file fails its group.** The group's object isn't produced until the error is fixed, so anything that links it waits.
-- **A group's header differs.** With `unity=on`, the header leaves a module's types out of the group that contains the module's own file, since that file defines them. A file compiled on its own still gets them from the header.
+

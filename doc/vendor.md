@@ -7,15 +7,13 @@ There are two ways to change the names, and you pick one per package with `vendo
 - **Module prefixing**, `names=modules`. The package's modules get your prefix, and its internal names stay as they are. It's enough when the collisions are between modules.
 - **Source renaming**, `names=all`, the default. The renamer changes every name the package declares that it can safely change, including types, macros, tags, and internal helpers. It's what lets you use packages whose internal names would collide with yours, such as most single-file C libraries.
 
-Both are in use. The renamer has been run on real libraries, including stb, sqlite, miniaudio, raylib, lua, libuv, libpng, PCRE2, SDL, and FreeType, and [Libraries it's been run on](#libraries-its-been-run-on) lists each one and how far it got.
-
-The rest of this page explains both, then what the renamer does, then the details.
+The renamer has been run on real libraries, including stb, sqlite, miniaudio, raylib, lua, libuv, libpng, PCRE2, SDL, and FreeType; [Libraries it's been run on](#libraries-its-been-run-on) lists each one and how far it got.
 
 ## Two approaches
 
 ### 1. Module prefixing (`names=modules`)
 
-In automod, a package is a set of modules, and each module's names start with the module's name: `vec` declares `vec_push`, `vec_total`, and so on. Module prefixing gives the package's modules your prefix, so `vec` becomes `lib_vec` and `vec_push` becomes `lib_vec_push`. Everything the package declares that isn't part of a module keeps its spelling:
+Module prefixing gives the package's modules your prefix, along with each name that starts with a module's name, so `vec` becomes `lib_vec` and `vec_push` becomes `lib_vec_push`. Every other name the package declares keeps its spelling:
 
 ```
 out=mod.h
@@ -23,7 +21,7 @@ vendor.lib=./vendor/foo
 vendor.lib.names=modules
 ```
 
-This often works. If the package's public API is its modules, and your project's names don't start with the package's module names, nothing collides, and the copies keep the package's internal names, which can be easier to read and to match against its documentation. It doesn't rename anything outside the modules, so it works for a package without changing its helpers.
+This is enough when the package's public API is named after its modules and nothing else collides, and the copies then keep the package's internal names, which match its documentation.
 
 It stops working when the collisions are not between modules. A package's internal helper, such as a function named `twice` in a file that isn't a module, or a typedef, macro, or tag named like one of yours, keeps its spelling, so it can clash with your code. The compiler reports those clashes, and the fix is to rename your own code or to use the next approach.
 
@@ -84,7 +82,7 @@ vendor.my_vec=./vendor/foo
 
 A package folder can also be a project of its own: with an `automod.conf` in it, it writes its own `mod.h` beside its files, so its files compile in the editor as they are. The copies leave that generated header out.
 
-`vendor.PREFIX=DIR` names a package by its prefix, and the value is the package's folder. Each prefix is a key of its own, so a project can have several packages, and each one's prefix must be unique. Two prefixes that are equal, or where one is the other followed by `_`, are refused, since they'd name the same things. A line in the old `vendor=DIR as PREFIX` form is refused with the new form.
+`vendor.PREFIX=DIR` names a package by its prefix, and the value is the package's folder. Each prefix is a key of its own, so a project can have several packages, and each one's prefix must be unique. Two prefixes that are equal, or where one is the other followed by `_`, are refused, since they'd name the same things.
 
 Run `automod hub` with your project's files, as usual. The hub renames the package's `.c` and `.h` files with the prefix into `.automod/vendor/PREFIX/`, and compiles them with your project. Your code uses the prefixed names:
 
@@ -147,10 +145,10 @@ With `vendor.PREFIX.names=modules`, the package's copies rename its modules and 
 
 - A module's name is prefixed, and so is each name the module declares that starts with the module's name followed by `_`, such as `vec` and `vec_push`. Those names are the module's API, renamed as in the default mode: `lib_vec` and `lib_vec_push`.
 - Every other name the package declares keeps its spelling: a plain function such as `twice`, a helper with another prefix, a typedef, a macro, or a tag. Your project calls `twice` directly.
-- A template's parameters, such as `T` in `vec, (T: type)`, aren't symbols, so they keep their spelling.
+- A generic's type parameters, such as `T` in `struct vec(T)`, aren't symbols, so they keep their spelling.
 - The rename map lists only the names that changed, so the internal names appear in no map.
 
-A plain module may declare internal names. A template can't: each instance would declare them again, so an internal name in a template must be private (`// -- private`), or the hub refuses it with the name and the module.
+A module may declare internal names, but generic code can't: each instance would declare them again, so an internal name in generic code must be private (`// -- private`), or the hub refuses it with the name and the module.
 
 Internal names aren't prefixed, so they can clash with your own names, such as two functions called `twice`. The compiler reports the clash. Rename your own names, or use `all` for the package.
 
@@ -172,7 +170,6 @@ The hub also refuses a file of your own that's in the copy folder and isn't a co
 - **Packages that use `main`.** A module named `main` is refused, since `main` is a program's entry point. A library has no `main`.
 - **Names the renamer can't see.** A name the package gets from a header that isn't in the folder, or from a macro defined outside it, is left as it is.
 - **Alternative platform backends in one folder.** A folder can hold several backends that are never compiled together. A backend can use a system name that another backend defines, and then renaming breaks it. Raylib is an example: its GLFW sources define `GLXContext`, and its RGFW backend uses the system's. If package renaming isn't working, rename with your system's preprocessor, adding the flags of each build configuration: `automod rename --cpp=cc --cpp-flags=STRING --cpp-flags=STRING ...`, where each `--cpp-flags` is one configuration. The vendor path doesn't take these options yet, so rename the package with them and vendor the result.
-- **Real libraries.** Which libraries the renamer has been run on, and how far each got, is in [Libraries it's been run on](#libraries-its-been-run-on). Alternative backends and some split releases still need a hand.
 
 The renamer itself, `automod rename`, is documented in [config.md](config.md#commands). The tests are `tests/cases/rename`, which checks the renamer against clang's AST, and `tests/cases/vendor`, which checks the hub and the copies, and `tests/lsp/test_vendor.py`, which checks the editor's view of them. The times are in [performance.md](performance.md#vendored-packages).
 

@@ -34,16 +34,14 @@ A project whose build fails writes no header, so its files show `mod.h` not foun
 
 ## What the editor shows
 
-**Live headers.** Every change regenerates the header from the open buffers. Templates are included: an edit to a template updates its instances as you type.
+**Live headers.** Every change regenerates the header from the open buffers, generic code included: an edit to a generic function or type updates its instances as you type.
 
 **Go-to-definition.** The server answers for every top-level name it generates: functions, types, typedefs, macros, and globals. That includes:
 
-- declarations in plain modules,
-- template instances (`vec_push_int` goes to the template's `vec_push`),
-- functor instances (`IntSet_insert` goes to the functor's `Set_insert`, and an alias such as `#define IntSet Set(IntOrd)` goes to its own line),
-- names of a module that satisfies a signature (`IntOrd_compare` goes to the module that defines it),
-- a template's operation, called with its types (`vec_push(int)` goes to the template's `vec_push`), and its dispatch symbol (`vec_push_` goes there too),
-- the macros a template generates: the template's name (`vec(int)` goes to the template's head, `struct vec(T)`, in the module's file), a constructor's macro (`vec_new(int)` goes to `vec_new(T)(void)`), and a function's own curried macro (`option_map(int, float)` goes to `option(U) option_map(T, U)(...)`), and
+- declarations in modules,
+- generic code, however it's named: an instance (`max_of_int`, `vec_push_int`), a call with types (`max_of(int)`, `vec(int)`, `option_map(int, float)`), or a dispatch symbol (`vec_push_`) goes to the generic's definition,
+- functor instances (`IntSet_insert` goes to the functor's `insert`, and an alias such as `#define IntSet Set(IntOrd)` goes to its own line),
+- names of a module that satisfies a signature (`IntOrd_compare` goes to the module that defines it), and
 - `fileid` modules.
 
 Fields and local variables are clangd's, not automod's.
@@ -56,12 +54,13 @@ Fields and local variables are clangd's, not automod's.
 
 Diagnostics come from the same build that writes the header, so they update on every change and clear when the error is fixed. A project stops at its first error, so each project shows one error at a time. Fix it, and the next one appears.
 
-## Writing templates and functors for the editor
+## Writing generic code and functors for the editor
 
 clangd reads each file on its own, so a file has to be readable without the build's settings.
 
-- **Declare the template by its head**, `struct vec(T) {...}`, inside the module `vec`, as every template does. The header defines the head's macro, so an editor reads the file as C.
-- **Give a template's parameters a default in a private region**, as `vec` does with `#define T int`. Every instance replaces it, so the default is only for the editor. A private default can also describe any struct or union with the fields a function needs, such as `x` and `y`.
+- **Give each type parameter a placeholder in a private region**, such as `typedef int T;` or `#define T int`. No instance includes it, so it's only for the editor. A placeholder can be any type with what the code needs, such as a struct with the fields a function reads.
+- **In a file that declares generic code, `vec(T)` and `max_of(T)` are the file's own placeholders,** while `vec(int)` and `max_of(double)` are the real instances, so ordinary code in the same file, and static assertions about the instances, read correctly.
+- **The module's other files read the declaring file's types by value** when it has a [`fileid`](language.md#using-types-across-files-of-one-module).
 - **A functor's parameter names are declared for its own file.** The body of `Set` reads `O_t` and `O_compare` with no placeholders.
 
 ## Limits
@@ -73,8 +72,8 @@ clangd reads each file on its own, so a file has to be readable without the buil
 ## Troubleshooting
 
 - **Definition goes into `mod.h`.** Check that both servers are attached to the buffer, and that your editor asks clangd first and automod's server for names it knows. Restart clangd. If the answer is wrong with automod turned off, the problem is clangd's.
-- **`mod.h` isn't updating.** Look at the server's log. `header generation failed` means the build stopped, usually at a typedef or ownership error printed just before it.
-- **A declaration is missing from `mod.h`.** Check that it isn't in a `// -- private` region, that a macro it uses is expanded (use `--cpp=cc` for system macros), and whether it's a type used by value across files of one module (see [Ownership](language.md#using-types-across-files-of-one-module)).
+- **`mod.h` isn't updating.** Look at the server's log. `header generation failed` means the build stopped, at the error printed just before it.
+- **A declaration is missing from `mod.h`.** Check that it isn't in a `// -- private` region, that a macro it uses is expanded (use `--cpp=cc` for system macros), and whether it's a type used by value across files of one module (see [Using types across files of one module](language.md#using-types-across-files-of-one-module)).
 - **`mod.h` not found.** The project's build is failing. Run `automod hub` in its folder for the message.
 - **`mod.h` not found, after the header was written.** clangd keeps a missing include for a file that was open before its header existed, and restarting clangd fixes it. Editing the file, or reopening it, also clears it.
 

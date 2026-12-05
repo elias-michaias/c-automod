@@ -11,7 +11,7 @@ Measured with `bench/lsp.py` on the plain test projects, with each edit an unsav
 | 50 | 0.6 ms | 13 ms | 12 ms | 0.2 ms |
 | 200 | 0.6 ms | 52 ms | 51 ms | 0.8 ms |
 
-Each edit regenerates the whole header, so the edit time follows the header's size. The server is the generator's own binary: about 940 KiB on Linux x86-64 with `-O2`, most of it the analyzer's table of clang's builtin declarations, and only against the C library. `make BUILTINS=0` leaves the table out, for a binary of about 475 KiB. The analyzer then can't type a call to a builtin that only the table declares, so a body with such a call is skipped, and a dispatch symbol whose caller has one is refused. A project with dispatch on and a function with its own type argument runs the types pass, a second build that calls the system preprocessor on each caller file, so its edits are slower than with dispatch off.
+Each edit regenerates the whole header, so the edit time follows the header's size. The server is the generator's own binary: about 940 KiB on Linux x86-64 with `-O2`, most of it the analyzer's table of clang's builtin declarations, and only against the C library. `make BUILTINS=0` leaves the table out, for a binary of about 475 KiB. The analyzer then can't type a call to a builtin that only the table declares, so a body with such a call is skipped, and a dispatch symbol whose caller has one is refused. A project whose generic code runs the types pass (with dispatch on, or the default monomorphized build) types its callers on each edit too, so its edits are slower; see [The types pass](internals.md#the-types-pass).
 
 ## The hub
 
@@ -20,18 +20,18 @@ Each edit regenerates the whole header, so the edit time follows the header's si
 | scenario | inline: hub / compile | source: hub / compile |
 |---|---|---|
 | plain modules (200) | 51 ms / 1.3 s | |
-| templates (200 instances) | 18 ms / 0.13 s | 21 ms / 0.77 s |
+| generic types (200 instances) | 18 ms / 0.13 s | 21 ms / 0.77 s |
 | functors (200 applications) | 59 ms / 2.3 s | 62 ms / 3.1 s |
 | dispatch (200 instances) | 27 ms / 0.39 s | 28 ms / 1.1 s |
 | signatures (200 modules) | 11 ms / 0.53 s | |
 
-Compile time per instance is 0.7 ms inline and 3.8 ms as a separate file, for templates. Functors take about 11 ms per application inline. Source mode compiles each instance in its own process, so most of its extra compile time is process startup.
+Compile time per instance of a generic type is 0.7 ms inline and 3.8 ms as a separate file. Functors take about 11 ms per application inline. Source mode compiles each instance in its own process, so most of its extra compile time is process startup.
 
-The hub's time grows faster than linearly in the number of functor applications, since a file that imports a template sees every instance of it, so the work is files times instances. Stamps keep `deps.mk` small (see [build.md](build.md#stamps)). On the functor project, the hub takes 60, 199, and 750 ms at 200, 400, and 800 applications, where it took 78, 258, and 977 ms before stamps, and peak memory is 13, 27, and 65 MiB, where it was 25, 75, and 255 MiB. The rest of the growth is the work of finding what each file sees.
+The hub's time grows faster than linearly in the number of functor applications, since a file that imports a functor sees every instance of it, so the work is files times instances. Stamps keep `deps.mk` small (see [build.md](build.md#stamps)). On the functor project, the hub takes 60, 199, and 750 ms at 200, 400, and 800 applications, where it took 78, 258, and 977 ms before stamps, and peak memory is 13, 27, and 65 MiB, where it was 25, 75, and 255 MiB. The rest of the growth is the work of finding what each file sees.
 
 ## Vendored packages
 
-`bench/rename.py` builds a package of N files, one module per file, with a template that every file instantiates, and times the vendor path. Measured on the same machine as the rest of this page, median of three runs:
+`bench/rename.py` builds a package of N files, one module per file, with a generic type that every file instantiates, and times the vendor path. Measured on the same machine as the rest of this page, median of three runs:
 
 | files | lines | `automod rename` | hub on the copies | hub with `vendor.PREFIX=DIR` | vendor cost |
 |---|---|---|---|---|---|
@@ -40,7 +40,7 @@ The hub's time grows faster than linearly in the number of functor applications,
 | 500 | 7,991 | 70 ms | 236 ms | 303 ms | 67 ms |
 | 1000 | 15,991 | 150 ms | 969 ms | 1,101 ms | 131 ms |
 
-The renamer is linear: about 0.15 ms per file. The vendor cost is the renamer plus writing the copies. The hub on the copies is the same work as a project that doesn't vendor, and it's where the time is at large sizes. Each file imports the template, so it sees all of its instances. Its build file names the template's stamp, not each instance, so for the same 1000 modules as a plain project `deps.mk` is 85 KB, where it was 24 MB before stamps. Most of the hub's remaining time is in working out what each file sees, since each one sees all 1000 instances.
+The renamer is linear: about 0.15 ms per file. The vendor cost is the renamer plus writing the copies. The hub on the copies is the same work as a project that doesn't vendor, and it's where the time is at large sizes. Each file imports the generic type, so it sees all of its instances. Its build file names the type's stamp, not each instance, so for the same 1000 modules as a plain project `deps.mk` is 85 KB, where it was 24 MB before stamps. Most of the hub's remaining time is in working out what each file sees, since each one sees all 1000 instances.
 
 Run `python3 bench/rename.py --files 50,200,500,1000` to reproduce. `bench/results/vendor.json` has the raw numbers.
 
@@ -72,8 +72,8 @@ These are the sweep over unit sizes, at 200 modules, six jobs, and the median of
 | functors, source | 403 | 3.06 | 1.61 | 1.33 | **1.24** | 1.24 | 5.32 |
 | plain, inline | 200 | 1.34 | 0.96 | 0.96 | 0.94 | **0.89** | 4.07 |
 | signatures, inline | 201 | 0.54 | 0.16 | 0.11 | 0.08 | **0.06** | 0.18 |
-| templates, inline | 21 | 0.14 | **0.08** | 0.12 | 0.22 | 0.26 | 0.27 |
-| templates, source | 21 | 0.77 | 0.35 | **0.27** | 0.27 | 0.38 | 1.02 |
+| generic types, inline | 21 | 0.14 | **0.08** | 0.12 | 0.22 | 0.26 | 0.27 |
+| generic types, source | 21 | 0.77 | 0.35 | **0.27** | 0.27 | 0.38 | 1.02 |
 
 **`-O2`**
 
@@ -85,8 +85,8 @@ These are the sweep over unit sizes, at 200 modules, six jobs, and the median of
 | functors, source | 403 | 3.37 | 1.88 | 1.57 | **1.49** | 1.58 | 6.82 |
 | plain, inline | 200 | 2.33 | **2.04** | 2.13 | 2.16 | 2.04 | 9.43 |
 | signatures, inline | 201 | 0.63 | 0.25 | 0.19 | 0.16 | **0.14** | 0.55 |
-| templates, inline | 21 | 0.13 | **0.07** | 0.11 | 0.19 | 0.23 | 0.24 |
-| templates, source | 21 | 0.89 | **0.44** | 0.38 | 0.35 | 0.63 | 1.31 |
+| generic types, inline | 21 | 0.13 | **0.07** | 0.11 | 0.19 | 0.23 | 0.24 |
+| generic types, source | 21 | 0.89 | **0.44** | 0.38 | 0.35 | 0.63 | 1.31 |
 
 What the tables say:
 

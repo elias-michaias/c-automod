@@ -4,7 +4,7 @@
 #include <stdlib.h>
 
 // -- private
-typedef int T;   /* for the editor only: every instance replaces T */
+typedef int T;   /* for the editor only */
 
 struct vec(T) { T *items; int len, cap; };
 
