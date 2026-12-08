@@ -22,10 +22,49 @@ Some files are compiled from a generated copy instead, and some have nothing to 
 | `meson` | `.automod/meson/meson.build` | Meson, through `subdir` |
 | `just` | `.automod/automod.just` | just, through `import` |
 | `json` | `.automod/automod.json` | any other tool, or a script that writes its own rules |
+| `xmake` | `.automod/xmake/rules/automod.lua` | xmake, through a package's `rules/` folder |
 
 Automod writes and removes these files on each run. A format you leave out is removed on the next run. The Meson file is never replaced if you wrote it yourself, and the run stops before it writes anything.
 
-Tested with GNU make, ninja, CMake, Meson 1.11, and just 1.59.
+Tested with GNU make, ninja, CMake, Meson 1.11, just 1.59, and xmake 3.1.
+
+### xmake
+
+The `xmake` format writes an xmake rule for a target whose sources are automod modules. The rule runs the hub before the target's sources compile, so `xmake`, `xmake build`, and `xmake install` always build what the sources say, and it compiles the objects the hub's own build file names. It ships in a package's `rules/` folder, so a package that is automod code gives its users `add_rules("@automod/automod")`:
+
+```lua
+add_repositories("local-repo " .. path.join(os.scriptdir(), "repo"))
+add_requires("automod")
+
+target("app")
+    set_kind("binary")
+    add_packages("automod")
+    add_rules("@automod/automod")
+    add_files("*.c")
+```
+
+with the package at `repo/packages/a/automod/`: its `xmake.lua` is a header-only package that installs its `rules/` folder, and `rules/automod.lua` is what `build=xmake` writes there:
+
+```lua
+package("automod")
+    set_kind("library", {headeronly = true})
+
+    on_install(function (package)
+        os.cp(path.join(package:scriptdir(), "rules"), package:installdir())
+        os.cp(path.join(package:scriptdir(), "xmake.lua"), package:installdir())
+    end)
+```
+
+The target's own sources are the hub's to build, so `add_files` names the module files and the rule takes over: a module file's object is the hub's copy of it, and a template's or a signature's is none at all. A change to a module file reaches the next `xmake` without a configure step. The rule takes these options in `set_values`:
+
+| `set_values` | What it does |
+|---|---|
+| `automod` | the hub's binary. `automod` in `PATH` by default |
+| `automod.files` | the module files to pass to the hub, as paths or globs. Every `.c` of the target by default |
+| `automod.flags` | flags to pass to the hub, such as `--cpp=cc` |
+| `automod.root` | where the hub runs: the folder with `automod.conf`. The project directory by default |
+
+A build whose hub fails stops with the hub's own message. `tests/cases/xmake` builds the quickstart this way, and the monomorphized build under `.automod/mono/` is what the rule uses when `monomorphize=on`.
 
 ### make
 

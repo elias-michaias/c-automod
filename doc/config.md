@@ -25,7 +25,7 @@ A bad value for a key is an error, and the run stops. An unknown key is reported
 | `unity` | `off`, `on` | `off` | Compile module files in groups. See [Unity builds](build.md#unity-builds). |
 | `unity_group` | a number; `0` for one unit | `16` | Modules per unity group. |
 | `unity_exclude` | comma-separated module names | none | Modules that keep their own file in a unity build. |
-| `build` | comma-separated: `make`, `ninja`, `cmake`, `meson`, `just`, `json` | `make` | Which build files the hub writes. See [Build tools](build.md#build-tools). |
+| `build` | comma-separated: `make`, `ninja`, `cmake`, `meson`, `just`, `json`, `xmake` | `make` | Which build files the hub writes. See [Build tools](build.md#build-tools). |
 | `cc` | a compiler | `cc` | The compiler in the generated ninja and just rules. |
 | `cflags` | flags | `-std=gnu11` | The flags in the generated ninja and just rules. |
 | `vendor.PREFIX` | a folder | none | A package at the folder, used through copies renamed with PREFIX. One line per package. See [Vendored packages](vendor.md). |
@@ -46,6 +46,7 @@ The header goes where `out` says: `mod.h` in the project's root by default. Ever
 | `.automod/mods/<name>.pub.sig`, or `.automod/mods/<name>.h` and `.automod/mods/<name>.code.h` with `fragments=on` | a module's signature, or its types and its code | always |
 | `.automod/stamps/<name>.stamp`, `.automod/stamps/package-<NAME>.stamp` | a hash of a generic's instances, or a package's modules, for the build's dependencies (see [Stamps](build.md#stamps)) | when a dependency uses one |
 | `.automod/units/<file>.c` | the copies some files are compiled from (see [Generated sources](build.md#generated-sources)) | when a file needs one |
+| `.automod/xmake/rules/automod.lua` | the xmake rule for a target (see [xmake](build.md#xmake)) | `build=xmake` |
 | `.automod/mono/` | the monomorphized build: its copies, header, and build files | `monomorphize=on` |
 | `.automod/views/` | each module's view of the header | `views=on` |
 | `.automod/unity/group<k>.c` | the unity groups | `unity=on` |
