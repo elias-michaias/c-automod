@@ -10,6 +10,24 @@ cc -o app app.o main.o
 
 Some files are compiled from a generated copy instead, and some have nothing to compile; [Generated sources](#generated-sources) says which. The build files below always name the right source, so use one of them, or read `.automod/automod.json`, rather than keep the list by hand.
 
+## automod build
+
+`automod build` runs the hub and the compiler, so a project of automod packages builds with one command and no build file:
+
+```sh
+automod build -o app -std=c99 -Wall -Wextra *.c
+```
+
+The flags are the compiler's, as they are for the compiler: `-Wall`, `-O2`, `-g`, `-I`, `-D`, `-std=`. The ones the hub reads (`-I`, `-D`, `-std=`) go to it too, so its own preprocessor sees what the build sees. `-o` names the program; the hub's own `-o` is `automod hub`'s. No `automod.conf` is needed, and one is read when there is one.
+
+The hub writes the header and its list of sources, and the compiler compiles and links them. Each object is cached under `.automod/build`, keyed by its source and what it reads, so:
+
+- an unchanged build recompiles nothing;
+- an edit recompiles one object, and relinks;
+- a change to the flags recompiles them all.
+
+`CC` names the compiler, as it does for any build. A compile error is the compiler's own, at its own line, and the build stops there.
+
 ## Build tools
 
 `build=` in `automod.conf` picks the build files the hub writes. The default is `make`. Each file describes the same objects, so one project can be read by several tools.

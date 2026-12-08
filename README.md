@@ -35,6 +35,8 @@ cc -std=c99 -Wpedantic -Wall -Wextra -o app main.c even.c odd.c sets.c intord.c
 ./app
 ```
 
+One command does all of it, with no config and no makefile: `./automod build -o app -std=c99 -Wpedantic -Wall -Wextra *.c`.
+
 ```
 1 1 7
 2 ints, 1 doubles, largest 4
@@ -235,7 +237,9 @@ int main(void) {
 
 **Visibility you control.** `// -- private` keeps a declaration out of the header. `#define export (geom)` lets a module's importers see one of its own imports, so a dependency reaches only the code that needs it. [Re-exporting](doc/language.md#re-exporting)
 
-**Any build system.** The hub writes build files for make, ninja, CMake, Meson, just, and JSON for your own tool. Recompile only the files a change touches, or just keep it simple with a unity build. [Building](doc/build.md)
+**Any build system.** The hub writes build files for make, ninja, CMake, Meson, just, xmake, and JSON for your own tool. Recompile only the files a change touches, or just keep it simple with a unity build. [Building](doc/build.md)
+
+**One command to build.** `automod build` runs the hub and the compiler, so a project of automod packages builds with nothing else: no makefile, no config, and the compiler's flags are the command's own. [Building](doc/build.md#automod-build)
 
 **Small and fast.** automod is one C file, its type analyzer included, linked only against the C library. A 50-module project regenerates its header in about 13 ms, and an unchanged project in a few milliseconds. [Performance](doc/performance.md)
 
@@ -267,6 +271,7 @@ The examples are projects under `tests/cases`, and the test suite builds and run
 | [`tests/cases/export`](tests/cases/export/) | Re-exports, and a generic type used through a re-export |
 | [`tests/cases/functor`](tests/cases/functor/) | A functor, `Set`, over the `Ordered` signature, applied to `IntOrd` and named `IntSet` |
 | [`tests/cases/vendor/project`](tests/cases/vendor/project/) | A vendored package, `pkg`, used through its prefix `lib` |
+| [`tests/cases/autobuild`](tests/cases/autobuild/) | `automod build`: one command, no config, and the objects it caches |
 
 ## Testing
 

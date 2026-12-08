@@ -277,6 +277,7 @@ static void mkdirs(const char *path) {
   free(p);
 }
 
+
 /* Rewrite only on change so make sees stable mtimes. */
 static void write_if_changed(const char *path, const char *data, size_t n) {
   size_t on = 0;
@@ -27209,7 +27210,9 @@ static int lsp_main(int argc, char **argv) {
 
 static void print_usage(FILE *f) {
   fputs(
-      "usage: automod hub   [-o mod.h] [-m module] [-i import] [--typedefs=expand|c11|forbid]\n"
+      "usage: automod build [-o program] [--cpp=local|cc] [--cpp-flags=STRING] [--typedefs=MODE]\n"
+      "                     [compiler flags] files...\n"
+      "       automod hub   [-o mod.h] [-m module] [-i import] [--typedefs=expand|c11|forbid]\n"
       "                     [--cpp=local|cc] [--cpp-flags=STRING] [--build=LIST] files...\n"
       "       automod gen   [-r root] [-o outdir] files...\n"
       "       automod print file.c\n"
@@ -32123,6 +32126,248 @@ static void unprefix_modules(Mod **msp, size_t *np, const char *root, const char
 
 static int lsp_round(const char *file);
 
+/* ---------- automod build ----------
+ * The hub's own build: it runs the hub and the compiler, so a project of automod packages with
+ * nothing else builds with `automod build` and no build file. The compiler's flags are the
+ * command's own, as they are for the compiler: automod's flags are its own names (-o,
+ * --cpp-flags, --typedefs), and the rest go to the compiler. Each object is cached under
+ * .automod/build, keyed by its source and what it reads, so an edit recompiles and relinks, and
+ * an unchanged build does neither. */
+
+/* the compiler of the build: CC, automod.conf's cc, or cc */
+static char *build_cc(void) {
+  const char *cc = getenv("CC");
+  return xstrdup(cc && *cc ? cc : (g_cc && *g_cc ? g_cc : "cc"));
+}
+
+/* the key of an object, as the build's cache keeps it: its source, its inputs, and the flags, so
+ * a change to any of them compiles it again */
+static int build_cache_match(const char *obj, const Buf *key) {
+  Buf path = {0};
+  char *text;
+  size_t len = 0;
+  int same;
+  bfmt(&path, "%s.key", obj);
+  text = slurp(path.p, &len);
+  free(path.p);
+  if (!text)
+    return 0;
+  same = len == key->n && !memcmp(text, key->p, len);
+  free(text);
+  return same;
+}
+
+static void build_cache_write(const char *obj, const Buf *key) {
+  Buf path = {0};
+  bfmt(&path, "%s.key", obj);
+  write_str(path.p, key);
+  free(path.p);
+}
+
+/* the object of one source, compiled again only when its source, its inputs, or the flags change */
+static char *build_object(const char *src, char **dep, size_t ndep, char **ccflags, size_t nccflags,
+                          const char *dir, const char *inc) {
+  Buf key = {0}, rel = {0}, path = {0}, cmd = {0};
+  char *out;
+  size_t len = 0, i;
+  char *text;
+  text = slurp(src, &len);
+  if (text) {
+    bfmt(&key, "%s%lu:", text, (unsigned long)len);
+    free(text);
+  }
+  for (i = 0; i < ndep; i++) {
+    text = slurp(dep[i], &len);
+    if (text) {
+      bfmt(&key, "%s%lu:", dep[i], (unsigned long)len);
+      free(text);
+    }
+  }
+  for (i = 0; i < nccflags; i++)
+    bfmt(&key, "%s ", ccflags[i]);
+  bputs(&key, inc);
+  {
+    char *np = normpath(src);
+    bputs(&rel, np);
+    free(np);
+  }
+  for (i = 0; i < rel.n; i++)
+    if (rel.p[i] == '/' || rel.p[i] == '\\' || rel.p[i] == ':' || rel.p[i] == '.')
+      rel.p[i] = '_';
+  bfmt(&path, "%s/%s.o", dir, rel.p);
+  out = xstrdup(path.p);
+  free(path.p);
+  if (access(out, F_OK) != 0 || !build_cache_match(out, &key)) {
+    char *cc = build_cc();
+    bfmt(&cmd, "%s", cc);
+    for (i = 0; i < nccflags; i++)
+      bfmt(&cmd, " %s", ccflags[i]);
+    bfmt(&cmd, " %s -c %s -o ", inc, src);
+    bput_sh(&cmd, out);
+    if (system(cmd.p) != 0) {
+      fprintf(stderr, "automod: build: %s failed\n", src);
+      free(cc);
+      free(cmd.p);
+      free(key.p);
+      free(rel.p);
+      free(out);
+      return NULL;
+    }
+    build_cache_write(out, &key);
+    free(cc);
+    free(cmd.p);
+  }
+  free(key.p);
+  free(rel.p);
+  return out;
+}
+
+/* The compiler flags of a build, split from the files: every flag goes to the compiler, and the
+ * ones the hub's own preprocessor reads (-I, -D, -std) go to it too. -o names the program, which
+ * is automod's own here: the compiler's -o is the objects'. */
+static void build_split(int argc, char **argv, int first, const char **prog, char ***flags,
+                        size_t *nflags, char ***files, size_t *nfiles) {
+  size_t nflag = 0, cflag = 0, nfile = 0, cfile = 0, i;
+  char **flag = NULL, **file = NULL;
+  *prog = "a.out";
+  for (i = (size_t)first; i < (size_t)argc; i++) {
+    if (!strcmp(argv[i], "-o")) {
+      if (i + 1 < (size_t)argc)
+        *prog = argv[++i];
+      continue;
+    }
+    if (argv[i][0] == '-' && argv[i][1]) {
+      PUSH(flag, nflag, cflag, xstrdup(argv[i]));
+      if ((!strcmp(argv[i], "-I") || !strcmp(argv[i], "-D")) && i + 1 < (size_t)argc)
+        PUSH(flag, nflag, cflag, xstrdup(argv[++i]));
+      continue;
+    }
+    PUSH(file, nfile, cfile, xstrdup(argv[i]));
+  }
+  *flags = flag;
+  *nflags = nflag;
+  *files = file;
+  *nfiles = nfile;
+}
+
+/* The build: the hub writes the header and its list of sources, then the compiler compiles and
+ * links them. Returns the compiler's exit. */
+static int build_project(int argc, char **argv, int first) {
+  size_t nflags = 0, nfiles = 0, nobjs = 0, cobjs = 0, i;
+  char **flags = NULL, **files = NULL, **objs = NULL;
+  const char *prog;
+  char *cc = build_cc(), *json;
+  Buf cmd = {0}, dir = {0}, inc = {0};
+  size_t len = 0;
+  int rc = 0;
+  build_split(argc, argv, first, &prog, &flags, &nflags, &files, &nfiles);
+  if (!nfiles) {
+    fprintf(stderr, "automod build: no files\n");
+    free(cc);
+    return 2;
+  }
+  /* the hub: its header, its units, and its list of sources */
+  bput_sh(&cmd, g_main_argv[0]);
+  bputs(&cmd, " hub --build=json");
+  for (i = 0; i < nflags; i++) {
+    const char *f = flags[i];
+    if (!strncmp(f, "-I", 2) || !strncmp(f, "-D", 2) || !strncmp(f, "-std=", 5))
+      bfmt(&cmd, " --cpp-flags=%s", f);
+  }
+  for (i = 0; i < nfiles; i++) {
+    bputc(&cmd, ' ');
+    bput_sh(&cmd, files[i]);
+  }
+  rc = system(cmd.p);
+  if (rc != 0) {
+    fprintf(stderr, "automod build: the hub failed\\n");
+    goto done;
+  }
+  /* the sources are the hub's list, so a file that compiles from a copy is the copy */
+  json = slurp(AUTO_DIR "/automod.json", &len);
+  if (!json) {
+    fprintf(stderr, "automod build: the hub wrote no " AUTO_DIR "/automod.json\\n");
+    rc = 1;
+    goto done;
+  }
+  bfmt(&dir, "%s/build/", AUTO_DIR);
+  mkdirs(dir.p);
+  bfmt(&inc, "-I.");
+  for (i = 0; json[i];) {
+    const char *key = "\"source\": \"";
+    char *hit = strstr(json + i, key);
+    char *e, *src, *obj;
+    if (!hit)
+      break;
+    hit += strlen(key);
+    e = strchr(hit, '"');
+    if (!e)
+      break;
+    i = (size_t)(e - json) + 1;
+    src = xstrndup(hit, (size_t)(e - hit));
+    if (!src[0] || !strstr(src, ".c")) {
+      free(src);
+      continue;
+    }
+    {
+      /* the json's paths are relative to the folder it's in */
+      Buf sp = {0};
+      bfmt(&sp, "%s/%s", AUTO_DIR, src);
+      free(src);
+      src = xstrdup(sp.p);
+      free(sp.p);
+    }
+    obj = build_object(src, NULL, 0, flags, nflags, dir.p, inc.p);
+    if (!obj) {
+      free(src);
+      free(json);
+      rc = 1;
+      goto done;
+    }
+    PUSH(objs, nobjs, cobjs, obj);
+    free(src);
+  }
+  free(json);
+  if (!nobjs) {
+    fprintf(stderr, "automod build: no sources\\n");
+    rc = 1;
+    goto done;
+  }
+  cmd.n = 0;
+  if (cmd.p)
+    cmd.p[0] = 0;
+  bputs(&cmd, cc);
+  for (i = 0; i < nflags; i++) {
+    bputc(&cmd, ' ');
+    bputs(&cmd, flags[i]);
+  }
+  for (i = 0; i < nobjs; i++) {
+    bputc(&cmd, ' ');
+    bput_sh(&cmd, objs[i]);
+  }
+  bputs(&cmd, " -o ");
+  bput_sh(&cmd, prog);
+  if (system(cmd.p) != 0) {
+    fprintf(stderr, "automod build: the link failed\\n");
+    rc = 1;
+  }
+done:
+  free(cmd.p);
+  free(dir.p);
+  free(inc.p);
+  for (i = 0; i < nobjs; i++)
+    free(objs[i]);
+  free(objs);
+  for (i = 0; i < nflags; i++)
+    free(flags[i]);
+  free(flags);
+  for (i = 0; i < nfiles; i++)
+    free(files[i]);
+  free(files);
+  free(cc);
+  return rc;
+}
+
 int main(int argc, char **argv) {
   g_main_argc = argc;
   g_main_argv = argv;
@@ -32192,6 +32437,8 @@ int main(int argc, char **argv) {
   if (argc < 2)
     usage();
   cmd = argv[1];
+  if (!strcmp(cmd, "build"))
+    return build_project(argc, argv, 2);
   if (!strcmp(cmd, "lsp"))
     return lsp_main(argc, argv);
   if (!strcmp(cmd, "rename"))
